@@ -1,0 +1,33 @@
+# 01: Build meshes of Loc 1103 sets D01 and D05 (standard pipeline)
+
+**What to build:** COLMAP -> OpenMVS meshes of two 2026 studio sets of the Rabati D9.1
+Locus 1103 pot (RSPF 1103/1, Claudia Sagona's request of 2026-12-17: rim, break edge and
+upper profile), with the repo's standard entry point `pipeline/bin/submit_single.sh`, not
+3DGS/MILo. Sets: `17062026/D01` (connected rim pieces) and `18062026/D05` (pieces connected
+via marking), label "Rabati 16/07/25, D9.1, Loc 1103 (11322 from 2023), bag 323".
+
+**Answers:** none
+
+**Blocked by:** None (can start immediately)
+
+**Status:** in-progress
+
+**Working in:** laptop chat, Spartan jobs below (2026-12-17)
+
+**Worker:** lead — runs the existing pipeline unchanged, no code
+
+**Budget:** small 3
+
+**Hand-over:** none (no code)
+
+## State
+
+- Photos uploaded 2026-12-17 from SSD `D:\17062026\D01`, `D:\18062026\D05` (JPG only, NEF
+  stays on D:) to `/data/gpfs/projects/punim2657/Rabati2025/17062026/D01` and
+  `/18062026/D05`. verified: `ls *.JPG | wc -l` -> 160 and 160 on Spartan = 160 and 160 on D:
+  (1.3 G each). Not on Mediaflux.
+- Outputs land in `<group>/work_colmap_openmvs/` (repo convention, AGENTS.md "Paths").
+
+- [ ] Both jobs reach a final sacct state, recorded here with ExitCode
+- [ ] Per-sherd meshes rendered and looked at; break edges checked sherd by sherd
+      (AGENTS.md) before any profile goes to Claudia
