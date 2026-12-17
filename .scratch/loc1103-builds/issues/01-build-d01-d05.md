@@ -27,6 +27,16 @@ via marking), label "Rabati 16/07/25, D9.1, Loc 1103 (11322 from 2023), bag 323"
   `/18062026/D05`. verified: `ls *.JPG | wc -l` -> 160 and 160 on Spartan = 160 and 160 on D:
   (1.3 G each). Not on Mediaflux.
 - Outputs land in `<group>/work_colmap_openmvs/` (repo convention, AGENTS.md "Paths").
+- Submitted 2026-12-17 21:27 at c937786, unchanged `submit_single.sh` (A100, 256G, 24 h):
+
+  | Set | Job | Run (Slurm log + README pointing at outputs) | Final sacct |
+  |---|---|---|---|
+  | 17062026/D01 | 37130964 | `Photogrammetry/runs/20261217-2127_c937786_loc1103-D01` | pending |
+  | 18062026/D05 | 37130967 | `Photogrammetry/runs/20261217-2127_c937786_loc1103-D05` | pending |
+
+  The closeout shim requires `PR_SPARTAN_RUN` inside `Photogrammetry/`, but the pipeline
+  writes under `Rabati2025/<group>/work_colmap_openmvs/`; the run dir holds the log and a
+  README naming that output path. Polled from the laptop with `scripts/slurm_poll.sh`.
 
 - [ ] Both jobs reach a final sacct state, recorded here with ExitCode
 - [ ] Per-sherd meshes rendered and looked at; break edges checked sherd by sherd
