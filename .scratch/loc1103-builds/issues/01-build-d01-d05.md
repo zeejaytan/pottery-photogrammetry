@@ -41,13 +41,17 @@ via marking), label "Rabati 16/07/25, D9.1, Loc 1103 (11322 from 2023), bag 323"
     vertices (all four sherds should be there).
   - D05 failed in the mapper: "ERROR: failed to create sparse model" after registering at most
     ~24 photos (`Registering image #14 (24)` last line, log tail).
-  - Probable cause (not yet proved): turntable capture, fixed camera, unmasked. The black cloth,
-    floor, rail and stand base are identical in every frame and contradict the rotating sherds.
-    Frames looked at: `D:\17062026\D01\DSC_6640.JPG` (high camera) and `DSC_6760.JPG` (level
-    camera): same static room, two camera heights. A02 (2025) solved unmasked; A03 needed
-    masks to solve correctly (`MILo/docs/notes/A03_BENT_SOLVE_AND_CLAMP_ARTEFACTS.md`, masks
-    from MILo `sam3_masks.py`). `maskbuild` (repo, `docs/MASKBUILD_USAGE.md`) needs a phase-1
-    solve plus a hand-edited mesh, so it inherits the same failure.
+  - Cause: the entry point, not the photographs. `pipeline_main.sh` runs the incremental
+    mapper with `multiple_models 0`, so COLMAP stops after its first model; D01's first model
+    held 6 photos, D05's stalled at 18 and every later registration was refused. Same fault
+    as 16062025/A11 (2 of 68), documented with fixes in MILo `slurm/reconstruct_group.slurm`
+    header (faults 1-2: multiple_models 0, and `sorted(model_dirs)[0]` picking the smallest
+    model). The 2025 trees solved because their first seed pair grew to all photos.
+  - Matching was healthy, checked against A02/A03 (2025) on the same queries:
+    verified: sqlite on each `database.db` -> verified pairs D01 10,266 / A02 11,986;
+    "calibrated" two-view geometry D01 93% / A02 68%; matched points static (<8 px) on 150
+    sampled pairs D01 1% / D05 5% / A02 3% / A03 1%. The static-backdrop explanation first
+    written here is refuted by that last number.
 - **Wrong entry point (user, 2026-12-18).** The working production route is MILo's
   `scripts/run_tree.sh` (SAM 3 masks unconditional -> masked SfM + turntable arc gate ->
   OpenMVS -> scale -> COLMAP meshes -> MILo), not this repo's `submit_single.sh`. The two
