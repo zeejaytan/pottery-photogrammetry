@@ -12,15 +12,14 @@ rims. One small probe script and one Slurm job; no pipeline change.
 **Blocked by:** None (can start immediately)
 
 **Status:** in-progress
-**Working in:** T3 Code / OpenCode Go (2026-12-19) (2026-12-19)
+**Working in:** T3 Code / OpenCode Go (2026-12-19)
 **Branch:** 01-hole-census, in /c/PR/worktrees/pottery-photogrammetry/01
 **Worker:** opencode-go/deepseek-v4.1-flash
 
 
 **Budget:** small 3
 
-**Hand-over:** DeepSeek — hidden check written by the lead before dispatch, kept outside the
-worktree (never shown to the worker)
+**Hand-over:** DeepSeek V4.1 Flash on OpenCode Go (`opencode-go/deepseek-v4.1-flash`).
 
 ## Input (read-only, on Spartan)
 
@@ -100,3 +99,11 @@ Never write into either folder. All outputs go to a run directory (below).
 `pipeline/` (read and call only), anything under `Rabati2025/`, MILo's checkout.
 
 ## Comments
+
+- 2026-12-19: The worker returned `ready` with the census script and CPU batch file only.
+  The lead corrected the scale-bar framing, made missing outputs fail visibly, and pinned
+  registered runs to their recorded commit and named plain-route scale sidecar.
+  `verified: check_hole_census.py -> exit 0, two analytic scales, five invalid scales, input
+  unchanged`; `bash -n scripts/experiments/hole_census.slurm` exited 0.
+  The Spartan sidecar reports 373.733325 mm/unit from the dense reconstruction's blue base.
+  This verifies the probe on known geometry, not the A03 census.
