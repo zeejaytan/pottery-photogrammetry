@@ -1,8 +1,11 @@
 # 01: Count and classify the open holes on A03's split sherds
 
 **What to build:** a measured answer to "how many open holes does a real cropped sherd carry,
-how big are they in mm, and how many touch a break edge?", with a picture of every hole, before
-any patch code is written. One small probe script and one Slurm job; no pipeline change.
+how big are they in mm, and how many sit on one face, over an edge, or through the wall?", with
+a picture of every hole, before any patch code is written. Every hole will be repaired
+(conservator, 2026-12-18), so this does not decide which holes to fill; it gives ticket 03 the
+real range of sizes and shapes to test against, and checks the surface-grouping rule on real
+rims. One small probe script and one Slurm job; no pipeline change.
 
 **Answers:** U23
 
@@ -35,8 +38,13 @@ Never write into either folder. All outputs go to a run directory (below).
    `pipeline/requirements.txt`, plus PIL for the pictures; check `import scipy, PIL` there first
    and report if either is missing). For each sherd PLY in a folder, with
    `--mm-per-unit <float>` required, write one CSV row per boundary loop:
-   - `sherd, loop_id, n_rim_vertices, perimeter_mm, largest_empty_circle_mm, area_estimate_mm2,
-     flip_frac, near_fold_mm, centre_x_mm, centre_y_mm, centre_z_mm, is_outline`
+   - `sherd, loop_id, n_rim_vertices, perimeter_mm, span_mm, largest_empty_circle_mm,
+     area_estimate_mm2, flip_frac, near_fold_mm, n_surfaces, group_means_deg, centre_x_mm,
+     centre_y_mm, centre_z_mm, is_outline`
+   - `span_mm`: largest distance between two rim vertices.
+   - `n_surfaces` and `group_means_deg`: the grouping rule of ticket 03 step 3 (k-means on the
+     unit normals of the rim and two rings, k = 1-3, members within 45° of their group mean,
+     groups merged when their means are within 60°), and the angles between the group means.
    - `largest_empty_circle_mm`: diameter of the largest circle inside the rim polygon after
      projecting the rim onto its least-squares plane (scipy Voronoi of densely resampled rim
      points, keep vertices inside the polygon, largest distance to the rim, times 2).
@@ -62,8 +70,10 @@ Never write into either folder. All outputs go to a run directory (below).
    whole meshes only, so copy its `view()` z-buffer splat (orthographic, shaded by normal; cite
    the source line in a comment) and use it here: for a close-up, keep the vertices within
    3x the hole's largest-empty-circle radius of its centre, look along the rim's mean normal,
-   paint rim vertices red, and print `sherd, loop_id, largest_empty_circle_mm, flip_frac,
-   near_fold_mm` and a 5 mm scale bar on the image. Fetch the CSVs and PNGs into
+   paint rim vertices red and colour the ring vertices by their normal group, and print
+   `sherd, loop_id, span_mm, n_surfaces, flip_frac` and a 5 mm scale bar on the image. Light
+   the close-ups so the surface reads: the earlier A03 close-ups of small holes came out nearly
+   black (`sherd_2_hole_closeups.png`, holes 2 and 3). Fetch the CSVs and PNGs into
    `pottery-photogrammetry/artifacts/clamp-hole-patch/01/`.
 
 ## Acceptance
@@ -71,9 +81,14 @@ Never write into either folder. All outputs go to a run directory (below).
 - [ ] `hole_census.csv` for both routes in the run's `out/`, and the run id written here.
 - [ ] A worked check on one hole: perimeter and largest empty circle recomputed by hand from
       its rim vertices, written here with the numbers.
-- [ ] Summary written here, per route: sherds, holes (outlines excluded), holes ≤ 8 mm, holes
-      with `flip_frac` > 10 %, holes with `near_fold_mm` < 2 mm. No verdict on thresholds;
-      the lead reads the renders and sets them in ticket 03.
+- [ ] A cross-check against the one earlier measurement: A03 sherd 2's holes 0 and 1 had
+      perimeters 100.8 and 60.7 mm and 44 % and 1 % of rim normals opposed (MILo
+      `artifacts/A03_metric/_hole_closeup.py`, on the carved route's `sherd_2_clean.ply`). Find
+      the same holes here (by position) and give both sets of numbers; they are different
+      meshes, so a difference is reported, not fixed.
+- [ ] Summary written here, per route: sherds, holes (outlines excluded), and how many have 1,
+      2 and 3 surfaces, with the span range of each group. No verdict on thresholds; the lead
+      reads the renders, checks the grouping by eye, and sets the limits in ticket 03.
 - [ ] Final `sacct` State/ExitCode of every job recorded below.
 - [ ] Code tickets: branch merged into main and pushed, no job still running from it,
       worktree removed, branch deleted locally and on GitHub

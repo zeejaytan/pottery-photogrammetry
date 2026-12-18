@@ -1,11 +1,11 @@
-# Clamp-hole patch — close small clamp holes on cropped sherds, marked as patched
+# Clamp-hole patch — close every clamp hole on cropped sherds, marked as patched
 
 **What this is:** a new pipeline step after the sherds are split out (`pipeline/bin/split_sherds.py`,
-stage 3). It finds the open holes the clamp jaws left in each sherd mesh, closes the small ones
-that lie wholly inside one face with a smooth surface that continues the curve around them, and
-marks every added vertex and triangle as **patched** in the PLY. Holes that touch a break edge,
-and holes too large to bridge honestly, are left open and listed. The unpatched sherd is never
-overwritten.
+stage 3). It finds the open holes the clamp jaws left in each sherd mesh and closes **all** of
+them, including those that run over a break edge or through the wall. Each surface the hole
+touches (inner face, break, outer face) is continued smoothly across it, and where two meet the
+fill makes a sharp crease, so the edge is rebuilt rather than rounded off. Every added vertex and
+triangle is marked **patched** in the PLY. The unpatched sherd is never overwritten.
 
 **Answers:** U23 (`C:/PR/intent/U23-does-patching-clamp-holes-stop-false-break-edges.md`)
 
@@ -36,8 +36,9 @@ apart from scanned surface).
 The reassembly side splits a sherd into inner face, outer face and break by how smoothly the
 surface curves. Every open hole adds a rim that it can read as an edgeline. On Pot C 01 and Pot
 J 01 a scan gap already "reads as a second broken edge the sherd does not have" (SfS++ ticket
-285). A patch that carries the surrounding curve straight across a small hole removes that
-false rim. Marking it in the file keeps the record honest: the conservator can always see
+285). A hole left open is never safe: it yields a false edgeline and a missing surface either
+way (conservator, 2026-12-18). A patch that carries each surrounding surface across the hole,
+and rebuilds the edge where two of them meet, removes that false rim. Marking it in the file keeps the record honest: the conservator can always see
 which surface no camera saw.
 
 ## Decisions (conservator, 2026-12-18, round 1 of the grill)
@@ -45,24 +46,36 @@ which surface no camera saw.
 1. **Open holes only.** A clamp hole is an open hole in a cropped sherd's mesh. Clamp areas a
    mesher closed over silently show no hole and are out of scope (they need a per-vertex view
    count, not built).
-2. **Holes that touch a break edge are never patched.** They stay open, flagged and listed.
-   Patching them as face would cover real break surface.
-3. **Smooth shape, no copied relief.** The fill continues the surrounding curve (Liepa 2003:
+2. **Every hole is repaired, including those that touch a break edge or run through the wall**
+   (conservator, 2026-12-18, correcting round 1 after seeing A03 sherd 2: "some holes touch
+   the edge, i need them all repaired, a hole cannot generate correct edgeline and surface").
+   On sherd 2 the clamp holes sit along the top edge: hole 0 (perimeter 100.8 mm, up to ~27 mm
+   across) runs through the wall with 44 % of its rim facing the opposite way; hole 1 (60.7 mm,
+   ~18 mm across) notches the same edge (MILo `artifacts/A03_metric/renders/sherd_2_hole_closeups.png`).
+3. **Smooth shape, no copied relief, and the edge rebuilt sharp.** Each surface the hole
+   touches (inner face, break, outer face) is continued smoothly across it (Liepa 2003:
    triangulate, refine to the surrounding triangle size, fair with two rings of real vertices
-   held fixed). Colour is "clone-stamped" from the neighbouring face when the mesh has colour;
+   held fixed). Where two of those surfaces meet inside the hole, the fill makes a sharp crease
+   along their intersection. One smooth skin over a corner would round the edge off, which is a
+   wrong edgeline of another kind. The crease is an **inferred edgeline**: it lies on patched
+   vertices and is marked as such. Colour is "clone-stamped" from the neighbouring face when the mesh has colour;
    **today's sherd meshes carry none** (positions and normals only), so the colour part does
    nothing yet and is not built in this spec.
-4. **No bulge.** No patched vertex stands outside the surrounding surface by more than
-   **0.1 mm**. An inward dip is allowed.
+4. **No bulge.** No patched vertex stands outside any of the surrounding surfaces by more
+   than **0.1 mm**. An inward dip is allowed.
 5. **Marked in the file.** Every vertex and triangle carries `origin` (`uchar`): 0 = scanned,
    1 = patched, the field the August MILo design reserved. A JSON record sits beside each
    patched mesh.
 6. **The original is kept.** Patched meshes are new files; the split sherd is never
    overwritten.
-7. **Size limit.** Only holes whose largest empty circle is **≤ 8 mm** across are patched. A03's
-   measured clamp openings were ≤ 5.0 mm, most under 3 mm.
+7. **No size limit.** Every hole is repaired whatever its size (superseded the 8 mm limit,
+   2026-12-18). Size is recorded, and holes over 8 mm across are flagged `large` on the contact
+   sheet so the conservator looks at them first. The one exception is the sherd's own outline
+   if a mesh is an open sheet rather than a closed solid: that is not a hole (see the defaults).
 8. **Patched surface is never measured.** It takes part in telling face from break edge, and is
-   excluded from every mm measurement (thickness, surface gap, roughness) and every score.
+   excluded from every mm measurement (thickness, surface gap, roughness) and every score. An
+   edgeline segment that runs along patched vertices is inferred: it is excluded from the
+   edgeline score against the authors' lines, and reported as a length in mm.
 9. **Where it lives:** this repo. Anything MILo has fixed that this pipeline lacks is carried
    back here too (ticket 02 lists them; each port gets its own ticket).
 10. **Tested three ways:** a known-answer test (cut, patch, compare with the removed surface in
@@ -76,24 +89,29 @@ which surface no camera saw.
 Round 2 (measurement limits, record details) was not asked: this spec was finished in an
 unattended session. These are the defaults; each is one config value and can be changed.
 
-- **Break-edge test.** A hole is treated as touching a break edge when more than **10 %** of
-  its rim vertices have a normal turned more than 90° from the rim's mean normal (the rim
-  wraps round a corner), or any rim vertex lies within **2 mm** of a fold sharper than 60°
-  (this repo's own fold measure, `scripts/experiments/measure_fold.py`). The A03 hole that
-  wraps the edge of sherd 2 had 44 % of its rim facing the opposite way. Ticket 01 measures
-  both quantities on real holes before ticket 03 fixes them.
-- **What 0.1 mm "outside" is measured against.** A smooth quadric surface fitted to the two
-  rings of real vertices round the hole, along their mean outward normal. The scan's own
+- **How many surfaces a hole touches.** The normals of the two rings of real vertices round
+  the hole are grouped (k-means on unit normals, k = 1, 2 or 3, the smallest k whose groups
+  each lie within 45° of their mean); groups whose means differ by more than 60° count as
+  separate surfaces. One surface: a face hole. Two: a hole over an edge. Three: a hole through
+  the wall (inner face, break, outer face). Ticket 01 measures this on real holes before ticket
+  03 fixes the two angles.
+- **Outline, not hole.** A loop longer than **150 mm** is treated as the outline of an open
+  sheet and not filled (A03's longest clamp hole is 100.8 mm); it is listed, so a wrong call
+  is visible.
+- **What 0.1 mm "outside" is measured against.** For each surface, a smooth quadric fitted to
+  its group of ring vertices, along that group's mean outward normal. The scan's own
   noise on flat geometry is 0.186 mm (`docs/notes/agents-detail.md`), so 0.1 mm against the
   *raw* removed surface could never be met; against the fitted surface it is a guarantee the
   code enforces. The known-answer test then compares the patch with the real removed surface
   and passes when its 95th-percentile outward deviation is no larger than that sherd's own
   scan noise, measured on the same rings.
 - **Record file.** `sherd_NNN_patched.json`: per hole, an id, centre (x, y, z, mm), rim
-  vertex count, perimeter (mm), largest empty circle (mm), area added (mm²), worst outward
-  step before and after the 0.1 mm clamp (mm), and the decision (`patched` or
-  `left-open: <reason>`); per mesh, the input path, the mm-per-unit and where it came from,
-  the method (`liepa2003-bilaplace`), the git commit and the UTC date.
+  vertex count, perimeter (mm), span (largest rim-to-rim distance, mm), surfaces touched
+  (1-3) and kind (`face`, `edge`, `through-wall`), area added (mm²), inferred crease length
+  (mm), worst outward step before and after the 0.1 mm clamp (mm), the `large` flag, and the
+  outcome (`patched`, `outline`, or `failed: <reason>`); per mesh, the input path, the
+  mm-per-unit and where it came from, the method (`liepa2003-multisurface`), the git commit
+  and the UTC date. A `failed` hole is a fault to fix, never an accepted outcome.
 - **Units.** Every limit is in mm. Split sherds are in reconstruction units today, so the
   patch step refuses to run unless it is told the mm-per-unit (a command-line value, recorded
   in the JSON). Reading the scale record MILo writes beside each mesh comes with the scale
@@ -108,14 +126,13 @@ unattended session. These are the defaults; each is one config value and can be 
 |---|---|---|---|
 | 01 | Count and classify open holes on A03's split sherds | probe (code, small) | none |
 | 02 | List the MILo fixes this pipeline still lacks | research (read-only) | none |
-| 03 | Patch step: fill small face holes, mark `origin`, write the record | code | 01 |
+| 03 | Patch step: fill every hole, rebuild edges, mark `origin`, write the record | code | 01 |
 | 04 | Known-answer, downstream and eye tests; switch the step on | task (runs, renders) | 03 |
 
 ## Out of scope
 
 - Clamp areas the mesher closed over (no open hole). Needs MILo's per-vertex view count.
 - Colour and texture patching (no coloured sherd mesh exists yet).
-- Holes larger than 8 mm or touching a break edge: left open, never filled.
 - Re-photographing with the clamps moved, the better fix for future seasons (Göttlich et al.
   2020): a capture change, not a pipeline step.
 - Replacing any corpus piece (Pot C 01, Pot J 01) with a patched one.

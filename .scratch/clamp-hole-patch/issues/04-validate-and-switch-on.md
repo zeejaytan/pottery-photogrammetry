@@ -19,23 +19,35 @@ contact sheet the conservator signs off.
 turns out to need goes back as a DeepSeek ticket
 
 **Needs-eye:** `pottery-photogrammetry/artifacts/clamp-hole-patch/04/contact_sheet/` — one
-before/after close-up per patched hole and per left-open hole, patched surface in a different
-colour; the conservator's note on it is the record
+before/after close-up per hole, patched surface in a different colour and the inferred crease
+drawn; the conservator's note on it is the record
 
 ## Test 1 — known answer (A03, Spartan)
 
-On the A03 split sherds from ticket 01 (plain-mask route), pick five places of
-well-photographed face per sherd, at least 10 mm from any rim and any fold vertex. At each,
-cut a roughly round hole by removing faces: three sizes, about 2, 4 and 6 mm largest empty
-circle (the range ticket 01 measured on real clamp holes). Patch with ticket 03's CLI. For
-every patched vertex, its signed distance along the outward normal to the **removed real
-surface** (the cut faces), in mm.
+On the A03 split sherds from ticket 01 (plain-mask route), cut holes into well-photographed
+surface, at least 10 mm from any real hole, by removing faces, and patch with ticket 03's CLI.
+Three kinds, sizes spanning the range ticket 01 measured on real clamp holes (smallest to
+largest span, at least three sizes per kind):
 
-- Per hole: median absolute deviation, 95th-percentile outward deviation, deepest dip.
-- That sherd's own scan noise: RMS residual of the ring vertices from the fitted quadric
+- **face:** five places per sherd on the inner or outer face, away from any edge;
+- **edge:** five places per sherd straddling a sharp, well-photographed break edge (a fold
+  vertex run in `scripts/experiments/render_fold.py`), cut so the hole takes both sides of it;
+- **through-wall:** where the wall's edge is well photographed on both faces, three notches
+  per sherd through the wall at an edge, as the clamp holes on sherd 2 are.
+
+For every patched vertex, its signed distance along the outward normal to the **removed real
+surface** (the cut faces), in mm. For edge and through-wall holes also: the distance from each
+inferred crease vertex to the **real edge** it replaces (the fold-vertex run in the cut faces),
+in mm.
+
+- Per hole: median absolute deviation, 95th-percentile outward deviation, deepest dip; for
+  edge and through-wall holes, the median and largest crease-to-real-edge distance.
+- That sherd's own scan noise: the RMS residual of the ring vertices from each fitted quadric
   (written in ticket 03's record), for the same hole.
-- **Pass, per hole:** 95th-percentile outward deviation ≤ that scan noise. Report how many of
-  the holes pass, by size; no averaging across sizes.
+- **Pass, per hole:** 95th-percentile outward deviation ≤ that scan noise, and (edge,
+  through-wall) median crease-to-real-edge distance ≤ 0.5 mm. Report how many holes pass, by
+  kind and size; no averaging across kinds or sizes. The 0.5 mm is a first figure for the
+  conservator to confirm: a quarter of the 2 mm edgeline bar in `docs/glossary.md`.
 
 ## Test 2 — downstream (Pot C 01 and Pot J 01, SfS++)
 
@@ -45,9 +57,8 @@ second break edge (`SfSpp_preprocessing/AGENTS.md`, "Corpus caveats"; its ticket
 1. Copy each piece's mesh into this ticket's run directory (never into the corpus), convert
    to PLY, confirm its units are mm from its bounding box against the piece's known size,
    and run the CLI with `--mm-per-unit 1`.
-2. Write the gap's size and decision from the record here. **If the gap is left open**
-   (over 8 mm, or touching a break), stop this test, say so, and do not raise any limit: that is
-   a finding about U23, not a fault to tune away.
+2. Write the gap's size, kind and outcome from the record here. **If the gap `failed`**, stop
+   this test and send the failure back to ticket 03 as a fault; do not work round it here.
 3. If patched: build the patched copy through SfS++ preprocessing as a **variant** of the
    piece, staged with `SfSpp_preprocessing/scripts/stage_piece.sh` (read its usage first; if it
    cannot stage a non-corpus mesh under another name, stop and report) and built with the
@@ -58,14 +69,18 @@ second break edge (`SfSpp_preprocessing/AGENTS.md`, "Corpus caveats"; its ticket
    copy three times, and compare against the original's run-to-run spread (SfS++ ticket 291),
    not against zero.
    - **Pass:** the false edgeline segment along the gap is absent from all three patched builds
-     and present in the originals, and no new segment appears at the patch rim.
+     and present in the originals, and no new segment appears at the patch rim. If the gap
+     touches a real break, the edgeline through the patch follows the inferred crease: report
+     that segment's length and its distance from the authors' line separately, never inside
+     the edgeline score.
    - Render each Bl0 over the mesh, original and patched, at a view that shows the gap.
 
 ## Test 3 — the conservator's eye
 
 The contact sheet in `Needs-eye:` covers every hole from test 1, the C 01 and J 01 patches, and
-every real A03 clamp hole the CLI patched or left open, each labelled with its decision and
-size. Staged as a visual-qa pair only if the conservator asks to turn a sherd.
+every real A03 clamp hole, each labelled with its kind, span and outcome, `large` holes first.
+Edge and through-wall patches are shown at two views: facing the hole, and along the rebuilt
+edge, with the inferred crease drawn. Staged as a visual-qa pair only if the conservator asks to turn a sherd.
 
 ## Then
 
@@ -77,7 +92,8 @@ size. Staged as a visual-qa pair only if the conservator asks to turn a sherd.
 
 ## Acceptance
 
-- [ ] Test 1 table (per hole: size, median, p95 outward, dip, scan noise, pass) with the run id.
+- [ ] Test 1 table (per hole: kind, span, median, p95 outward, dip, scan noise, crease
+      distance where it applies, pass) with the run id.
 - [ ] Test 2: the gap sizes and decisions; if patched, Bl0 on six builds against the spread,
       with renders.
 - [ ] The contact sheet exists and the conservator's note is quoted here.
