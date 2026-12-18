@@ -31,8 +31,25 @@ via marking), label "Rabati 16/07/25, D9.1, Loc 1103 (11322 from 2023), bag 323"
 
   | Set | Job | Run (Slurm log + README pointing at outputs) | Final sacct |
   |---|---|---|---|
-  | 17062026/D01 | 37130964 | `Photogrammetry/runs/20261217-2127_c937786_loc1103-D01` | pending |
-  | 18062026/D05 | 37130967 | `Photogrammetry/runs/20261217-2127_c937786_loc1103-D05` | pending |
+  | 17062026/D01 | 37130964 | `Photogrammetry/runs/20261217-2127_c937786_loc1103-D01` | COMPLETED 0:0, 13:13 |
+  | 18062026/D05 | 37130967 | `Photogrammetry/runs/20261217-2127_c937786_loc1103-D05` | FAILED 1:0, 31:45 |
+
+- **2026-12-18 result: neither set gave a usable mesh — the camera solve failed on both.**
+  - D01 exited 0 but is not a success: COLMAP registered **6 of 160** photos.
+    verified: `ReconstructMesh-*.log` -> "6 images (6 calibrated)"; 6 `depth*.dmap`; dense
+    cloud 16,762 points; `validation_report.csv` -> one component, `sherd_001.ply` 45,091
+    vertices (all four sherds should be there).
+  - D05 failed in the mapper: "ERROR: failed to create sparse model" after registering at most
+    ~24 photos (`Registering image #14 (24)` last line, log tail).
+  - Probable cause (not yet proved): turntable capture, fixed camera, unmasked. The black cloth,
+    floor, rail and stand base are identical in every frame and contradict the rotating sherds.
+    Frames looked at: `D:\17062026\D01\DSC_6640.JPG` (high camera) and `DSC_6760.JPG` (level
+    camera): same static room, two camera heights. A02 (2025) solved unmasked; A03 needed
+    masks to solve correctly (`MILo/docs/notes/A03_BENT_SOLVE_AND_CLAMP_ARTEFACTS.md`, masks
+    from MILo `sam3_masks.py`). `maskbuild` (repo, `docs/MASKBUILD_USAGE.md`) needs a phase-1
+    solve plus a hand-edited mesh, so it inherits the same failure.
+- **Next step (needs the user's choice):** re-solve with background masks (SAM3 masks as for
+  A03, sherds + rig kept, room removed), then rerun the unchanged OpenMVS stages.
 
   The closeout shim requires `PR_SPARTAN_RUN` inside `Photogrammetry/`, but the pipeline
   writes under `Rabati2025/<group>/work_colmap_openmvs/`; the run dir holds the log and a
