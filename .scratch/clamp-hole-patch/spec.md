@@ -67,7 +67,10 @@ Full findings with sources: [method-research.md](method-research.md). Your own p
   the clay just around the clamp, because the mesher blends clamp and sherd there. Commercial scan
   software (Artec Studio, Geomagic Wrap) offers smooth or curvature-following fills with no
   edge-keeping mode; Geomagic's partial and bridge fills let an operator split a hole at an
-  edge by hand. A second photo pass remains the only fix that invents nothing at all.
+  edge by hand. A second photo pass is the only fix that invents nothing, and it is **ruled
+  out** (conservator, 2026-12-18): it halves how many trees can be photographed in a
+  time-limited field season in Georgia. So the patch is the route for every season, not a
+  stopgap for 2025-2026.
 - **Rim trim (from Rummel 2024, to confirm in ticket 01):** before filling, check on the
   renders whether a band of clamp-blended surface sits round each rim, and if so trim it
   so the fill starts from clean clay.
@@ -182,6 +185,7 @@ replaced by CGAL's call once the conservator agrees the method and 05 shows the 
 
 - Clamp areas the mesher closed over (no open hole). Needs MILo's per-vertex view count.
 - Colour and texture patching (no coloured sherd mesh exists yet).
-- Re-photographing with the clamps moved, the better fix for future seasons (Göttlich et al.
-  2020): a capture change, not a pipeline step.
+- Re-photographing with the clamps moved (Göttlich et al. 2020; Rummel 2024): ruled out for
+  every season by the conservator, 2026-12-18, because it halves capture throughput in the
+  field.
 - Replacing any corpus piece (Pot C 01, Pot J 01) with a patched one.
