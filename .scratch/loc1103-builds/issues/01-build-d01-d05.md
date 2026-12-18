@@ -128,6 +128,18 @@ via marking), label "Rabati 16/07/25, D9.1, Loc 1103 (11322 from 2023), bag 323"
   A100 partition), SfM 37198079 (8 CPUs, any A100 partition), OpenMVS 37198080, scale
   37198081, COLMAP meshes 37198082.
 
+- **Pipeline check 2026-12-18 14:40** (user: "check if full pipeline is all functional, and
+  any have new version"). Static only; the queued jobs are the run test. All paths the
+  five stages name exist; each stage's Python script loads (`--help` rc=0 in its own env);
+  OpenMVS 2.4.0 lacks only `libcuda.so.1` on the login node (GPU nodes have it); SAM 3
+  weights cached, 6.5 GB, no incomplete blobs. Versions: COLMAP 4.1.1 (latest 4.2.1,
+  2026-09-29), OpenMVS 2.4.0 (latest), facebook/sam3 unchanged since 2025-11-20, SAM 3.1
+  changes video tracking only and is not in transformers. Not updated: swapping COLMAP
+  under queued jobs would mix versions. COLMAP 4.2.1 needs a source build against CUDA 12.8
+  (driver 570.211.01; every conda-forge 4.x CUDA build wants >= 12.9), and
+  `build_sfm_tools.slurm` writes over `tools/sfm` (ENV_PREFIX hard-coded), so it needs a
+  ticket before it can go into a side-by-side env.
+
 - [ ] All three sets' jobs reach a final sacct state, recorded here with ExitCode
 - [ ] Per-sherd meshes rendered and looked at; break edges checked sherd by sherd
       (AGENTS.md) before any profile goes to Claudia
