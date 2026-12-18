@@ -11,10 +11,13 @@ changed. Spec: `../spec.md` (decisions 2, 3 and 7 as corrected by the conservato
 **Answers:** U23
 
 **Blocked by:** 01 (its census confirms the surface-grouping angles and the 150 mm outline
-length on real holes, before the hidden check is written)
+length on real holes), 05 (whether CGAL's hole fill runs from the pipeline's Python)
 
-**Status:** needs-info — waiting on ticket 01's census; the lead then confirms or changes the
-limits below, writes the hidden check, and sets `ready-for-agent`
+**Status:** needs-info — method under the conservator's review (`../spec.md`, "Method and
+tool", 2026-12-18). If agreed, steps 4-6 below (triangulate, refine, fair) are replaced by
+CGAL's `triangulate_refine_and_fair_hole` with `fairing_continuity` 1, applied to each part of
+the hole after it is split along the interpolated edge line (Wang et al. 2012 structure). Then
+the lead rewrites this ticket, writes the hidden check, and sets `ready-for-agent`
 
 **Worker:** unassigned
 

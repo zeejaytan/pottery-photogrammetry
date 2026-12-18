@@ -1,0 +1,65 @@
+# 05: Tool trial — CGAL's hole fill from the pipeline's Python 3.9 on Spartan
+
+**What to build:** a yes/no answer, with numbers, to "can the pipeline call CGAL's
+`triangulate_refine_and_fair_hole` on Spartan and get back which faces and vertices it added?",
+before ticket 03 is rewritten around it (`../spec.md`, "Method and tool"). No pipeline change.
+
+**Answers:** U23
+
+**Blocked by:** None (can start immediately)
+
+**Status:** ready-for-agent
+
+**Worker:** unassigned
+
+**Budget:** small 3
+
+**Hand-over:** DeepSeek — hidden check written by the lead before dispatch, kept outside the
+worktree (never shown to the worker)
+
+## Route A first: the `cgal` Python bindings
+
+- Build a throwaway venv on the system Python 3.9 at
+  `/data/gpfs/projects/punim2657/Photogrammetry/envs/cgal_trial` (never under `$HOME`, never
+  the pipeline's own `envs/pipeline`). The newest CPython 3.9 Linux wheel is
+  `cgal==6.0.1.post202410241521` (cgal 6.2.1 needs Python ≥ 3.11); install it with the pins
+  from `pipeline/requirements.txt`.
+- Script `scripts/experiments/cgal_fill_trial.py`: an icosphere of radius 40 mm
+  (subdivisions 5), a hole about 6 mm across cut by removing faces; load it as a CGAL
+  `Polyhedron_3`; call `triangulate_refine_and_fair_hole` with `fairing_continuity` 1 (the
+  binding's signature is in `SWIG_CGAL/Polygon_mesh_processing/CGAL_Polygon_mesh_processing.i`
+  of https://github.com/CGAL/cgal-swig-bindings; open issue #282 reports argument errors, so
+  try the documented signature first and report every error verbatim); write the result to PLY.
+- Report: did it run; the number of faces and vertices it says it added; whether those match
+  the difference in counts; the largest distance of an added vertex from the true sphere, and
+  whether any lies outside it, in mm; run time.
+
+## Route B only if A fails: MeshRepair command line
+
+- Build https://github.com/ssh4net/MeshRepair at commit `0b3ee48` against conda-forge
+  `cgal-cpp` and `eigen`, with the conda package cache under
+  `/data/gpfs/projects/punim2657/Photogrammetry/conda_pkgs` (never `~/.conda`). Run
+  `meshrepair in.ply out.ply --continuity 1 --holes_only` on the same sphere and report the same
+  numbers.
+
+## How to run
+
+On a compute node (one small CPU Slurm job, or a held allocation), never the login node, except
+`pip install` itself, which Spartan's Python page allows on the login node. Run directory
+`Photogrammetry/runs/<YYYYMMDD-HHMM>_<git7>_cgal-trial/`. Poll each job with
+`C:/PR/scripts/slurm_poll.sh <JOBID>` to a final state.
+
+## Acceptance
+
+- [ ] Which route worked (or that neither did), with the error text for any that failed.
+- [ ] The numbers above, for the route that worked, and the run id.
+- [ ] Final `sacct` State/ExitCode of every job recorded below.
+- [ ] Code tickets: branch merged into main and pushed, no job still running from it,
+      worktree removed, branch deleted locally and on GitHub
+
+## Must not change
+
+`pipeline/` and `pipeline/requirements.txt` (adding `cgal` there is a separate commit followed by
+`scripts/experiments/env_parity.slurm`, after the conservator agrees the method).
+
+## Comments

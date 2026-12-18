@@ -23,14 +23,54 @@ are neglected"), Karasik and Smilansky 2008 (https://doi.org/10.1016/j.jas.2007.
 clamp-covered portions "consist mainly of the fracture surfaces"). trimesh 4.x writes
 `vertex_attributes` / `face_attributes` as extra PLY properties
 (https://github.com/mikedh/trimesh/blob/main/trimesh/exchange/ply.py, `include_attributes`).
-Decision: write the fill in numpy + scipy, already pinned in `pipeline/requirements.txt`,
-following Liepa (2003) as the August MILo design specified; no new dependency.
+Second, fuller search 2026-12-18 (sharp-feature hole filling, context-based completion, heritage
+practice): see "Method and tool" below and [method-research.md](method-research.md), which
+carries its own list of searches.
 
 **Related:** MILo `docs/notes/2026-08-20-visibility-and-hole-fill-design.md` (method, `origin`
 field, A03 hole measurements); MILo `docs/notes/A03_BENT_SOLVE_AND_CLAMP_ARTEFACTS.md` ("added
 geometry is worse than missing geometry"); SfS++ `.scratch/pota-repro/issues/285-pot-c-01-scan-gap.md`
 (a scan gap read as a false break edge); `C:/PR/intent/U14-*.md` (added surface must be told
 apart from scanned surface).
+
+## Method and tool (researched 2026-12-18; proposed, waiting for the conservator's OK)
+
+Full findings with sources: [method-research.md](method-research.md). Your own paper collection
+(`C:/PR/papers/`) has nothing on hole filling, marking added surface, or clamp occlusion
+(paper-reader, same day).
+
+- **Holes on one face: CGAL `triangulate_refine_and_fair_hole`** (CGAL 6.2.1,
+  [docs](https://doc.cgal.org/latest/PMP_Mesh_repair/group__PMP__hole__filling__grp.html)). It is
+  the reference implementation of Liepa (2003), the method the August MILo design named:
+  triangulate the hole, add points at the surrounding density, then solve for the smoothest
+  surface that meets the rim, with `fairing_continuity` 1 so it matches the surrounding slope at
+  the rim. It returns the new faces and vertices, which gives the `origin` marking directly.
+  The same call is wrapped by the MeshRepair command-line tool
+  (https://github.com/ssh4net/MeshRepair, GPL-3, Linux build). This replaces the fill ticket 03
+  had us writing by hand. Simpler fillers (PyMeshLab, Open3D, MeshFix) add no points inside the
+  hole, so a large hole on a curved face is bridged by flat chords; by the researcher's
+  arithmetic, a 27 mm hole on a 50 mm radius leaves the patch about 1.8 mm off the true surface.
+  On the concave inner face that would stand proud, which rule 4 forbids.
+- **Holes that cross an edge: no tool does this; published methods give the structure.** Wang
+  et al. 2012 (https://doi.org/10.1016/j.cag.2011.12.007) and Xia and Zhang 2017
+  (https://doi.org/10.1080/16864360.2017.1287677) find the edge on either side of the hole, join
+  its two ends with a smooth curve (a cubic spline or an Euler spiral), split the hole along that
+  curve, and fill each part as a face hole. We would follow that structure and fill each part
+  with CGAL. **What is ours and unpublished:** both papers are for machine-made (CAD) shapes and
+  make the edge inside the hole perfectly sharp. Neither copies a worn edge's measured
+  cross-section, and neither was tested on noisy scans; no code was released for either.
+  Copying the cross-section from the scanned edge either side (decision 3) is therefore our own
+  step, and the known-answer tests in ticket 04 are what make it trustworthy, not a citation.
+- **What practice does instead.** The pottery-tree authors photograph each tree twice with the
+  clamps moved and merge the real surface; by default they leave the hole, which "did not affect
+  automated measurements" (Rummel 2024, https://doi.org/10.1515/opar-2024-0011). They also trim
+  the clay just around the clamp, because the mesher blends clamp and sherd there. Commercial scan
+  software (Artec Studio, Geomagic Wrap) offers smooth or curvature-following fills with no
+  edge-keeping mode; Geomagic's partial and bridge fills let an operator split a hole at an
+  edge by hand. A second photo pass remains the only fix that invents nothing at all.
+- **Rim trim (from Rummel 2024, to confirm in ticket 01):** before filling, check on the
+  renders whether a band of clamp-blended surface sits round each rim, and if so trim it
+  so the fill starts from clean clay.
 
 ## Why
 
@@ -133,6 +173,10 @@ unattended session. These are the defaults; each is one config value and can be 
 | 02 | List the MILo fixes this pipeline still lacks | research (read-only) | none |
 | 03 | Patch step: fill every hole, rebuild edges, mark `origin`, write the record | code | 01 |
 | 04 | Known-answer, downstream and eye tests; switch the step on | task (runs, renders) | 03 |
+| 05 | Tool trial: CGAL's hole fill from the pipeline's Python 3.9 on Spartan | probe | none |
+
+Ticket 03 is blocked by 05 as well as 01: its steps 4-6 (triangulate, refine, fair) are to be
+replaced by CGAL's call once the conservator agrees the method and 05 shows the tool runs.
 
 ## Out of scope
 
