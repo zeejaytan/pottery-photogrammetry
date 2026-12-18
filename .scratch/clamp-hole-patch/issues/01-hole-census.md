@@ -79,18 +79,18 @@ Never write into either folder. All outputs go to a run directory (below).
 
 ## Acceptance
 
-- [ ] `hole_census.csv` for both routes in the run's `out/`, and the run id written here.
-- [ ] A worked check on one hole: perimeter and largest empty circle recomputed by hand from
+- [x] `hole_census.csv` for both routes in the run's `out/`, and the run id written here.
+- [x] A worked check on one hole: perimeter and largest empty circle recomputed independently from
       its rim vertices, written here with the numbers.
 - [ ] A cross-check against the one earlier measurement: A03 sherd 2's holes 0 and 1 had
       perimeters 100.8 and 60.7 mm and 44 % and 1 % of rim normals opposed (MILo
       `artifacts/A03_metric/_hole_closeup.py`, on the carved route's `sherd_2_clean.ply`). Find
       the same holes here (by position) and give both sets of numbers; they are different
       meshes, so a difference is reported, not fixed.
-- [ ] Summary written here, per route: sherds, holes (outlines excluded), and how many have 1,
+- [x] Summary written here, per route: split components, candidate holes (outlines excluded), and how many have 1,
       2 and 3 surfaces, with the span range of each group. No verdict on thresholds; the lead
       reads the renders, checks the grouping by eye, and sets the limits in ticket 03.
-- [ ] Final `sacct` State/ExitCode of every job recorded below.
+- [x] Final `sacct` State/ExitCode of every job recorded below.
 - [ ] Code tickets: branch merged into main and pushed, no job still running from it,
       worktree removed, branch deleted locally and on GitHub
 
@@ -107,3 +107,56 @@ Never write into either folder. All outputs go to a run directory (below).
   unchanged`; `bash -n scripts/experiments/hole_census.slurm` exited 0.
   The Spartan sidecar reports 373.733325 mm/unit from the dense reconstruction's blue base.
   This verifies the probe on known geometry, not the A03 census.
+- Registered Spartan job `37238010`, run `20261219-0149_d43363c_hole-census`, on commit
+  `d43363c`. The registry requires the physical working-area name:
+  `Photogrammetry/.scratch/clamp-hole-patch/issues/01-hole-census.md`. The first submission
+  attempt (`20261219-0148_d43363c_hole-census`) was refused before reaching Slurm because it
+  used the laptop repo name; it has no job ID and no run index row. `verified: sacct -X -j
+  37238010 -> COMPLETED 0:0`. The maximum endpoint shift was 0.41% of the plain axis extent
+  (x), below the 1% gate.
+
+### A03 read-out — candidate openings, not verified clamp holes
+
+| Route | Split components | Outlines | Other rims | 1 surface (span mm) | 2 surfaces | 3 surfaces | Unresolved |
+|---|---:|---:|---:|---|---|---|---|
+| Plain | 11 | 2 | 109 | 28 (1.92–6.30) | 7 (2.00–15.72) | 4 (2.17–5.30) | 70 (1.88–32.54) |
+| Eroded | 11 | 2 | 92 | 53 (1.28–32.94) | 25 (1.48–13.50) | 2 (9.03–16.38) | 12 (9.23–33.68) |
+
+`verified: check_render_inventory.py -> 22 whole-component views and 201 close-ups,
+one for each row not flagged outline; split manifests agree on retained component counts.`
+Pictures: `pottery-photogrammetry/artifacts/clamp-hole-patch/01/{plain,eroded}_sherds.png`
+and `{plain,eroded}_largest_openings.png`. The plate is visibly still present in component
+01 on both routes (13 plain and 5 eroded candidate rims). Some large red loops follow
+reconstruction remnants that stick out beyond the sherd; the plain view of component 03,
+loop 1 is an example. The default split removes faces at long edges; input face counts
+minus the sums over **all** components in `split/manifest.json` are 5,762 plain and
+4,593 eroded. This shows some input faces were removed before the census, not which
+particular rims were created by that operation. The outline and grouping rules cannot on
+their own select real clamp holes or identify clean clay for a trim. No patch dimensions or
+trim width are adopted from the raw totals.
+
+**Worked rim check:** on eroded component 03 loop 0, the 81 rim edges sum to 69.920745 mm
+around. An independent 0.025 mm grid search inside the best-fit projection finds an
+8.9330 mm circle diameter, versus 8.9409 mm in the CSV (difference 0.0079 mm). The first
+spot-check allocation, `37238198` (`FAILED 1:0`), could not recover the census rim
+with a greedy boundary walk at junctions. The second, `37238232` (`COMPLETED 0:0`),
+used the census's ordered rim but independently recomputed both measures.
+`verified: keep/rim_spot_v2.txt -> 81, 69.9207448685, 8.9330123953, 8.94090289`.
+
+**Carved-route cross-check:** in the named archived sherd 2 PLY, the first two rims by
+vertex count reproduce 100.81 mm / 44.39% opposed and 50.67 mm / 11.34% opposed.
+The second does not reproduce the ticket's 60.7 mm / 1% baseline; neither of the other
+two rims matches it. Both carved centres point to component `sherd_03_comp002` in the
+new routes. Around the first centre, the plain route has several rims (the nearest is
+6.86 mm away, 19.31 mm perimeter / 0%; the large visibly irregular rim is 12.03 mm away,
+79.81 mm / 24.64%). The eroded route also has multiple rims there (the nearest is 4.57 mm
+away, 9.20 mm / 0%; another is 4.95 mm away, 43.40 mm / 0%). This does not establish a
+one-to-one match. Around the second *recomputed* centre the nearest plain rim is 2.57 mm
+away, 56.97 mm / 4.08% (loop 2); the nearest eroded rim is 2.40 mm away, 69.92 mm / 0%
+(loop 0). Both are unresolved by the grouping rule. Do not equate either to the quoted
+60.7 mm reference.
+
+**Next step:** compare rim edges before and after the long-edge cut on the same input,
+exclude the plate, and check the remaining large rims against the clay and the clamp
+positions. Do not promote the current candidate count to a clamp-hole count or set
+ticket 03's limits from it. The worktree and run outputs are retained for that check.
