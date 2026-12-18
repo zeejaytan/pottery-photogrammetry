@@ -81,6 +81,23 @@ via marking), label "Rabati 16/07/25, D9.1, Loc 1103 (11322 from 2023), bag 323"
   writes under `Rabati2025/<group>/work_colmap_openmvs/`; the run dir holds the log and a
   README naming that output path. Polled from the laptop with `scripts/slurm_poll.sh`.
 
-- [ ] Both jobs reach a final sacct state, recorded here with ExitCode
+- **D04 added 2026-12-18 13:31** (user: "include d4 as well for mesh construction"). D04's
+  second clamp holds the shoulder sherd with the two dimples Claudia asked about
+  (`D:\17062026\D04\DSC_7256.JPG`). Photos were not on Spartan; uploaded JPG only via WSL
+  rsync. verified: `ls *.JPG | wc -l` -> 165 on Spartan = 165 JPG on D:. Same entry
+  (`run_tree.sh 17062026/D04 --no-milo`, MILo c0a6780). The goris file is now tracked in
+  MILo, so nothing was moved aside.
+
+  | Stage | D04 job |
+  |---|---|
+  | 1 SAM 3 masks | 37196528 |
+  | 2 SfM + arc gate | 37196529 |
+  | 3 OpenMVS mesh | 37196530 |
+  | 4 scale (plate) | 37196531 |
+  | 5 COLMAP meshes | 37196532 |
+
+  Run: `Photogrammetry/runs/20261218-1331_c0a6780_loc1103-runtree-D04`.
+
+- [ ] All three sets' jobs reach a final sacct state, recorded here with ExitCode
 - [ ] Per-sherd meshes rendered and looked at; break edges checked sherd by sherd
       (AGENTS.md) before any profile goes to Claudia
