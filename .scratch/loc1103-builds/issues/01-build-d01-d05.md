@@ -110,6 +110,24 @@ via marking), label "Rabati 16/07/25, D9.1, Loc 1103 (11322 from 2023), bag 323"
     16-CPU solve 2:51. gpu-a100-preempt is PreemptMode=CANCEL: if cancelled there, rerun
     `run_tree.sh 17062026/D04 --no-milo`. OpenMVS/scale/COLMAP-mesh jobs unchanged.
 
+- **D04 chain 37196528-32 lost 2026-12-18 14:08.** Masks 37196528 started on gpu-a100
+  (spartan-gpgpu109) and FAILED 1:0 after 2 s: `Not a conda environment:
+  .../tools/sam3` (log `MILo/logs/sam3_masks_37196528.log`); the other four were cancelled
+  by the dependency. Cause, not the partition: `tools/sam3` and `tools/sfm` were packed to
+  tarballs and removed in the 2026-11-03 tidy (job 34273440, INDEX files beside the
+  tarballs). D01/D05 would have failed the same way (masks and measure_base use sam3;
+  SfM, OpenMVS and COLMAP mesh use sfm).
+- **Restore job 37198077** (`Photogrammetry/runs/20261218-1413_none_loc1103-restore-envs`):
+  checks each tarball's md5 against its INDEX, unpacks to a temp folder, checks the entry
+  count against the MANIFEST, then moves into place. Tarballs kept. COMPLETED 0:0, 3:48.
+  verified: restore log -> sfm md5 544978d2 = INDEX, 71316 = 71316 entries; sam3 md5
+  338a6827 = INDEX, 42318 = 42318; `tools/sam3/bin/python -c "import numpy, torch"` ->
+  2.5.2, 2.10.0+cu128; `tools/sfm/bin/colmap` present.
+  Masks 37194054 (D01), 37194103 (D05) now `afterok:37198077`.
+- **D04 resubmitted** (same run dir, MILo c0a6780): masks 37198078 (afterok:37198077, any
+  A100 partition), SfM 37198079 (8 CPUs, any A100 partition), OpenMVS 37198080, scale
+  37198081, COLMAP meshes 37198082.
+
 - [ ] All three sets' jobs reach a final sacct state, recorded here with ExitCode
 - [ ] Per-sherd meshes rendered and looked at; break edges checked sherd by sherd
       (AGENTS.md) before any profile goes to Claudia
