@@ -63,7 +63,7 @@ colmap:
     ba_refine_principal_point: 0     # Fixed to prevent drift
     ba_refine_extra_params: 1
     num_threads: 8                   # Limit threads for stability
-    multiple_models: 0               # Only accept single unified model
+    multiple_models: 1               # 0 stops after the first model: 6/160 on 17062026/D01, 2/68 on A11
   image_undistorter:
     image_path: dense/images
     output_path: dense

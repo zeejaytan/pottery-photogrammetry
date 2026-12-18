@@ -9,6 +9,7 @@ import argparse
 import logging
 import os
 import shutil
+import struct
 from pathlib import Path
 
 import sys
@@ -62,6 +63,14 @@ def parse_args() -> argparse.Namespace:
         help="Run ArUco marker-based scale measurement after mapper (interactive).",
     )
     return parser.parse_args()
+
+
+def count_registered_images(model_dir: Path) -> int:
+    images_bin = model_dir / "images.bin"
+    if not images_bin.exists():
+        return 0
+    with images_bin.open("rb") as f:
+        return struct.unpack("<Q", f.read(8))[0]
 
 
 def remove_path(path: Path) -> None:
@@ -411,9 +420,17 @@ def main() -> int:
             )
         else:
             logger.warning(msg)
-            logger.warning("Using only the first model (largest). Other models will be ignored.")
 
-    model_dir = model_dirs[0]
+    # Directory names are creation order, not size: sparse/0 can be a 2-image model.
+    model_counts = {d: count_registered_images(d) for d in model_dirs}
+    for d in model_dirs:
+        logger.info("  model %s: %d registered images", d.name, model_counts[d])
+    model_dir = max(model_dirs, key=lambda d: model_counts[d])
+    if len(model_dirs) > 1:
+        logger.warning(
+            "Using the model with the most registered images: %s (%d). Others are ignored.",
+            model_dir.name, model_counts[model_dir],
+        )
 
     # Step 3.5: Optional sparse export for manual scaling
     if args.export_sparse:
