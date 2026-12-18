@@ -33,7 +33,7 @@ geometry is worse than missing geometry"); SfS++ `.scratch/pota-repro/issues/285
 (a scan gap read as a false break edge); `C:/PR/intent/U14-*.md` (added surface must be told
 apart from scanned surface).
 
-## Method and tool (researched 2026-12-18; proposed, waiting for the conservator's OK)
+## Method and tool (researched 2026-12-18; agreed by the conservator 2026-12-19)
 
 Full findings with sources: [method-research.md](method-research.md). Your own paper collection
 (`C:/PR/papers/`) has nothing on hole filling, marking added surface, or clamp occlusion
@@ -178,8 +178,8 @@ unattended session. These are the defaults; each is one config value and can be 
 | 04 | Known-answer, downstream and eye tests; switch the step on | task (runs, renders) | 03 |
 | 05 | Tool trial: CGAL's hole fill from the pipeline's Python 3.9 on Spartan | probe | none |
 
-Ticket 03 is blocked by 05 as well as 01: its steps 4-6 (triangulate, refine, fair) are to be
-replaced by CGAL's call once the conservator agrees the method and 05 shows the tool runs.
+Ticket 03 is blocked by 05 as well as 01: it calls CGAL through whichever route ticket 05 shows
+works on Spartan.
 
 ## Out of scope
 

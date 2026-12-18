@@ -33,6 +33,13 @@ worktree (never shown to the worker)
 - Report: did it run; the number of faces and vertices it says it added; whether those match
   the difference in counts; the largest distance of an added vertex from the true sphere, and
   whether any lies outside it, in mm; run time.
+- **The three part-by-part calls ticket 03 needs for holes over an edge**, each tried and
+  reported the same way (runs or not, error text verbatim): `triangulate_hole_polyline` on a
+  given closed list of points (half the hole's rim plus a straight line of points across it),
+  returning triangles; `refine` on those faces (density control factor √2), returning the
+  new faces and vertices; `fair` on a named set of vertices with `fairing_continuity` 1, all
+  others held fixed. Ticket 03 is designed around these; if any is missing from the bindings,
+  say which.
 
 ## Route B only if A fails: MeshRepair command line
 
@@ -40,7 +47,8 @@ worktree (never shown to the worker)
   `cgal-cpp` and `eigen`, with the conda package cache under
   `/data/gpfs/projects/punim2657/Photogrammetry/conda_pkgs` (never `~/.conda`). Run
   `meshrepair in.ply out.ply --continuity 1 --holes_only` on the same sphere and report the same
-  numbers.
+  numbers. MeshRepair has no part-by-part calls; if route B is the one that works, say so, and
+  the lead decides between a small C++ program on the same CGAL build and another route.
 
 ## How to run
 
