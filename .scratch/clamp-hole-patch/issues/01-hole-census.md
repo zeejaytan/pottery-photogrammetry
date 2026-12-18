@@ -156,7 +156,39 @@ away, 56.97 mm / 4.08% (loop 2); the nearest eroded rim is 2.40 mm away, 69.92 m
 (loop 0). Both are unresolved by the grouping rule. Do not equate either to the quoted
 60.7 mm reference.
 
-**Next step:** compare rim edges before and after the long-edge cut on the same input,
-exclude the plate, and check the remaining large rims against the clay and the clamp
-positions. Do not promote the current candidate count to a clamp-hole count or set
-ticket 03's limits from it. The worktree and run outputs are retained for that check.
+**Raw input check and batch search (2026-12-19).** The censused meshes are the output
+of `split_sherds.py` after its `break_long_edge_bridges` step (drops faces on edges above
+the 99.5th percentile). Checked the raw inputs before that step:
+
+- `A03 dense_fixed/scene_refined_mesh.ply` (373.733325 mm/unit): 16 components, 11 with
+  >=500 vertices. All ten sherds are watertight with 0 boundary loops; only the base
+  plate has one open outline loop (perimeter 648.3 mm, span 229.7 mm). Applying
+  `break_long_edge_bridges(quantile=0.995)` to that raw mesh makes all 11 large
+  components non-watertight; the census's 111 loops (109 non-outline + 2 outlines) are
+  split artifacts, not clamp holes. The split removed 5,762 faces before the census.
+- `A03 dense_eroded` raw: same ten watertight sherds (0 loops) and one open plate outline.
+- The masking step the conservator remembered is real: MILo
+  `slurm/dense_from_model.slurm` commit `d0a440a` (2026-08-17) masks the dense surface to
+  `masks_measure` (sherds + blue base, clamps/rod/dial dropped). Verified by IoU against
+  `masks_measure`: A03 `dense_fixed` (padded) and `dense_eroded`, A04 `dense_masked`, and
+  N01 `dense_incremental` all used it (`scene_refined_mesh_mm.scale.json` says "surface
+  masked to sherds+base"). `masks_user` for A04/N01 is that same set; A02's
+  `dense_masked` has no mask dir and is one fused 624 mm component.
+- None of those masked OpenMVS surfaces has open clamp holes: A04 `dense_masked` (10
+  sherds watertight, plate outline 648.4 mm) and N01 `scene_refined_mesh_mm` / chosen
+  `dense_test_scaled46_fuse5_mm` (10 sherds watertight, plate outline 656-669 mm) close
+  the clamp area over exactly like A03. Switching capture does not give open holes.
+- The only batch with actual open clamp holes is the A03 MILo carved route
+  (`silhouette_filter.py` / `carve_milo.slurm`, run only on A03_nomask with
+  `A03_dilated/masks_sherds`): `A03_metric/clean/sherd_{1,2,3}_clean.ply` hold the 11
+  openings on 3 sherds already recorded in the glossary; A04's local carved artifact has
+  holes too but is the worst capture and mixes two photo series; A02's carved artifact is
+  only the one SH6 sherd, not a batch.
+
+**Next step:** the census's open rims on the pipeline split sherds are the split's own
+long-edge cuts, not clamp holes; the raw masked meshes are closed over. Decide with the
+conservator whether to (a) re-run the census on the A03 carved route (3 clean sherds,
+11 openings), (b) fix the split/hole probe on raw meshes, or (c) record that the current
+masked OpenMVS route has no open clamp holes to patch. Do not promote the current
+candidate count to a clamp-hole count or set ticket 03's limits from it. The worktree and
+run outputs are retained for that check.
