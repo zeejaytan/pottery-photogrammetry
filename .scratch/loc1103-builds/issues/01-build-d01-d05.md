@@ -98,6 +98,18 @@ via marking), label "Rabati 16/07/25, D9.1, Loc 1103 (11322 from 2023), bag 323"
 
   Run: `Photogrammetry/runs/20261218-1331_c0a6780_loc1103-runtree-D04`.
 
+  Queue change 2026-12-18 ~13:55 (user: "see if there is faster queue for D04"). All GPU
+  partitions were full (0 idle nodes). Estimates: masks on gpu-a100-short 19 Dec 14:30;
+  SfM at 16 CPUs is forced onto gpu-a100, `--test-only` estimate 21 Dec 07:08.
+  `--test-only` was unreliable: moving masks alone to gpu-a100-preempt (test said 19 Dec
+  06:49) re-estimated to 21 Dec 01:10. Final settings, only A100 (these job types have
+  never run on L40S/H100):
+  - 37196528 masks: `partition=gpu-a100-short,gpu-a100,gpu-a100-preempt` -> est. 19 Dec 14:10.
+  - 37196529 SfM: 16 -> 8 CPUs (`NumCPUs=8 CpusPerTask=8`) so gpu-a100-short can take it,
+    same three partitions. Risk: 4 h limit; past 8-CPU solves took 0:03-1:21, the longest
+    16-CPU solve 2:51. gpu-a100-preempt is PreemptMode=CANCEL: if cancelled there, rerun
+    `run_tree.sh 17062026/D04 --no-milo`. OpenMVS/scale/COLMAP-mesh jobs unchanged.
+
 - [ ] All three sets' jobs reach a final sacct state, recorded here with ExitCode
 - [ ] Per-sherd meshes rendered and looked at; break edges checked sherd by sherd
       (AGENTS.md) before any profile goes to Claudia
