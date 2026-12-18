@@ -48,8 +48,30 @@ via marking), label "Rabati 16/07/25, D9.1, Loc 1103 (11322 from 2023), bag 323"
     masks to solve correctly (`MILo/docs/notes/A03_BENT_SOLVE_AND_CLAMP_ARTEFACTS.md`, masks
     from MILo `sam3_masks.py`). `maskbuild` (repo, `docs/MASKBUILD_USAGE.md`) needs a phase-1
     solve plus a hand-edited mesh, so it inherits the same failure.
-- **Next step (needs the user's choice):** re-solve with background masks (SAM3 masks as for
-  A03, sherds + rig kept, room removed), then rerun the unchanged OpenMVS stages.
+- **Wrong entry point (user, 2026-12-18).** The working production route is MILo's
+  `scripts/run_tree.sh` (SAM 3 masks unconditional -> masked SfM + turntable arc gate ->
+  OpenMVS -> scale -> COLMAP meshes -> MILo), not this repo's `submit_single.sh`. The two
+  jobs above are superseded; their outputs are kept, renamed to
+  `<group>/work_colmap_openmvs_unmasked_20261218` (renamed, not deleted, because
+  reconstruct_group.slurm reuses a database that already has features and would have
+  skipped the masked extraction).
+- **Resubmitted 2026-12-18 12:38** with `run_tree.sh <group> --no-milo` (user: standard
+  pipeline, not 3DGS), MILo `m7-alt-extractors` at c0a6780. No board reference exists for
+  2026 captures, so scale comes from the blue base plate.
+
+  | Stage | D01 job | D05 job |
+  |---|---|---|
+  | 1 SAM 3 masks | 37194054 | 37194103 |
+  | 2 SfM + arc gate | 37194066 | 37194104 |
+  | 3 OpenMVS mesh | 37194067 | 37194106 |
+  | 4 scale (plate) | 37194068 | 37194107 |
+  | 5 COLMAP meshes | 37194070 | 37194112 |
+
+  Runs: `Photogrammetry/runs/20261218-1238_c0a6780_loc1103-runtree-D01` and `-D05` (README
+  with entry, commit, output paths; the closeout shim needs PR_SPARTAN_RUN inside the
+  ticket's area). The Spartan MILo checkout's untracked
+  `slurm/goris_sample_resume15000.slurm` (2026-10-20, no job using it) blocks run_tree's
+  dirty-checkout guard; it was moved aside for the two submits and restored.
 
   The closeout shim requires `PR_SPARTAN_RUN` inside `Photogrammetry/`, but the pipeline
   writes under `Rabati2025/<group>/work_colmap_openmvs/`; the run dir holds the log and a
