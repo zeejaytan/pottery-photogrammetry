@@ -11,9 +11,11 @@ rims. One small probe script and one Slurm job; no pipeline change.
 
 **Blocked by:** None (can start immediately)
 
-**Status:** ready-for-agent
+**Status:** in-progress
+**Working in:** T3 Code / OpenCode Go (2026-12-19) (2026-12-19)
+**Branch:** 01-hole-census, in /c/PR/worktrees/pottery-photogrammetry/01
+**Worker:** opencode-go/deepseek-v4.1-flash
 
-**Worker:** unassigned
 
 **Budget:** small 3
 
