@@ -3,8 +3,9 @@
 **What this is:** a new pipeline step after the sherds are split out (`pipeline/bin/split_sherds.py`,
 stage 3). It finds the open holes the clamp jaws left in each sherd mesh and closes **all** of
 them, including those that run over a break edge or through the wall. Each surface the hole
-touches (inner face, break, outer face) is continued smoothly across it, and where two meet the
-fill makes a sharp crease, so the edge is rebuilt rather than rounded off. Every added vertex and
+touches (inner face, break, outer face) is continued smoothly across it, and where two meet, the
+edge inside the hole copies the shape of the scanned edge on either side: as sharp or as worn as
+the sherd's own edge, nothing invented. Every added vertex and
 triangle is marked **patched** in the PLY. The unpatched sherd is never overwritten.
 
 **Answers:** U23 (`C:/PR/intent/U23-does-patching-clamp-holes-stop-false-break-edges.md`)
@@ -52,13 +53,17 @@ which surface no camera saw.
    On sherd 2 the clamp holes sit along the top edge: hole 0 (perimeter 100.8 mm, up to ~27 mm
    across) runs through the wall with 44 % of its rim facing the opposite way; hole 1 (60.7 mm,
    ~18 mm across) notches the same edge (MILo `artifacts/A03_metric/renders/sherd_2_hole_closeups.png`).
-3. **Smooth shape, no copied relief, and the edge rebuilt sharp.** Each surface the hole
+3. **Smooth shape, no copied relief, and the edge copied from the sherd.** Each surface the hole
    touches (inner face, break, outer face) is continued smoothly across it (Liepa 2003:
    triangulate, refine to the surrounding triangle size, fair with two rings of real vertices
-   held fixed). Where two of those surfaces meet inside the hole, the fill makes a sharp crease
-   along their intersection. One smooth skin over a corner would round the edge off, which is a
-   wrong edgeline of another kind. The crease is an **inferred edgeline**: it lies on patched
-   vertices and is marked as such. Colour is "clone-stamped" from the neighbouring face when the mesh has colour;
+   held fixed). Where two of those surfaces meet inside the hole, the edge follows the rest of
+   the sherd: its cross-section is measured on the scanned edge just outside the hole on each
+   side and carried across, blended from one side to the other. The patch makes it neither
+   sharper nor more rounded than the sherd's own edge (conservator, 2026-12-18: "not sharper or
+   rounded off, it should follow rest of the sherds, don't invent anything"). If the surfaces
+   either side do not meet in a continuing edge, the hole fails and is reported rather than
+   guessed. The edge through the patch is an **inferred edgeline**: it lies on patched vertices
+   and is marked as such. Colour is "clone-stamped" from the neighbouring face when the mesh has colour;
    **today's sherd meshes carry none** (positions and normals only), so the colour part does
    nothing yet and is not built in this spec.
 4. **No bulge.** No patched vertex stands outside any of the surrounding surfaces by more
@@ -107,7 +112,7 @@ unattended session. These are the defaults; each is one config value and can be 
   scan noise, measured on the same rings.
 - **Record file.** `sherd_NNN_patched.json`: per hole, an id, centre (x, y, z, mm), rim
   vertex count, perimeter (mm), span (largest rim-to-rim distance, mm), surfaces touched
-  (1-3) and kind (`face`, `edge`, `through-wall`), area added (mm²), inferred crease length
+  (1-3) and kind (`face`, `edge`, `through-wall`), area added (mm²), inferred edge length
   (mm), worst outward step before and after the 0.1 mm clamp (mm), the `large` flag, and the
   outcome (`patched`, `outline`, or `failed: <reason>`); per mesh, the input path, the
   mm-per-unit and where it came from, the method (`liepa2003-multisurface`), the git commit

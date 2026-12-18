@@ -1,9 +1,10 @@
-# 03: Patch step — fill every hole, rebuild edges sharp, mark `origin` = 1, write the record
+# 03: Patch step — fill every hole, carry scanned edges across, mark `origin` = 1, write the record
 
 **What to build:** a pipeline step that reads every split sherd and closes **every** open hole,
 including holes that run over a break edge or through the wall. Each surface the hole touches is
-continued smoothly across it; where two meet, the fill makes a sharp crease, so the edge is
-rebuilt rather than rounded off. It writes a new PLY in which every vertex and triangle carries
+continued smoothly across it, and where two meet, the edge inside the hole copies the shape of
+the scanned edge on either side of it: as sharp or as worn as the sherd's own edge, nothing
+invented. It writes a new PLY in which every vertex and triangle carries
 `origin` (0 scanned, 1 patched), and a JSON record of what was added. The split sherd is never
 changed. Spec: `../spec.md` (decisions 2, 3 and 7 as corrected by the conservator on 2026-12-18).
 
@@ -77,15 +78,32 @@ https://github.com/russelmann/hole-filling-liepa, https://github.com/kentechx/ho
 6. **Fair** (Liepa §3.3): bi-Laplace with the uniform umbrella operator over patch + two rings,
    interior patch vertices unknown, rim and both rings fixed (`scipy.sparse.linalg.spsolve`).
    For `n_surfaces` = 1, this is the shape; go to step 8.
-7. **Rebuild the edge** (`n_surfaces` ≥ 2). For each interior patch vertex `p`, project it onto
-   every surface quadric along that surface's `n_j`, giving `p_j`. The sherd is the solid on the
-   inner side of every surface near the hole, so the boundary point is the projection that lies
-   inside (not outside by more than 1e-6 mm) all the other surfaces; when several qualify, take
-   the one closest to `p`. Move `p` there and label it with that surface. Then sharpen: every
-   patch edge whose two ends carry different labels crosses the crease; for each such vertex,
-   snap it onto the intersection curve of its two surfaces when it lies within half the mean
-   edge length of it (Newton steps on the two quadric equations, from `p`). The patch vertices
-   lying on the intersection curve are the **inferred crease**; record its length in mm.
+7. **Carry the scanned edge across** (`n_surfaces` ≥ 2). The edge inside the hole must follow
+   the sherd's own edge on either side of it, as sharp or as worn as that edge is: never
+   sharpened, never rounded by a rule (conservator, 2026-12-18: "not sharper or rounded off, it
+   should follow rest of the sherds, don't invent anything").
+   - **Envelope.** For each interior patch vertex `p`, project it onto every surface quadric
+     along that surface's `n_j`. The sherd is the solid on the inner side of every surface near
+     the hole, so take the projection that lies inside (not outside by more than 1e-6 mm) all
+     the other surfaces; when several qualify, the one closest to `p`. Call it `e(p)` and label
+     `p` with that surface. The two surfaces of each edge meet along their intersection curve
+     `C` (Newton steps on the two quadric equations).
+   - **Where the edge enters the hole.** For each pair of adjacent surfaces, the rim vertices
+     where the ring's normal group changes from one to the other: two entry points per edge
+     crossing (an `edge` hole has two, a `through-wall` hole four). If `C` passes more than
+     0.5 mm from the scanned edge at either entry point (the ring vertices there with the
+     steepest dihedral angle), the surfaces do not continue cleanly: `failed: edge-does-not-continue`.
+   - **The scanned edge's profile, either side.** On each side of the hole, take the ring
+     vertices within 3 mm of `C` and within 5 mm of that entry point. For each, its distance `s`
+     from `C` (measured along the surface) and its depth `d` below the envelope (how far inside
+     the two fitted surfaces it sits). Bin by `s` at 0.25 mm and take the median `d` per bin:
+     this is the edge's profile there, `d_A(s)` and `d_B(s)`. A sharp edge gives `d` ≈ 0 at
+     every `s`; a worn one gives a depth that falls to 0 a few mm from `C`. No profile is assumed.
+   - **Apply it.** For each patch vertex within 3 mm of `C`: `t` = its fraction along `C`
+     from entry A to entry B; depth = `(1 − t) d_A(s) + t d_B(s)`; move it from `e(p)` inward by
+     that depth, along the bisector of the two surfaces' `n_j`. Every other patch vertex stays
+     at `e(p)`. Nothing else shapes the edge: no snapping, no smoothing after this step.
+   - Vertices within 0.5 mm of `C` are the **inferred edge**; record its length in mm.
 8. **No bulge:** for each new vertex and each surface, the signed offset `s` along `n_j` from
    that surface. Record the largest `s` over all (`bulge_before_mm`). A vertex with
    `s > max_bulge_mm` for some surface moves back along that `n_j` to exactly `max_bulge_mm`.
@@ -93,8 +111,8 @@ https://github.com/russelmann/hole-filling-liepa, https://github.com/kentechx/ho
    offset from its own surface (`dip_mm`, reported, not limited).
 9. **Write** original vertices then new ones, original faces then new ones;
    `vertex_attributes["origin"]` and `face_attributes["origin"]` as `uint8` (0 original, 1 new),
-   and `vertex_attributes["crease"]` as `uint8` (1 on the inferred crease, else 0). Export
-   binary PLY. **Re-load the written file** and fail loudly if `origin` or `crease` is missing
+   and `vertex_attributes["inferred_edge"]` as `uint8` (1 on the inferred edge, else 0). Export
+   binary PLY. **Re-load the written file** and fail loudly if `origin` or `inferred_edge` is missing
    or its counts differ: a silently dropped marking is the one failure this step must never have.
 10. **Record** `sherd_NNN_patched.json` per mesh (fields in `../spec.md`, "Record file"), one
     entry per loop. A mesh with no holes still gets its PLY (all `origin` 0) and a record with
@@ -126,15 +144,20 @@ Synthetic meshes, mm-per-unit 1:
   vertex within 0.1 mm outside the true sphere; original vertex array byte-identical;
 - **large face hole:** the same sphere, a hole about 20 mm across: `patched`, `large` flag;
   every new vertex within 0.1 mm outside the true sphere;
-- **edge hole:** a closed slab 60 x 40 x 8 (box, subdivided to ~0.5 mm edges), a hole about
-  12 mm across cut over one long edge: `patched`, `edge`, two surfaces; every new vertex within
-  0.2 mm of the true box surface; the crease vertices within 0.2 mm of the true edge line, and
-  the crease length within 10 % of the cut's length along the edge;
-- **through-wall hole:** the same slab, a notch about 15 mm across cut through the 8 mm wall at
-  one edge (removing faces of both large faces and the edge face between them): `patched`,
-  `through-wall`, three surfaces; both true edges rebuilt to within 0.2 mm;
+- **sharp edge hole:** a closed slab 60 x 40 x 8 (box, subdivided to ~0.5 mm edges), a hole
+  about 12 mm across cut over one long edge: `patched`, `edge`, two surfaces; every new vertex
+  within 0.2 mm of the true box surface, so the patched edge is as sharp as the box's;
+- **worn edge hole:** the same slab with that long edge rounded to a 1.5 mm radius
+  (fillet) before the hole is cut: every new vertex within 0.2 mm of the true rounded surface,
+  so the patched edge is rounded to the same radius, no sharper and no rounder;
+- **edge that changes along its length:** the fillet radius running from 0.5 mm on one side
+  of the hole to 2.0 mm on the other: every new vertex within 0.2 mm of the true surface
+  (the profile is interpolated between the two sides, not taken from one);
+- **through-wall hole:** the sharp slab, a notch about 15 mm across cut through the 8 mm wall
+  at one edge (removing faces of both large faces and the edge face between them): `patched`,
+  `through-wall`, three surfaces; both edges within 0.2 mm of the true ones;
 - **open sheet:** a sphere cap: its outline is `outline`, never filled;
-- `origin` and `crease` survive write and re-load on vertices and faces, with counts equal to
+- `origin` and `inferred_edge` survive write and re-load on vertices and faces, with counts equal to
   what was added; the input file's bytes unchanged;
 - the CLI refuses a missing `--mm-per-unit` and `--out-dir` equal to `--in-dir`, and exits 3
   when a hole fails (force one with a non-manifold rim fixture that cannot be split).

@@ -19,7 +19,7 @@ contact sheet the conservator signs off.
 turns out to need goes back as a DeepSeek ticket
 
 **Needs-eye:** `pottery-photogrammetry/artifacts/clamp-hole-patch/04/contact_sheet/` — one
-before/after close-up per hole, patched surface in a different colour and the inferred crease
+before/after close-up per hole, patched surface in a different colour and the inferred edge
 drawn; the conservator's note on it is the record
 
 ## Test 1 — known answer (A03, Spartan)
@@ -30,22 +30,26 @@ Three kinds, sizes spanning the range ticket 01 measured on real clamp holes (sm
 largest span, at least three sizes per kind):
 
 - **face:** five places per sherd on the inner or outer face, away from any edge;
-- **edge:** five places per sherd straddling a sharp, well-photographed break edge (a fold
+- **edge:** five places per sherd straddling a well-photographed break edge, sharp and worn ones both (a fold
   vertex run in `scripts/experiments/render_fold.py`), cut so the hole takes both sides of it;
 - **through-wall:** where the wall's edge is well photographed on both faces, three notches
   per sherd through the wall at an edge, as the clamp holes on sherd 2 are.
 
 For every patched vertex, its signed distance along the outward normal to the **removed real
 surface** (the cut faces), in mm. For edge and through-wall holes also: the distance from each
-inferred crease vertex to the **real edge** it replaces (the fold-vertex run in the cut faces),
+inferred-edge vertex to the **real edge** it replaces (the fold-vertex run in the cut faces),
 in mm.
 
 - Per hole: median absolute deviation, 95th-percentile outward deviation, deepest dip; for
-  edge and through-wall holes, the median and largest crease-to-real-edge distance.
+  edge and through-wall holes, the median and largest inferred-to-real-edge distance, and the
+  **edge shape**: for patched vertices within 3 mm of the edge, the median signed deviation from
+  the removed real surface, positive where the patch is sharper than the real edge, negative
+  where it is rounder.
 - That sherd's own scan noise: the RMS residual of the ring vertices from each fitted quadric
   (written in ticket 03's record), for the same hole.
 - **Pass, per hole:** 95th-percentile outward deviation ≤ that scan noise, and (edge,
-  through-wall) median crease-to-real-edge distance ≤ 0.5 mm. Report how many holes pass, by
+  through-wall) median inferred-to-real-edge distance ≤ 0.5 mm and the edge-shape deviation,
+  either sign, no larger than the scan noise. Report how many holes pass, by
   kind and size; no averaging across kinds or sizes. The 0.5 mm is a first figure for the
   conservator to confirm: a quarter of the 2 mm edgeline bar in `docs/glossary.md`.
 
@@ -70,7 +74,7 @@ second break edge (`SfSpp_preprocessing/AGENTS.md`, "Corpus caveats"; its ticket
    not against zero.
    - **Pass:** the false edgeline segment along the gap is absent from all three patched builds
      and present in the originals, and no new segment appears at the patch rim. If the gap
-     touches a real break, the edgeline through the patch follows the inferred crease: report
+     touches a real break, the edgeline through the patch follows the inferred edge: report
      that segment's length and its distance from the authors' line separately, never inside
      the edgeline score.
    - Render each Bl0 over the mesh, original and patched, at a view that shows the gap.
@@ -80,7 +84,7 @@ second break edge (`SfSpp_preprocessing/AGENTS.md`, "Corpus caveats"; its ticket
 The contact sheet in `Needs-eye:` covers every hole from test 1, the C 01 and J 01 patches, and
 every real A03 clamp hole, each labelled with its kind, span and outcome, `large` holes first.
 Edge and through-wall patches are shown at two views: facing the hole, and along the rebuilt
-edge, with the inferred crease drawn. Staged as a visual-qa pair only if the conservator asks to turn a sherd.
+edge, with the inferred edge drawn. Staged as a visual-qa pair only if the conservator asks to turn a sherd.
 
 ## Then
 
@@ -92,7 +96,7 @@ edge, with the inferred crease drawn. Staged as a visual-qa pair only if the con
 
 ## Acceptance
 
-- [ ] Test 1 table (per hole: kind, span, median, p95 outward, dip, scan noise, crease
+- [ ] Test 1 table (per hole: kind, span, median, p95 outward, dip, scan noise, edge
       distance where it applies, pass) with the run id.
 - [ ] Test 2: the gap sizes and decisions; if patched, Bl0 on six builds against the spread,
       with renders.
