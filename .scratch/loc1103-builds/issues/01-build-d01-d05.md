@@ -128,6 +128,31 @@ via marking), label "Rabati 16/07/25, D9.1, Loc 1103 (11322 from 2023), bag 323"
   A100 partition), SfM 37198079 (8 CPUs, any A100 partition), OpenMVS 37198080, scale
   37198081, COLMAP meshes 37198082.
 
+- **D04 chain 37198078-82 lost 2026-12-18 14:24.** Masks FAILED 1:0 after 15 s on
+  spartan-gpgpu109: `GatedRepoError 401` for `facebook/sam3/resolve/main/config.json`
+  (transformers checks the hub online before using the cache). On the login node the same
+  call succeeds both online and with `HF_HUB_OFFLINE=1` (token present in
+  `~/.cache/huggingface/token`); cause on the compute node not found. Weights are cached
+  (snapshot 3c879f39 = hub sha), so the jobs need no network.
+- **Resubmitted 14:31 with `HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1` exported** (sbatch
+  default `--export=ALL`; run_tree's two `--export` overrides keep `ALL`; SBATCH_EXPORT
+  unset). No code change. Follow-up: put `export HF_HUB_OFFLINE=1` in sam3_masks,
+  measure_base and scale_from_board in MILo (needs a ticket; laptop MILo checkout is behind
+  and has someone's uncommitted change).
+
+  | Stage | D01 | D04 | D05 |
+  |---|---|---|---|
+  | 1 masks | 37198682 | 37198676 | 37198687 |
+  | 2 SfM + arc gate | 37198683 | 37198677 | 37198688 |
+  | 3 OpenMVS | 37198684 | 37198678 | 37198689 |
+  | 4 scale (plate) | 37198685 | 37198679 | 37198690 |
+  | 5 COLMAP meshes | 37198686 | 37198680 | 37198691 |
+
+  D04 masks and SfM again on any A100 partition, SfM at 8 CPUs. Runs: D04 same dir; D01/D05
+  `Photogrammetry/runs/20261218-1431_c0a6780_loc1103-runtree-D0{1,5}-offline`.
+  **Old D01/D05 chains (37194054-70, 37194103-12) are on `scontrol hold`, not cancelled**:
+  cancel needs the user's OK.
+
 - **Pipeline check 2026-12-18 14:40** (user: "check if full pipeline is all functional, and
   any have new version"). Static only; the queued jobs are the run test. All paths the
   five stages name exist; each stage's Python script loads (`--help` rc=0 in its own env);
