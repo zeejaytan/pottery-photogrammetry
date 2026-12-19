@@ -578,7 +578,7 @@ def main() -> int:
             run_command([
                 "bash", str(Path(__file__).parent / "undistort_masks.sh"),
                 str(src_masks), str(model_dir), str(dense_dir),
-                str(work_dir / "masks"), max_size,
+                str(dense_dir / "masks"), max_size,
             ], logger=logger, env=env)
 
     logger.info("COLMAP pipeline complete for %s", tree_dir.name)

@@ -199,6 +199,24 @@ def main() -> int:
             ["--number-views-fuse", str(densify_cfg["number_views_fuse"])]
         )
 
+    # Surface masks (masks_measure, undistorted by ticket 09): clamps, rod and dial must
+    # not end up in the mesh. OpenMVS silently ignores a mask path that does not resolve.
+    masks_cfg = context.config.get("masks", {}) or {}
+    mvs_mask_cfg = openmvs_cfg.get("masks", {}) or {}
+    if masks_cfg.get("enabled", False) and mvs_mask_cfg.get("enabled", True):
+        mask_dir = dense_dir / mvs_mask_cfg.get("subdir", "masks/openmvs")
+        images_dir = dense_dir / "images"
+        n_images = len([p for p in images_dir.iterdir() if p.is_file()]) if images_dir.is_dir() else 0
+        n_masks = len(list(mask_dir.glob("*.mask.png"))) if mask_dir.is_dir() else 0
+        if n_images == 0 or n_masks != n_images:
+            raise PipelineError(
+                f"Surface masks missing or incomplete: {mask_dir} has {n_masks} "
+                f"*.mask.png for {n_images} undistorted images; run the mask stage and "
+                "mask undistortion first")
+        mask_arg = str(mask_dir).rstrip("/\\") + os.sep
+        densify_cmd.extend(["--mask-path", mask_arg, "--ignore-mask-label", "0"])
+        logger.info("Using %d surface masks from %s", n_masks, mask_dir)
+
     logger.info("Generating dense point cloud (full resolution, %d support views)...",
                 densify_cfg.get("number_views", 6))
     run_command(densify_cmd, logger=logger, cwd=work_dir)

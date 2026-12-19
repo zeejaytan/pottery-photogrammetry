@@ -82,6 +82,9 @@ colmap:
     max_image_size: 6000
 openmvs:
   cuda_device: 0
+  masks:
+    enabled: true
+    subdir: masks/openmvs
   interface:
     image_folder: dense/images      # Undistorted images from COLMAP
   densify:
