@@ -73,6 +73,8 @@ colmap:
     use_gpu: 1
     guided_matching: 1               # Stabilizes geometry across height rings
     num_workers: 16
+    two_view_max_error: 10           # 4 or 10 for 5568x3712 frames (MILo reconstruct_group.slurm:73-75); COLMAP default 4
+    compute_relative_pose: 1         # compute relative poses with the calibrated camera (MILo:278-297)
   mapper:
     init_min_tri_angle: 2.0          # Further relaxed from 4.0 for small-baseline turntable
     abs_pose_min_num_inliers: 15     # Reduced from 20 to accept more images

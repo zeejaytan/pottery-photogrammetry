@@ -8,9 +8,10 @@ in the matcher (`TwoViewGeometry.compute_relative_pose 1`). Ported from ticket 0
 
 **Blocked by:** None (can start immediately)
 
-**Status:** ready-for-agent — confirmed on Spartan 2026-12-19: pinned COLMAP 3.9 (commit ff8842e7) accepts both `--TwoViewGeometry.max_error` (default 4) and `--TwoViewGeometry.compute_relative_pose` (default 0); `colmap exhaustive_matcher -h` recorded in Comments
+**Status:** resolved
+**Branch:** 13-port-matching-epipolar, in /c/PR/worktrees/pottery-photogrammetry/13
+**Worker:** opencode-go/deepseek-v4.1-flash
 
-**Worker:** unassigned
 
 **Budget:** small 3
 
@@ -55,3 +56,5 @@ change the `max_error` default of any other matcher.
 ## Comments
 
 - 2026-12-19, ssh spartan one-shot check: `colmap exhaustive_matcher -h` under module `COLMAP/3.9-CUDA-11.7.0` shows `--TwoViewGeometry.max_error arg (=4)` and `--TwoViewGeometry.compute_relative_pose arg (=0)`; both flags exist in the pinned build, so ticket is unblocked.
+
+- 2026-12-19, opencode-go/deepseek-v4.1-flash: run_colmap.py exhaustive_matcher maps two_view_max_error -> --TwoViewGeometry.max_error and compute_relative_pose -> --TwoViewGeometry.compute_relative_pose; config sets 10 and 1. Confirmed flags on pinned COLMAP 3.9 help; py_compile/yaml pass.
