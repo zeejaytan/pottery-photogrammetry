@@ -14,6 +14,7 @@ from typing import List, Tuple
 import trimesh
 
 from lib.pipeline_utils import PipelineContext, PipelineError
+from lib.scale_sidecar import UNREADABLE, carry_sidecar, check_parent_sidecar
 
 
 def parse_args() -> argparse.Namespace:
@@ -148,6 +149,9 @@ def main() -> int:
 
     context = PipelineContext.from_config_path(args.config)
     mesh_path, output_dir = determine_paths(args, context)
+    ok, why = check_parent_sidecar(mesh_path)
+    if not ok:
+        raise PipelineError("REFUSED: " + why)
     output_dir.mkdir(parents=True, exist_ok=True)
 
     validation_cfg = context.config.get("validation", {})
@@ -165,6 +169,20 @@ def main() -> int:
         min_component_vertices,
         min_component_area,
     )
+    for rec in records:
+        if rec["status"] == "SKIP":
+            continue
+        out_p = output_dir / rec["file"]
+        outcome, message = carry_sidecar(
+            mesh_path, out_p,
+            operation="split_and_validate.py: per-sherd connected component export",
+            note="splitting a mesh does not change its units",
+        )
+        if outcome == UNREADABLE:
+            out_p.unlink(missing_ok=True)
+            raise PipelineError(
+                "parent scale record became unreadable mid-run; the sherd was deleted "
+                "rather than left without one")
 
     report_path = write_report(output_dir, records)
     logger.info("Wrote validation report to %s", report_path)
