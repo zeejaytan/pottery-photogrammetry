@@ -243,7 +243,14 @@ def make_cut_sphere(radius=RADIUS_MM, subdivisions=SUBDIVISIONS,
     centroids = V[F].mean(axis=1)
     remove = np.linalg.norm(centroids - center, axis=1) < float(hole_radius)
     F_cut = F[~remove].copy()
-    mesh = trimesh.Trimesh(vertices=V, faces=F_cut, process=False)
+    used = np.zeros(len(V), dtype=bool)
+    if len(F_cut):
+        used[F_cut.ravel()] = True
+    remap = np.full(len(V), -1, dtype=np.int64)
+    remap[used] = np.arange(int(used.sum()), dtype=np.int64)
+    V_cut = V[used].copy()
+    F_cut = remap[F_cut]
+    mesh = trimesh.Trimesh(vertices=V_cut, faces=F_cut, process=False)
     try:
         winding = bool(mesh.is_winding_consistent)
     except Exception:
@@ -251,7 +258,7 @@ def make_cut_sphere(radius=RADIUS_MM, subdivisions=SUBDIVISIONS,
     loops = find_boundary_loops(F_cut)
     rim = loops[0] if len(loops) == 1 else []
     if rim:
-        rim_pts = V[np.asarray(rim, dtype=np.int64)]
+        rim_pts = V_cut[np.asarray(rim, dtype=np.int64)]
         rim_center = rim_pts.mean(axis=0)
         rim_radii = np.linalg.norm(rim_pts - rim_center, axis=1)
         hole_span = float(2.0 * float(np.mean(rim_radii)))
@@ -267,12 +274,13 @@ def make_cut_sphere(radius=RADIUS_MM, subdivisions=SUBDIVISIONS,
     meta = {
         "radius_mm": float(radius),
         "radius": float(radius),
-        "vertex_count": int(len(V)),
-        "n_vertices": int(len(V)),
+        "vertex_count": int(len(V_cut)),
+        "n_vertices": int(len(V_cut)),
         "face_count": int(len(F_cut)),
         "n_faces": int(len(F_cut)),
         "input_face_count": int(len(F)),
         "removed_face_count": int(remove.sum()),
+        "dropped_unconnected_vertices": int((~used).sum()),
         "rim_vertex_count": int(len(rim)),
         "rim_vertices": int(len(rim)),
         "boundary_loop_count": int(len(loops)),
@@ -582,6 +590,7 @@ def probe_triangulate_refine_and_fair_hole(ctx, out_dir, V, F, meta):
     for label, call in candidates:
         try:
             with tempfile.TemporaryDirectory(prefix="cgal_trial_") as td:
+                print(f"[trial] trying {label}", flush=True)
                 P = load_polyhedron_from_arrays(ctx, V, F, td, "cut_sphere")
                 h = find_border_halfedge(P)
                 nv_before = int(P.size_of_vertices())
@@ -991,6 +1000,16 @@ def run_trial(out_dir):
         results["import_traceback"] = ctx["import_traceback"]
     if ctx.get("class_import_error"):
         results["class_import_error"] = ctx["class_import_error"]
+    results_path = os.path.join(out_dir, "trial_results.json")
+
+    def _flush_results():
+        with open(results_path, "w", encoding="utf-8") as f:
+            json.dump(results, f, indent=2, sort_keys=False)
+            f.write("\n")
+
+    print("[trial] available_symbols: %s" % (results["available_symbols"],), flush=True)
+    _flush_results()
+
     if ctx.get("fatal_error"):
         err = ctx["fatal_error"]
         for name in OP_NAMES:
@@ -998,6 +1017,7 @@ def run_trial(out_dir):
             r["error_verbatim"] = err
             r["attempts"] = [{"signature": "import CGAL", "error_verbatim": err}]
             results[name] = r
+        _flush_results()
     else:
         probe_calls = [
             ("triangulate_refine_and_fair_hole",
@@ -1008,6 +1028,7 @@ def run_trial(out_dir):
             ("fair", lambda: probe_fair(ctx, V, F, meta, rim_indices)),
         ]
         for name, call in probe_calls:
+            print("[trial] starting probe: %s" % (name,), flush=True)
             try:
                 results[name] = call()
             except Exception as exc:
@@ -1016,10 +1037,9 @@ def run_trial(out_dir):
                 r["traceback"] = _tb_text()
                 r["attempts"] = [{"signature": "probe wrapper", "error_verbatim": r["error_verbatim"]}]
                 results[name] = r
-    results_path = os.path.join(out_dir, "trial_results.json")
-    with open(results_path, "w", encoding="utf-8") as f:
-        json.dump(results, f, indent=2, sort_keys=False)
-        f.write("\n")
+            _flush_results()
+            print("[trial] finished probe: %s (ran=%s)" % (name, results[name].get("ran")), flush=True)
+    _flush_results()
     print("cgal_fill_trial: sphere r=%.1f mm, %d vertices, %d faces, rim %d, hole span %.3f mm, winding=%s"
           % (meta["radius_mm"], meta["vertex_count"], meta["face_count"],
              meta["rim_vertex_count"], meta["hole_span_mm"], meta["winding_consistent"]))

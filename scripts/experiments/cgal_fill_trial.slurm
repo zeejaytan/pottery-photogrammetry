@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 #SBATCH --account=punim2657
-#SBATCH --partition=sapphire,cascade
+#SBATCH --partition=sapphire
 #SBATCH --time=00:30:00
 #SBATCH --mem=16G
 #SBATCH --cpus-per-task=2

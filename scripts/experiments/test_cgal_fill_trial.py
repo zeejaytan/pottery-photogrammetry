@@ -77,8 +77,10 @@ class CutSphereTests(unittest.TestCase):
             path = Path(td) / "input_hole_sphere.ply"
             self.assertTrue(path.is_file())
             V, F = cft.load_mesh_arrays(path)
-            self.assertEqual(len(V), 10242)
+            self.assertEqual(len(V), 10235)
             self.assertEqual(len(F), 20452)
+            # Every vertex must be referenced (unconnected vertices crash CGAL Polyhedron_3).
+            self.assertEqual(len(np.unique(F.ravel())), len(V))
             radii = np.linalg.norm(V, axis=1)
             self.assertLess(float(np.max(np.abs(radii - 40.0))), 1e-9)
             self.assertEqual(len(cft.find_boundary_loops(F)), 1)
