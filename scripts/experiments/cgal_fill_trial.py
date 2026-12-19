@@ -513,23 +513,10 @@ def load_polyhedron_from_arrays(ctx, V, F, tempdir, tag="mesh"):
 
 
 def find_border_halfedge(P):
-    errors = []
-    try:
-        if hasattr(P, "border_halfedges"):
-            hs = list(P.border_halfedges())
-            if hs:
-                return hs[0]
-            errors.append("P.border_halfedges() returned no halfedges")
-    except Exception as exc:
-        errors.append("P.border_halfedges(): " + _exc_text(exc))
-    try:
-        for h in P.halfedges():
-            if h.is_border():
-                return h
-        errors.append("P.halfedges() contained no border halfedge")
-    except Exception as exc:
-        errors.append("P.halfedges(): " + _exc_text(exc))
-    raise RuntimeError("; ".join(errors) if errors else "no border halfedge found")
+    for h in P.halfedges():
+        if h.is_border():
+            return h
+    raise RuntimeError("P.halfedges() contained no border halfedge")
 
 
 def _point_xyz(p):
