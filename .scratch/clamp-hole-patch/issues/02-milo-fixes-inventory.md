@@ -99,4 +99,5 @@ those meshes rather than their units/crop/masks writ large.
 - `verified: git -C C:/PR/worktrees/pottery-photogrammetry/02 status --short -> only this ticket
   file modified (checked before commit)`.
 - 2026-12-19: the lead's port tickets are issues 06-30, one per open row of the table
-  (rows 01-03 done, row 18 equivalent present). None is ported yet.
+  (rows 01-03 done, row 18 equivalent present). 22 are resolved and merged in branch
+  06-port-sam3-mask-stage (commit bcca9bf); 13, 15 and 16 remain needs-info pending COLMAP 3.9 flag check/upgrade.
