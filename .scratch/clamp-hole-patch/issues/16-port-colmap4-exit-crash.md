@@ -8,8 +8,7 @@ the stage is judged by the artefacts it produced. Ported from ticket 02 row 14.
 
 **Blocked by:** decision to upgrade COLMAP (ticket 15); do not run while on COLMAP 3.9
 
-**Status:** needs-info — only relevant with COLMAP 4.x; current pin is COLMAP 3.9
-(`pipeline/config/pipeline_config.yaml:40`)
+**Status:** ready-for-agent — user 2026-12-19: use the upgraded COLMAP (4.1.1 at `/data/gpfs/projects/punim2657/tools/sfm/bin/colmap`) and pin no version
 
 **Worker:** unassigned
 
@@ -50,3 +49,7 @@ non-COLMAP commands.
 - [ ] A mocked COLMAP call returning 139 with the expected artefact written is treated as
   success; with the artefact missing it raises with the artefact named.
 - [ ] A non-zero status other than 139 still raises.
+
+## Comments
+
+- 2026-12-19: upgraded COLMAP selected; shutdown SIGSEGV tolerance applies to colmap commands only, with artefact checks after each step.

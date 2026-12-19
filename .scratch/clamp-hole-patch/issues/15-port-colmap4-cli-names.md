@@ -10,9 +10,7 @@ options) that 4.1.1 requires. Ported from ticket 02 row 13.
 **Blocked by:** decision to upgrade COLMAP (not a ticket); do not run while the repo is on
 COLMAP 3.9
 
-**Status:** needs-info — current repo is pinned to COLMAP 3.9
-(`pipeline/config/pipeline_config.yaml:40`) and the 3.9 names are correct there; port only
-together with a COLMAP upgrade
+**Status:** ready-for-agent — user 2026-12-19: use the upgraded COLMAP and pin no version. Switch config to `/data/gpfs/projects/punim2657/tools/sfm/bin/colmap` (COLMAP 4.1.1 confirmed by `-h`), drop the Lmod `COLMAP/3.9` module, and make option prefixes version-detected at run time.
 
 **Worker:** unassigned
 
@@ -52,3 +50,7 @@ in this ticket unless the upgrade is the decision that unblocks it.
 - [ ] On COLMAP 4.x, `colmap feature_extractor` and `exhaustive_matcher` parse every option
   (no "unrecognised option").
 - [ ] On COLMAP 3.9 (if runtime-selected), the commands are unchanged.
+
+## Comments
+
+- 2026-12-19, ssh spartan check: `/data/gpfs/projects/punim2657/tools/sfm/bin/colmap -h` -> COLMAP 4.1.1 (commit a0d785f, CUDA). 4.1.1 help shows FeatureExtraction.{use_gpu,gpu_index,max_image_size,num_threads}, FeatureMatching.{use_gpu,gpu_index,guided_matching,num_threads}, SiftExtraction/SiftMatching for SIFT options. `module avail COLMAP` finds no module.
