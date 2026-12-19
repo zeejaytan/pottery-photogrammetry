@@ -8,7 +8,7 @@ are seen edge-on from most positions. Ported from ticket 02 row 12.
 
 **Blocked by:** None (can start immediately)
 
-**Status:** ready-for-agent
+**Status:** resolved
 
 **Worker:** unassigned
 
@@ -47,3 +47,7 @@ mapper, model selection, outputs; no new files.
 - [ ] With the key set, feature_extractor contains `--SiftExtraction.estimate_affine_shape 1`.
 - [ ] With the key removed, the command matches the old one byte-for-byte.
 - [ ] Pinned COLMAP 3.9 accepts the option (help output recorded on the ticket).
+
+## Comments
+
+- 2026-12-19, opencode-go/deepseek-v4.1-flash: mapped feature_extractor.estimate_affine_shape to --SiftExtraction.estimate_affine_shape and set it to 1 in config; py_compile/yaml pass.

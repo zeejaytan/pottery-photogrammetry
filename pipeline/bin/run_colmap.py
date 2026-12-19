@@ -245,6 +245,11 @@ def main() -> int:
             feature_cmd.extend(
                 ["--SiftExtraction.domain_size_pooling", str(feature_cfg["domain_size_pooling"])]
             )
+        if "estimate_affine_shape" in feature_cfg:
+            feature_cmd.extend(
+                ["--SiftExtraction.estimate_affine_shape",
+                 str(feature_cfg["estimate_affine_shape"])]
+            )
 
         # Optional threshold tuning
         if "sift_peak_threshold" in feature_cfg:

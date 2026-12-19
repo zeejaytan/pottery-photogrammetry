@@ -62,6 +62,7 @@ colmap:
     max_image_size: 4096             # Denser keypoints
     max_num_features: 16000          # Increased from 12000 for better matching
     domain_size_pooling: 1           # GPU-safe pooling for smooth surfaces
+    estimate_affine_shape: 1         # affine-covariant SIFT for edge-on foreshortened sherds (MILo reconstruct_group.slurm:76-81,259); slower extraction
   exhaustive_matcher:                # Exhaustive ensures cross-ring connections
     gpu_index: 0
     use_gpu: 1
