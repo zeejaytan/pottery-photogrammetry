@@ -10,7 +10,7 @@ into this repo. Ported from ticket 02 row 22.
 
 **Blocked by:** None (can start immediately)
 
-**Status:** ready-for-agent
+**Status:** resolved
 
 **Worker:** unassigned
 
@@ -62,3 +62,7 @@ Do not change existing manual/ArUco scale behaviour; do not add the mesh-scaling
 - [ ] Without `--pitch-nominal` no correction factor is printed and the exit status is the
   documented unverified result.
 - [ ] With `--pitch-nominal 40` it prints the correction and the dot-to-dot spread.
+
+## Comments
+
+- 2026-12-19, opencode-go/deepseek-v4.1-flash: ported board_scale.py, copied N01 board reference JSON to pipeline/config/reference, added scale.reference_dir config. Ran board_scale.py with --pitch-nominal 40 on N01: pitch 40.5570 mm (0.036%), correction -1.37 to -1.21%; py_compile pass.
