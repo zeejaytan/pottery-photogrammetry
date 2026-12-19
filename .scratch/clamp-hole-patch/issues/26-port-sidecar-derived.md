@@ -13,7 +13,7 @@ and cropped meshes are the derived meshes this repo produces. Ported from ticket
 
 **Status:** resolved
 
-**Worker:** unassigned
+**Worker:** opencode-go/deepseek-v4.1-flash
 
 **Budget:** medium 5
 

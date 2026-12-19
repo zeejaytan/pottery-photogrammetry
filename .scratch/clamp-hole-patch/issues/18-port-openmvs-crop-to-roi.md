@@ -10,7 +10,7 @@ cut-offs (A01 lost 5.9 % of dense points, 325,114 of 5,485,616). Ported from tic
 
 **Status:** resolved
 
-**Worker:** unassigned
+**Worker:** opencode-go/deepseek-v4.1-flash
 
 **Budget:** small 3
 

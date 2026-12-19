@@ -12,7 +12,7 @@ instead of causing a silent failure or skipping a needed stage. Ported from tick
 
 **Status:** resolved
 
-**Worker:** unassigned
+**Worker:** opencode-go/deepseek-v4.1-flash
 
 **Budget:** small 3
 

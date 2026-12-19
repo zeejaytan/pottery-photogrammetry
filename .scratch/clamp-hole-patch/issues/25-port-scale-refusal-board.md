@@ -14,7 +14,7 @@ reference belongs to another capture (frame names do not match) or when the refe
 
 **Status:** resolved
 
-**Worker:** unassigned
+**Worker:** opencode-go/deepseek-v4.1-flash
 
 **Budget:** medium 5
 

@@ -12,7 +12,7 @@ comparison and is off by default until run. Ported from ticket 02 row 19.
 
 **Status:** resolved
 
-**Worker:** unassigned
+**Worker:** opencode-go/deepseek-v4.1-flash
 
 **Budget:** medium 5
 

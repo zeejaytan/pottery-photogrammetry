@@ -12,7 +12,7 @@ into this repo. Ported from ticket 02 row 22.
 
 **Status:** resolved
 
-**Worker:** unassigned
+**Worker:** opencode-go/deepseek-v4.1-flash
 
 **Budget:** medium 5
 

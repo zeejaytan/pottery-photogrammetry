@@ -11,7 +11,7 @@ over space it never saw. Ported from ticket 02 row 21.
 
 **Status:** resolved
 
-**Worker:** unassigned
+**Worker:** opencode-go/deepseek-v4.1-flash
 
 **Budget:** small 3
 

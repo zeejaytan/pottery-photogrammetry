@@ -13,7 +13,7 @@ reading guide. Reported only; never applied to any mesh. Ported from ticket 02 r
 
 **Status:** resolved
 
-**Worker:** unassigned
+**Worker:** opencode-go/deepseek-v4.1-flash
 
 **Budget:** small 3
 

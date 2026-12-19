@@ -11,7 +11,7 @@ OpenMVS half; the COLMAP fusion half is part of ticket 20).
 
 **Status:** resolved
 
-**Worker:** unassigned
+**Worker:** opencode-go/deepseek-v4.1-flash
 
 **Budget:** small 3
 

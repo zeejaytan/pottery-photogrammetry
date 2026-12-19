@@ -13,7 +13,7 @@ is refused rather than scaled a second time. Ported from ticket 02 row 24.
 
 **Status:** resolved
 
-**Worker:** unassigned
+**Worker:** opencode-go/deepseek-v4.1-flash
 
 **Budget:** medium 5
 

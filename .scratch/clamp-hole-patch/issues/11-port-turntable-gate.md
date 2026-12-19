@@ -12,7 +12,7 @@ advisory but printed. Ported from ticket 02 row 09.
 
 **Status:** resolved
 
-**Worker:** unassigned
+**Worker:** opencode-go/deepseek-v4.1-flash
 
 **Budget:** medium 5
 
