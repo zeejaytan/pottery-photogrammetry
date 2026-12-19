@@ -10,7 +10,7 @@
 # pipeline dies at its first line with a bare ModuleNotFoundError. Naming the interpreter
 # explicitly is the fix — inferring it from $PATH is what broke.
 #
-# WHY IT FILTERS PYTHONPATH. Loading COLMAP/3.9-CUDA-11.7.0 drags in SciPy-bundle/2022.05,
+# WHY IT FILTERS PYTHONPATH. Loading a COLMAP Lmod module dragged in SciPy-bundle/2022.05,
 # which prepends a Python 3.10 site-packages directory to PYTHONPATH. Running any other
 # Python with that in place picks up the wrong numpy and dies with:
 #

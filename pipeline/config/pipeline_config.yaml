@@ -37,8 +37,9 @@ environment:
   - GCC/11.3.0
   - OpenMPI/4.1.4
   - ICU/71.1
-  - COLMAP/3.9-CUDA-11.7.0
-  colmap_executable: colmap
+  # COLMAP is the upgraded binary under tools/sfm (no Lmod version pin; run_colmap detects
+  # the major version from `colmap -h` and chooses the matching option namespaces).
+  colmap_executable: /data/gpfs/projects/punim2657/tools/sfm/bin/colmap
   openmvs_bin_dir: /data/gpfs/projects/punim2657/Photogrammetry/openmvs/install/bin/OpenMVS
 scale:
   reference_dir: pipeline/config/reference   # turntable-board-<date>-<tree>.json files from MILo
