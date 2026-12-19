@@ -563,6 +563,23 @@ def main() -> int:
             )
         logger.info("Running image undistorter...")
         run_command(undistort_cmd, logger=logger)
+        # Push the surface mask set through the SAME undistortion, using the ORIGINAL
+        # sparse model (never dense/sparse) and the same max_image_size as the images.
+        mask_cfg = context.config.get("masks", {}) or {}
+        if mask_cfg.get("enabled", False):
+            src_masks = work_dir / mask_cfg.get("surface_set", "masks_measure")
+            if not src_masks.is_dir():
+                raise PipelineError(
+                    f"Masks enabled but surface mask set is missing: {src_masks}; "
+                    "run the mask stage first")
+            max_size = str(undistort_cfg.get("max_image_size", 6000))
+            env = dict(os.environ)
+            env["PYTHON"] = sys.executable
+            run_command([
+                "bash", str(Path(__file__).parent / "undistort_masks.sh"),
+                str(src_masks), str(model_dir), str(dense_dir),
+                str(work_dir / "masks"), max_size,
+            ], logger=logger, env=env)
 
     logger.info("COLMAP pipeline complete for %s", tree_dir.name)
     return 0

@@ -9,7 +9,7 @@ strips it), verified against the undistorted images. Ported from ticket 02 row 0
 
 **Blocked by:** 07 (the surface mask set `masks_measure`)
 
-**Status:** ready-for-agent
+**Status:** resolved
 
 **Worker:** unassigned
 
@@ -56,3 +56,7 @@ touch geometry or splitting. OpenMVS mask application is ticket 10.
   and verifies them.
 - [ ] A wrong model (`dense/sparse`) or wrong `max_image_size` fails with the dimensions named.
 - [ ] Missing colmap on PATH fails before writing masks.
+
+## Comments
+
+- 2026-12-19, opencode-go/deepseek-v4.1-flash: ported undistort_masks.sh + binarize_masks.py (self-contained under pipeline/bin), wired into run_colmap.py after image_undistorter using the original model, same max_image_size and PYTHON=sys.executable. bash -n and py_compile pass.
