@@ -462,6 +462,41 @@ def main() -> int:
             model_dir.name, model_counts[model_dir],
         )
 
+    # Turntable gate: arc/frame-order, and strict marker-board reference where one exists.
+    tc_cfg = colmap_cfg.get("turntable_check", {}) or {}
+    ref_dir = Path(tc_cfg.get("reference_dir", "pipeline/config/reference"))
+    if not ref_dir.is_absolute():
+        candidate = context.project_root / ref_dir
+        if not candidate.exists():
+            candidate = Path(__file__).resolve().parents[2] / ref_dir
+        ref_dir = candidate
+    try:
+        tree_id = str(tree_dir.resolve().relative_to(context.data_root.resolve())).replace("/", "-").replace("\\", "-")
+    except ValueError:
+        tree_id = f"{tree_dir.parent.name}-{tree_dir.name}"
+    ref_path = ref_dir / f"turntable-board-{tree_id}.json"
+    gate_cmd = [sys.executable, str(Path(__file__).parent / "check_turntable.py")]
+    if ref_path.exists():
+        gate_cmd += ["--reference", str(ref_path)]
+    gate_cmd.append(str(model_dir))
+    gate = run_command(gate_cmd, logger=logger, check=False)
+    if gate.stdout:
+        for line in gate.stdout.splitlines():
+            logger.info("%s", line)
+    if ref_path.exists():
+        if gate.returncode == 1:
+            raise PipelineError(
+                "The solve disagrees with the marker board. Stopping before the dense "
+                f"stage (reference {ref_path}).")
+        if gate.returncode != 0:
+            raise PipelineError(
+                f"The marker check did not run (status {gate.returncode}) for {ref_path}; "
+                "a gate that was asked for and silently skipped is worse than no gate.")
+    elif gate.returncode != 0:
+        logger.warning(
+            "No marker board reference for %s; camera-arc check ADVISORY (status %d).",
+            tree_id, gate.returncode)
+
     # Step 3.5: Optional sparse export for manual scaling
     if args.export_sparse:
         logger.info("Exporting sparse model for scale measurement...")
