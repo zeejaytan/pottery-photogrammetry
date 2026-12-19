@@ -8,9 +8,10 @@ the stage is judged by the artefacts it produced. Ported from ticket 02 row 14.
 
 **Blocked by:** decision to upgrade COLMAP (ticket 15); do not run while on COLMAP 3.9
 
-**Status:** ready-for-agent — user 2026-12-19: use the upgraded COLMAP (4.1.1 at `/data/gpfs/projects/punim2657/tools/sfm/bin/colmap`) and pin no version
+**Status:** resolved
+**Branch:** 16-port-colmap4-exit-crash, in /c/PR/worktrees/pottery-photogrammetry/16
+**Worker:** opencode-go/deepseek-v4.1-flash
 
-**Worker:** unassigned
 
 **Budget:** small 3
 
@@ -53,3 +54,5 @@ non-COLMAP commands.
 ## Comments
 
 - 2026-12-19: upgraded COLMAP selected; shutdown SIGSEGV tolerance applies to colmap commands only, with artefact checks after each step.
+
+- 2026-12-19, opencode-go/deepseek-v4.1-flash: run_command tolerates exit 139/-11 for colmap only (is_tolerated_colmap_segv) and logs the shutdown crash; run_colmap.py verifies artefacts after feature extraction (keypoint image count), matching (verified pairs > 0), mapper (model with images.bin) and undistortion (image/sparse counts). Unit test for tolerance helper + non-colmap 139 raise passed; py_compile pass.

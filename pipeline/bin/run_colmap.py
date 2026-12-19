@@ -293,6 +293,12 @@ def main() -> int:
         logger.debug("PATH=%s", os.environ.get("PATH", ""))
         logger.debug("LD_LIBRARY_PATH=%s", os.environ.get("LD_LIBRARY_PATH", ""))
         run_command(feature_cmd, logger=logger)
+        feats = count_db_feature_images(database_path)
+        if feats < n_photos:
+            raise PipelineError(
+                f"Feature extraction produced keypoints for only {feats} of {n_photos} "
+                f"photographs in {database_path}")
+        logger.info("  images with keypoints: %d of %d", feats, n_photos)
         if mask_path:
             run_command([
                 sys.executable, str(Path(__file__).parent / "check_masks.py"),
@@ -427,6 +433,12 @@ def main() -> int:
             logger.info("Running exhaustive matcher with guided matching...")
             run_command(matcher_cmd, logger=logger)
 
+        pairs = count_db_verified_pairs(database_path)
+        if pairs <= 0:
+            raise PipelineError(
+                f"Matching produced no geometrically verified pairs in {database_path}")
+        logger.info("  geometrically verified pairs: %d", pairs)
+
     # Step 3: Sparse Reconstruction with relaxed thresholds for turntable captures
     if not args.keep_existing or args.rebuild_from_matching:
         mapper_cfg = colmap_cfg.get("mapper", {}) or {}
@@ -464,9 +476,10 @@ def main() -> int:
         logger.info("Running sparse mapper with turntable-optimized thresholds...")
         run_command(mapper_cmd, logger=logger)
 
-    if not any(child.is_dir() for child in sparse_dir.iterdir()):
+    mapped = [d for d in sparse_dir.iterdir() if d.is_dir() and (d / "images.bin").exists()]
+    if not mapped:
         raise PipelineError(
-            f"No sparse models produced at {sparse_dir}. "
+            f"No sparse model with images.bin was produced at {sparse_dir}. "
             "Check COLMAP mapper output."
         )
 
@@ -650,6 +663,14 @@ def main() -> int:
             )
         logger.info("Running image undistorter...")
         run_command(undistort_cmd, logger=logger)
+        undist_imgs = (
+            len([p for p in (dense_dir / "images").iterdir() if p.is_file()])
+            if (dense_dir / "images").is_dir() else 0)
+        if undist_imgs < n_photos or not (dense_dir / "sparse").is_dir():
+            raise PipelineError(
+                f"Undistortion produced {undist_imgs} images and "
+                f"{'a' if (dense_dir / 'sparse').is_dir() else 'no'} sparse directory "
+                f"in {dense_dir} for {n_photos} photographs")
         # Push the surface mask set through the SAME undistortion, using the ORIGINAL
         # sparse model (never dense/sparse) and the same max_image_size as the images.
         mask_cfg = context.config.get("masks", {}) or {}
