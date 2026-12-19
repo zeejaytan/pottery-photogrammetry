@@ -130,7 +130,34 @@ def _import_cgal():
     return Point_3, Polyhedron_3, pmp
 
 
+def _validate_halfedge_mesh(Fused):
+    """Reject degenerate / non-manifold / duplicate-halfedge face lists before CGAL."""
+    faces = np.asarray(Fused, dtype=np.int64).reshape((-1, 3))
+    if len(faces) == 0:
+        return
+    if np.any(
+        (faces[:, 0] == faces[:, 1])
+        | (faces[:, 1] == faces[:, 2])
+        | (faces[:, 2] == faces[:, 0])
+    ):
+        raise CGALFillError("non-manifold-or-inconsistent-halfedge")
+    edge_counts = {}
+    directed = set()
+    for tri in faces:
+        a, b, c = int(tri[0]), int(tri[1]), int(tri[2])
+        for u, v in ((a, b), (b, c), (c, a)):
+            key = (u, v) if u < v else (v, u)
+            edge_counts[key] = edge_counts.get(key, 0) + 1
+            if (u, v) in directed:
+                raise CGALFillError("non-manifold-or-inconsistent-halfedge")
+            directed.add((u, v))
+    for _key, cnt in edge_counts.items():
+        if cnt > 2:
+            raise CGALFillError("non-manifold-or-inconsistent-halfedge")
+
+
 def _build_polyhedron(Polyhedron_3, Vused, Fused, tempdir, tag):
+    _validate_halfedge_mesh(Fused)
     off = os.path.join(tempdir, tag + ".off")
     _write_off(off, Vused, Fused)
     P = Polyhedron_3(off)

@@ -29,6 +29,7 @@ if str(PIPELINE) not in sys.path:
 
 from lib import defect_detect as dd  # noqa: E402
 from lib import hole_patch as hp  # noqa: E402
+from lib import cgal_fill as cg  # noqa: E402
 
 CLI = PIPELINE / "bin" / "patch_clamp_holes.py"
 
@@ -148,6 +149,63 @@ def rounded_slab(rfun, step=0.5):
             b = base + (j + 1) % nper
             F.append([ci, a, b] if side > 0 else [ci, b, a])
     F = np.asarray(F, np.int64)
+    m = trimesh.Trimesh(vertices=V, faces=F, process=False)
+    if m.volume < 0:
+        F = F[:, [0, 2, 1]]
+    return V, F
+
+
+def curved_thin_shell(R=85.0, thickness=6.0, span_x=110.0, span_y=90.0,
+                      step=1.5, noise=0.05, seed=7):
+    """Closed curved thin-walled shell patch (cylinder around z, outer R, inner R-t)."""
+    n_theta = max(4, int(round(span_x / step)))
+    n_z = max(4, int(round(span_y / step)))
+    th_span = span_x / R
+    thetas = np.linspace(-th_span / 2.0, th_span / 2.0, n_theta + 1)
+    zs = np.linspace(-span_y / 2.0, span_y / 2.0, n_z + 1)
+    rng = np.random.default_rng(seed)
+
+    def grid(rad):
+        vs = []
+        for i in range(n_theta + 1):
+            for j in range(n_z + 1):
+                th = thetas[i]
+                z = zs[j]
+                dr = rng.normal(0.0, noise)
+                r = rad + dr
+                vs.append([r * math.cos(th), r * math.sin(th), z])
+        return np.asarray(vs, dtype=np.float64)
+
+    def idx(i, j):
+        return i * (n_z + 1) + j
+
+    Vout = grid(R)
+    Vin = grid(R - thickness)
+    n_node = (n_theta + 1) * (n_z + 1)
+    V = np.vstack([Vout, Vin])
+    F = []
+    for i in range(n_theta):
+        for j in range(n_z):
+            a, b = idx(i, j), idx(i + 1, j)
+            c, d = idx(i + 1, j + 1), idx(i, j + 1)
+            F.extend([[a, b, c], [a, c, d]])  # outer, outward
+            ia, ib, ic, id_ = (n_node + a, n_node + b, n_node + c, n_node + d)
+            F.extend([[ia, ic, ib], [ia, id_, ic]])  # inner, inward
+    for j in range(n_z):
+        o0, o1 = idx(0, j), idx(0, j + 1)
+        m0, m1 = n_node + o0, n_node + o1
+        F.extend([[o0, o1, m1], [o0, m1, m0]])  # theta=min wall
+        o0, o1 = idx(n_theta, j), idx(n_theta, j + 1)
+        m0, m1 = n_node + o0, n_node + o1
+        F.extend([[o0, m0, m1], [o0, m1, o1]])  # theta=max wall
+    for i in range(n_theta):
+        o0, o1 = idx(i, 0), idx(i + 1, 0)
+        m0, m1 = n_node + o0, n_node + o1
+        F.extend([[o0, m0, m1], [o0, m1, o1]])  # z=min wall
+        o0, o1 = idx(i, n_z), idx(i + 1, n_z)
+        m0, m1 = n_node + o0, n_node + o1
+        F.extend([[o0, m1, m0], [o0, o1, m1]])  # z=max wall
+    F = np.asarray(F, dtype=np.int64)
     m = trimesh.Trimesh(vertices=V, faces=F, process=False)
     if m.volume < 0:
         F = F[:, [0, 2, 1]]
@@ -615,6 +673,100 @@ class HolePatchTests(unittest.TestCase):
             rec = json.loads(out_json.read_text())
             self.assertTrue(any(d["failed"] for d in rec["defects"]))
             self.assertTrue(out_ply.exists())
+
+    # ------------------------------------------------------------------ real-mesh faults
+    def test_curved_thin_sherd_no_false_stubs_and_fills_gap(self):
+        V, F = curved_thin_shell()
+        # Remove a 14 mm diameter open hole on the outer surface only at theta=0, z=0.
+        p0 = np.array([85.0, 0.0, 0.0])
+        cent = V[F].mean(axis=1)
+        radial = np.linalg.norm(V[:, :2], axis=1)
+        outer_cent = radial[F].mean(axis=1) > 82.0
+        near = np.linalg.norm(cent - p0, axis=1) <= 7.0
+        F = F[~(near & outer_cent)]
+        stub_res = dd.detect_stubs(V, F)
+        self.assertEqual(int(stub_res["face_mask"].sum()), 0)
+        res = hp.repair_mesh(V, F, mm_per_unit=1.0, cfg={})
+        rec = res["record"]
+        self.assertEqual(rec["removed_faces_total"], 0)
+        self.assertEqual(rec["failed_defects"], 0)
+        self.assertFalse(res["failed"])
+        self.assertEqual(hp.find_boundary_loops(res["F"]), [])
+        self.assertGreater(len(res["V"]), len(V))
+
+    def test_curved_thin_sherd_real_stub_still_detected(self):
+        V, F = curved_thin_shell()
+        p0 = np.array([85.0, 0.0, 0.0])
+        radial = np.linalg.norm(V[:, :2], axis=1)
+        outer = radial > 82.0
+        cap = outer & (np.linalg.norm(V - p0, axis=1) <= 4.5)
+        V2 = V.copy()
+        dirs = V[cap] / np.linalg.norm(V[cap], axis=1, keepdims=True)
+        V2[cap] += 10.0 * dirs
+        stub_res = dd.detect_stubs(V2, F)
+        self.assertGreater(int(stub_res["face_mask"].sum()), 0)
+        res = hp.repair_mesh(V2, F, mm_per_unit=1.0, cfg={})
+        rec = res["record"]
+        stub_defs = [d for d in rec["defects"] if d["kind"] == "stub"]
+        self.assertGreaterEqual(len(stub_defs), 1)
+        self.assertTrue(all(d["kind"] == "stub" for d in rec["defects"]))
+        for d in stub_defs:
+            self.assertLessEqual(d["perimeter_mm"], 150.0)
+        self.assertEqual(rec["failed_defects"], 0)
+        self.assertGreater(rec["removed_faces_total"], 0)
+        self.assertEqual(hp.find_boundary_loops(res["F"]), [])
+
+    def test_finish_failed_rollback_no_index_error(self):
+        from unittest import mock
+        V, F = box_surface(60, 40, 8, 1.0)
+        F = cut_faces_near(V, F, (0, -20, 4), 6.0)
+        with mock.patch.object(cg, "refine", side_effect=cg.CGALFillError("boom")):
+            res = hp.repair_mesh(V, F, mm_per_unit=1.0, cfg={})
+        self.assertTrue(res["failed"])
+        self.assertGreaterEqual(res["record"]["failed_defects"], 1)
+        self.assertGreater(len(res["F"]), 0)
+        self.assertLess(int(res["F"].max()), len(res["V"]))
+        self.assertEqual(int((res["vertex_attrs"]["origin"] == 1).sum()), 0)
+
+    def test_edge_fill_colliding_interior_diagonal_and_cgal_precheck(self):
+        # Fd has interior edge (0, 1) shared by two faces; patch quad outline
+        # [0, 2, 1, 3] triangulates with interior diagonal (0, 1).
+        Vd = np.array([
+            [0.0, 0.0, 0.0],
+            [1.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0],
+            [0.0, 0.0, 1.0],
+        ], dtype=np.float64)
+        Fd = np.array([[0, 1, 2], [1, 0, 3]], dtype=np.int64)
+        T = np.array([[0, 2, 1], [0, 1, 3]], dtype=np.int64)
+        outline = [0, 2, 1, 3]
+        Vd2, T2, added = hp._resolve_patch_edge_collisions(Vd, Fd, T, outline)
+        self.assertEqual(len(Vd2), len(Vd) + 1)
+        self.assertEqual(list(added), [len(Vd)])
+        np.testing.assert_allclose(Vd2[len(Vd)], 0.5 * (Vd[0] + Vd[1]))
+        self.assertEqual(len(T2), 4)
+        allF = np.vstack([Fd, T2])
+        edge_count = {}
+        directed = {}
+        for tri in allF:
+            a, b, c = int(tri[0]), int(tri[1]), int(tri[2])
+            self.assertTrue(a != b and b != c and c != a)
+            for u, v in ((a, b), (b, c), (c, a)):
+                key = (u, v) if u < v else (v, u)
+                edge_count[key] = edge_count.get(key, 0) + 1
+                directed[(u, v)] = directed.get((u, v), 0) + 1
+        self.assertLessEqual(max(edge_count.values()), 2)
+        self.assertLessEqual(max(directed.values()), 1)
+        # cgal_fill precheck rejects a duplicate directed halfedge mesh.
+        Vdup = np.array([
+            [0.0, 0.0, 0.0],
+            [1.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0],
+            [0.0, 0.0, 1.0],
+        ], dtype=np.float64)
+        Fdup = np.array([[0, 1, 2], [0, 1, 3]], dtype=np.int64)
+        with self.assertRaises(cg.CGALFillError):
+            cg.fill_hole(Vdup, Fdup, [2, 1, 3])
 
     def test_scale_sidecar_carried(self):
         V, F = sphere(3, 40.0)

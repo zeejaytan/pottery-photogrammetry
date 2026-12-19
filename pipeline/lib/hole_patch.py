@@ -1101,6 +1101,7 @@ def repair_mesh(
         smoothness_radius_mm=cfg["smoothness_radius_mm"],
         stub_min_height_mm=cfg["stub_min_height_mm"],
         large_span_mm=cfg["large_span_mm"],
+        max_hole_perimeter_mm=float(cfg["max_hole_perimeter_mm"]),
         annulus_cache=annulus_cache,
     )
     closed_face_mask = np.asarray(closed_res["face_mask"], dtype=bool)
@@ -1251,6 +1252,9 @@ def repair_mesh(
         # Local copies for this defect start from the (possibly trimmed) local arrays;
         # we'll update global Fw/face_origin from local after processing regardless of
         # fill outcome (removed/trimmed geometry must not come back).
+        # Snapshot the pre-fill state after rim trim so a failed fill rolls back to it.
+        Fd_pre_fill = Fd.copy()
+        face_origin_pre_fill = face_origin_d.copy()
         perimeter = loop_perimeter(Vd, loop)
         span = loop_span(Vd, loop)
         rim_count = len(loop)
@@ -1258,9 +1262,11 @@ def repair_mesh(
 
         def _finish_failed(reason, surfaces=None, surface_kind=None, method=None):
             nonlocal defect_id, any_failed, Fw, face_origin, Vw
-            # Commit trim-only mesh edits (if any) but no added geometry.
-            Fw = Fd
-            face_origin = face_origin_d
+            # Commit ONLY the pre-fill snapshot (which includes trim edits if any);
+            # never mutated Fd / face_origin_d from a partial fill.
+            Fw = Fd_pre_fill
+            face_origin = face_origin_pre_fill
+            assert len(Fw) == 0 or int(Fw.max()) < len(Vw)
             rec = _base_defect_record(
                 defect_id, kind, center, loop, Vd, rim_count, "failed: " + reason,
                 failed=True, reason=reason, perimeter=perimeter, span=span,
@@ -1615,6 +1621,11 @@ def repair_mesh(
                     T_global = np.asarray(outline, dtype=np.int64)[T_local]
                     # Orient consistently with existing boundary faces.
                     T_global = _orient_patch_faces(Fd, T_global)
+                    # Split any patch interior diagonal that collides with Fd.
+                    Vd, T_global, added_mid = _resolve_patch_edge_collisions(
+                        Vd, Fd, T_global, outline
+                    )
+                    defect_new_vertices.update(int(x) for x in added_mid)
                     n_before = len(Fd)
                     Fd = np.vstack([Fd, T_global])
                     face_origin_d = np.concatenate([face_origin_d, np.ones(len(T_global), dtype=np.uint8)])
@@ -1950,25 +1961,149 @@ def repair_mesh(
 
 
 def _orient_patch_faces(F_existing, T):
-    """Reverse new triangles if their shared boundary edges follow existing faces."""
+    """Reverse new triangles if their shared boundary edges follow existing faces.
+
+    Agreement is counted ONLY against boundary edges of F_existing (undirected
+    edges used by exactly 1 face in F_existing); interior edges are never used.
+    """
     if len(T) == 0:
         return T
-    existing_dir = set()
+    edge_faces = defaultdict(list)
     for tri in F_existing:
         a, b, c = int(tri[0]), int(tri[1]), int(tri[2])
-        existing_dir.update(((a, b), (b, c), (c, a)))
+        for u, v in ((a, b), (b, c), (c, a)):
+            key = (u, v) if u < v else (v, u)
+            edge_faces[key].append((u, v))
+    boundary_dir = {}
+    for key, directed in edge_faces.items():
+        if len(directed) == 1:
+            boundary_dir[key] = directed[0]
     same = 0
     opposite = 0
     for tri in T:
         a, b, c = int(tri[0]), int(tri[1]), int(tri[2])
         for u, v in ((a, b), (b, c), (c, a)):
-            if (u, v) in existing_dir:
+            key = (u, v) if u < v else (v, u)
+            ref_dir = boundary_dir.get(key)
+            if ref_dir is None:
+                continue
+            if (u, v) == ref_dir:
                 same += 1
-            if (v, u) in existing_dir:
+            else:
                 opposite += 1
     if same > opposite:
         return T[:, [0, 2, 1]].copy()
     return T
+
+
+def _resolve_patch_edge_collisions(Vd, Fd, T_global, outline):
+    """Split patch interior diagonals that collide with existing edges in Fd.
+
+    Returns (Vd_new, T_new, added_vertex_ids).  Degenerate triangles are dropped.
+    Interior diagonals of T_global (not edges of the cyclic outline) that already
+    exist in Fd are split at their midpoint, preserving winding, until no interior
+    diagonal collides.  The combined mesh must have no undirected edge with > 2
+    incident faces and no duplicate directed halfedge (u, v); otherwise raises
+    RuntimeError("non-manifold-patch-edge").
+    """
+    Vd_new = np.asarray(Vd, dtype=np.float64).reshape((-1, 3)).copy()
+    Fd = np.asarray(Fd, dtype=np.int64).reshape((-1, 3))
+    if T_global is None or len(T_global) == 0:
+        T = np.empty((0, 3), dtype=np.int64)
+    else:
+        T = np.asarray(T_global, dtype=np.int64).reshape((-1, 3)).copy()
+    if len(T):
+        keep = (
+            (T[:, 0] != T[:, 1])
+            & (T[:, 1] != T[:, 2])
+            & (T[:, 2] != T[:, 0])
+        )
+        T = T[keep]
+    outline_ids = [int(x) for x in outline]
+    outline_edges = set()
+    for i in range(len(outline_ids)):
+        u = outline_ids[i]
+        v = outline_ids[(i + 1) % len(outline_ids)]
+        outline_edges.add((u, v) if u < v else (v, u))
+
+    fd_edge_counts = defaultdict(int)
+    fd_directed = set()
+    for tri in Fd:
+        a, b, c = int(tri[0]), int(tri[1]), int(tri[2])
+        for u, v in ((a, b), (b, c), (c, a)):
+            key = (u, v) if u < v else (v, u)
+            fd_edge_counts[key] += 1
+            fd_directed.add((u, v))
+
+    added_vertex_ids = []
+    for _ in range(10000):
+        if len(T) == 0:
+            break
+        t_edge_tris = defaultdict(list)
+        for ti, tri in enumerate(T):
+            a, b, c = int(tri[0]), int(tri[1]), int(tri[2])
+            for u, v in ((a, b), (b, c), (c, a)):
+                key = (u, v) if u < v else (v, u)
+                t_edge_tris[key].append(ti)
+        target = None
+        for key, tris in t_edge_tris.items():
+            if key in outline_edges:
+                continue
+            if len(tris) != 2:
+                continue
+            u, v = key
+            collides = (
+                key in fd_edge_counts
+                or (u, v) in fd_directed
+                or (v, u) in fd_directed
+            )
+            if collides:
+                target = key
+                break
+        if target is None:
+            break
+        u, v = target
+        mid = len(Vd_new)
+        midpoint = 0.5 * (Vd_new[u] + Vd_new[v])
+        Vd_new = np.vstack([Vd_new, midpoint.reshape(1, 3)])
+        added_vertex_ids.append(int(mid))
+        tri_ids = set(t_edge_tris[target])
+        new_tris = []
+        for ti, tri in enumerate(T):
+            if ti not in tri_ids:
+                new_tris.append(tri)
+                continue
+            a, b, c = int(tri[0]), int(tri[1]), int(tri[2])
+            cyc = [(a, b, c), (b, c, a), (c, a, b)]
+            chosen = None
+            for p, q, rr in cyc:
+                if (p, q) == (u, v) or (p, q) == (v, u):
+                    chosen = (p, q, rr)
+                    break
+            if chosen is None:
+                new_tris.append(tri)
+                continue
+            p, q, rr = chosen
+            new_tris.append([p, mid, rr])
+            new_tris.append([mid, q, rr])
+        T = np.asarray(new_tris, dtype=np.int64).reshape((-1, 3))
+
+    all_faces = np.vstack([Fd, T]) if len(T) else Fd
+    edge_counts = defaultdict(int)
+    directed_counts = defaultdict(int)
+    for tri in all_faces:
+        a, b, c = int(tri[0]), int(tri[1]), int(tri[2])
+        for u, v in ((a, b), (b, c), (c, a)):
+            key = (u, v) if u < v else (v, u)
+            edge_counts[key] += 1
+            directed_counts[(u, v)] += 1
+    for _key, cnt in edge_counts.items():
+        if cnt > 2:
+            raise RuntimeError("non-manifold-patch-edge")
+    for _key, cnt in directed_counts.items():
+        if cnt > 1:
+            raise RuntimeError("non-manifold-patch-edge")
+    return Vd_new, T, added_vertex_ids
 
 
 def _primary_kind(comp_ids, removed_components):
