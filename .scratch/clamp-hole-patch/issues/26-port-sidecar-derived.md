@@ -11,9 +11,9 @@ and cropped meshes are the derived meshes this repo produces. Ported from ticket
 
 **Blocked by:** 24 (`scale_sidecar.py` and the sidecar contract)
 
-**Status:** ready-for-agent
+**Status:** resolved
 
-**Worker:** unassigned
+**Worker:** opencode-go/deepseek-v4.1-flash
 
 **Budget:** medium 5
 
@@ -61,3 +61,7 @@ manifest columns beyond what the sidecar move needs; do not alter the original m
 - [ ] Splitting an unscaled PLY writes no sidecars and succeeds.
 - [ ] A corrupt parent sidecar makes split exit non-zero before writing any sherd; a stale
   output sidecar is removed when the parent has none.
+
+## Comments
+
+- 2026-12-19, opencode-go/deepseek-v4.1-flash: wired check_parent_sidecar/carry_sidecar into split_sherds.py and split_and_validate.py through the existing scale_sidecar helpers. Synthetic two-component PLY test wrote both .scale.json sidecars with derived_from; corrupt parent refused before creating output dir.

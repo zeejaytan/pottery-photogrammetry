@@ -9,9 +9,10 @@ rather than silently solving unmasked. Ported from ticket 02 row 04.
 
 **Blocked by:** None (can start immediately)
 
-**Status:** ready-for-agent
+**Status:** resolved
+**Branch:** 06-port-sam3-mask-stage, in /c/PR/worktrees/pottery-photogrammetry/06
+**Worker:** opencode-go/deepseek-v4.1-flash
 
-**Worker:** unassigned
 
 **Budget:** medium 5
 
@@ -62,3 +63,7 @@ undistortion (ticket 09) are separate tickets.
 - [ ] Existing `masks_user` sets keep working; no path into the MILo checkout is used at run
   time.
 - [ ] Unit check exercises the real mask naming/dimension rule on a small synthetic image set.
+
+## Comments
+
+- 2026-12-19, opencode-go/deepseek-v4.1-flash: ported SAM 3 mask builder, run_masks.py stage, mask selection in run_colmap.py, config masks:; tested disabled skip and incomplete --reuse refusal; yaml load and py_compile pass.

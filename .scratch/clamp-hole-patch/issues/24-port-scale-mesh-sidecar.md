@@ -11,9 +11,9 @@ is refused rather than scaled a second time. Ported from ticket 02 row 24.
 
 **Blocked by:** None (can start immediately)
 
-**Status:** ready-for-agent
+**Status:** resolved
 
-**Worker:** unassigned
+**Worker:** opencode-go/deepseek-v4.1-flash
 
 **Budget:** medium 5
 
@@ -64,3 +64,7 @@ Do not change `manual_scale.py` scaling of the sparse model or existing `scale_a
 - [ ] Re-running on the scaled file (header marker or sidecar present), and on a file with a
   corrupt sidecar, exits non-zero without writing an output.
 - [ ] `scale_sidecar.py` returns the three distinct states for absent / valid / unreadable.
+
+## Comments
+
+- 2026-12-19, opencode-go/deepseek-v4.1-flash: ported scale_mesh.py and lib/scale_sidecar.py; import adjusted to lib.scale_sidecar. Synthetic PLY test: scaled output preserves uchar origin and face bytes, writes header marker + .scale.json, refuses double scaling via header and corrupt sidecar; original untouched.

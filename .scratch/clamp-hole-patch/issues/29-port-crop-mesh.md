@@ -10,9 +10,9 @@ row 28.
 
 **Blocked by:** 26 (`scale_sidecar` carry helper)
 
-**Status:** ready-for-agent
+**Status:** resolved
 
-**Worker:** unassigned
+**Worker:** opencode-go/deepseek-v4.1-flash
 
 **Budget:** small 3
 
@@ -58,3 +58,7 @@ CLI option that crops automatically on split.
 - [ ] Disjoint frames trigger the min-keep refusal with no output file written.
 - [ ] Sidecar cases: present -> carried with parent/operation; absent -> none; unreadable ->
   refused before write.
+
+## Comments
+
+- 2026-12-19, opencode-go/deepseek-v4.1-flash: ported crop_mesh.py using lib.scale_sidecar carry helpers. Synthetic tests: overlapping ref crops and carries sidecar; disjoint ref refuses with no output; unreadable parent sidecar refuses before write.

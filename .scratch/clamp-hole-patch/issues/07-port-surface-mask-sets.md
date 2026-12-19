@@ -9,9 +9,9 @@ looks unlike the known trees stops the stage. Ported from ticket 02 row 05.
 
 **Blocked by:** 06 (the mask stage)
 
-**Status:** ready-for-agent
+**Status:** resolved
 
-**Worker:** unassigned
+**Worker:** opencode-go/deepseek-v4.1-flash
 
 **Budget:** medium 5
 
@@ -54,3 +54,7 @@ OpenMVS surface is ticket 10; undistortion is ticket 09.
 - [ ] A synthetic masks.json outside the coverage/confidence limits exits non-zero and writes
   no hand-over marker.
 - [ ] `masks_measure` excludes clamps/rod/dial and includes sherds + base.
+
+## Comments
+
+- 2026-12-19, opencode-go/deepseek-v4.1-flash: sam3_masks.py writes masks_object/masks_measure/masks_dial/masks_sherds; run_masks.py checks both sets against photo count and runs the coverage/confidence gate on fresh and reused sets. Synthetic bad-coverage gate failed, good gate passed.

@@ -10,9 +10,9 @@ job. Ported from ticket 02 row 29.
 
 **Blocked by:** 06, 07 (the mask stage and its two sets, for the mask reuse check)
 
-**Status:** ready-for-agent
+**Status:** resolved
 
-**Worker:** unassigned
+**Worker:** opencode-go/deepseek-v4.1-flash
 
 **Budget:** small 3
 
@@ -58,3 +58,7 @@ lines, config paths, or stage behaviour when run normally without flags.
 - [ ] `--skip-masks` with one set short of the photo count exits 1 with both counts.
 - [ ] `pull_and_sbatch.sh` on a simulated dirty checkout refuses before `git pull`/`sbatch`;
   a clean checkout proceeds.
+
+## Comments
+
+- 2026-12-19, opencode-go/deepseek-v4.1-flash: pipeline_main.sh adds --from with stage list and on-disk prerequisite checks (photos, dense workspace, refined mesh); --skip-masks reuse counts checked in run_masks.py; pull_and_sbatch.sh and submit_single.sh refuse dirty pipeline/scripts checkout before pull/submit. bash -n passes for all three; unknown --from exits 2.

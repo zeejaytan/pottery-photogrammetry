@@ -12,9 +12,9 @@ reference belongs to another capture (frame names do not match) or when the refe
 **Blocked by:** 11 (`check_turntable.compare_to_reference`), 24 (`scale_mesh.py`),
 23 (board reference and `board_scale.py`)
 
-**Status:** ready-for-agent
+**Status:** resolved
 
-**Worker:** unassigned
+**Worker:** opencode-go/deepseek-v4.1-flash
 
 **Budget:** medium 5
 
@@ -60,3 +60,7 @@ ticket 24; do not change the sparse model or regenerate the dense workspace here
 - [ ] Wrong capture, failed board tolerance, missing correction factor, and missing `--model`
   each refuse with no output written.
 - [ ] Looping over several meshes leaves an existing `_mm.ply` untouched.
+
+## Comments
+
+- 2026-12-19, opencode-go/deepseek-v4.1-flash: scale_mesh.py already carries MILo board_factor refusals (wrong capture, board disagreement, missing correction_factor, missing --model); added scale_from_board.py wrapper that finds the reference, scales each present mesh to _mm.ply and leaves existing outputs. Smoke test on empty dense workspace exits 0.

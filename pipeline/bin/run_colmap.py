@@ -73,6 +73,31 @@ def count_registered_images(model_dir: Path) -> int:
         return struct.unpack("<Q", f.read(8))[0]
 
 
+
+def count_db_feature_images(database_path: Path) -> int:
+    """Images with stored keypoints, straight from the COLMAP database; 0 if unreadable."""
+    try:
+        import sqlite3
+        con = sqlite3.connect(str(database_path))
+        n = con.execute("select count(*) from keypoints where rows>0").fetchone()[0]
+        con.close()
+        return int(n)
+    except Exception:
+        return 0
+
+
+def count_db_verified_pairs(database_path: Path) -> int:
+    """Geometrically verified image pairs in the COLMAP database; 0 if unreadable."""
+    try:
+        import sqlite3
+        con = sqlite3.connect(str(database_path))
+        n = con.execute("select count(*) from two_view_geometries where rows>0").fetchone()[0]
+        con.close()
+        return int(n)
+    except Exception:
+        return 0
+
+
 def remove_path(path: Path) -> None:
     if path.is_file() or path.is_symlink():
         path.unlink()
@@ -121,31 +146,65 @@ def main() -> int:
     target_cfg = context.config.get("coded_targets", {})
     use_coded_targets = target_cfg.get("enabled", False)
 
-    # Check if database is complete (has all expected JPG images)
-    should_rebuild_database = True
-    if args.rebuild_from_matching and database_path.exists():
-        # Count JPG images in source directory
-        expected_images = len([f for f in tree_dir.iterdir() 
-                            if f.is_file() and f.suffix.upper() == '.JPG'])
-        
-        # Count images in database
-        try:
-            import sqlite3
-            conn = sqlite3.connect(str(database_path))
-            cursor = conn.cursor()
-            cursor.execute('SELECT COUNT(*) FROM images')
-            db_images = cursor.fetchone()[0]
-            conn.close()
-            
-            logger.info(f"Database has {db_images} images, expected {expected_images} JPG files")
-            if db_images >= expected_images * 0.95:  # Allow 5% tolerance
-                should_rebuild_database = False
-                logger.info("Database is complete, keeping for rebuild from matching stage")
-        except Exception as e:
-            logger.warning(f"Could not verify database completeness: {e}")
+    # Fresh run deletes and rebuilds; keep-existing / rebuild-from-matching ask the database
+    # what it contains rather than trusting the file exists (MILo reconstruct_group.slurm:221-304).
+    fresh = not args.keep_existing and not args.rebuild_from_matching
+    run_feature = True
+    run_match = True
+    if not fresh and database_path.exists():
+        expected_images = len([
+            f for f in tree_dir.iterdir()
+            if f.is_file() and f.suffix.lower() in (".jpg", ".jpeg")
+        ])
+        have_feat = count_db_feature_images(database_path)
+        have_pairs = count_db_verified_pairs(database_path)
+        logger.info("Database has %d/%d images with keypoints and %d verified pairs",
+                    have_feat, expected_images, have_pairs)
+        run_feature = have_feat < expected_images
+        run_match = (have_pairs <= 0) or args.rebuild_from_matching
+        if not run_feature and not run_match:
+            logger.info("Keeping existing complete database and directories")
+    else:
+        fresh = True
 
-    # Step 1: Feature Extraction (only if needed)
-    if not args.keep_existing and not args.rebuild_from_matching and should_rebuild_database:
+    # Check for user-provided masks (from maskbuild), then SAM 3 masks_object.
+    mask_cfg = context.config.get("masks", {}) or {}
+    n_photos = len([
+        f for f in tree_dir.iterdir()
+        if f.is_file() and f.suffix.lower() in (".jpg", ".jpeg")
+    ])
+    mask_path = None
+
+    def _complete(d: Path) -> bool:
+        return d.is_dir() and len(list(d.glob("*.png"))) == n_photos
+
+    if args.mask_path:
+        mask_path = Path(args.mask_path)
+        if not mask_path.is_absolute():
+            mask_path = work_dir / mask_path
+        if not _complete(mask_path):
+            raise PipelineError(
+                f"Mask directory {mask_path} does not hold one PNG per photograph "
+                f"({len(list(mask_path.glob('*.png')))} of {n_photos})")
+        logger.info("Using user-specified masks: %s", mask_path)
+    else:
+        user_mask_dir = work_dir / "masks_user"
+        sam3_mask_dir = work_dir / mask_cfg.get("object_set", "masks_object")
+        if _complete(user_mask_dir):
+            mask_path = user_mask_dir
+            logger.info("Auto-detected complete user masks: %s", mask_path)
+        elif _complete(sam3_mask_dir):
+            mask_path = sam3_mask_dir
+            logger.info("Auto-detected complete SAM 3 masks: %s", mask_path)
+        elif mask_cfg.get("enabled", False) and run_feature:
+            raise PipelineError(
+                "masks.enabled is true but neither masks_user nor "
+                f"{sam3_mask_dir.name} holds one PNG per photograph ({n_photos}); "
+                "run the mask stage (pipeline/bin/run_masks.py) first")
+        elif run_feature:
+            logger.warning("No complete mask directory found; solving unmasked")
+
+    if fresh:
         if database_path.exists():
             logger.info("Removing previous database at %s", database_path)
             remove_path(database_path)
@@ -155,28 +214,15 @@ def main() -> int:
         if dense_dir.exists():
             logger.info("Removing previous dense workspace at %s", dense_dir)
             remove_path(dense_dir)
-
+        sparse_dir.mkdir(parents=True, exist_ok=True)
+        dense_dir.mkdir(parents=True, exist_ok=True)
+        images_path.mkdir(parents=True, exist_ok=True)
+    else:
         sparse_dir.mkdir(parents=True, exist_ok=True)
         dense_dir.mkdir(parents=True, exist_ok=True)
         images_path.mkdir(parents=True, exist_ok=True)
 
-        # Check for user-provided masks (from maskbuild)
-        mask_path = None
-        if args.mask_path:
-            mask_path = Path(args.mask_path)
-            if not mask_path.is_absolute():
-                mask_path = work_dir / mask_path
-            logger.info("Using user-specified masks: %s", mask_path)
-        else:
-            # Auto-detect masks_user in work directory
-            auto_mask_dir = work_dir / "masks_user"
-            if auto_mask_dir.exists() and any(auto_mask_dir.glob("*.png")):
-                mask_path = auto_mask_dir
-                logger.info("Auto-detected user masks: %s", mask_path)
-                # Count masks
-                mask_count = len(list(mask_path.glob("*.png")))
-                logger.info("  Found %d mask files", mask_count)
-
+    if run_feature:
         # Step 1: Feature Extraction
         feature_cfg = colmap_cfg.get("feature_extractor", {}) or {}
         feature_cmd = [
@@ -188,8 +234,12 @@ def main() -> int:
             str(tree_dir),
         ]
 
-        # Add mask path if available
+        # Add mask path if available, after the precondition check
         if mask_path:
+            run_command([
+                sys.executable, str(Path(__file__).parent / "check_masks.py"),
+                "--images", str(tree_dir), "--masks", str(mask_path), "--naming", "colmap",
+            ], logger=logger)
             feature_cmd.extend(["--ImageReader.mask_path", str(mask_path)])
 
         # Single camera flag
@@ -221,6 +271,11 @@ def main() -> int:
             feature_cmd.extend(
                 ["--SiftExtraction.domain_size_pooling", str(feature_cfg["domain_size_pooling"])]
             )
+        if "estimate_affine_shape" in feature_cfg:
+            feature_cmd.extend(
+                ["--SiftExtraction.estimate_affine_shape",
+                 str(feature_cfg["estimate_affine_shape"])]
+            )
 
         # Optional threshold tuning
         if "sift_peak_threshold" in feature_cfg:
@@ -236,11 +291,12 @@ def main() -> int:
         logger.debug("PATH=%s", os.environ.get("PATH", ""))
         logger.debug("LD_LIBRARY_PATH=%s", os.environ.get("LD_LIBRARY_PATH", ""))
         run_command(feature_cmd, logger=logger)
-    else:
-        logger.info("Keeping existing database and directories")
-        sparse_dir.mkdir(parents=True, exist_ok=True)
-        dense_dir.mkdir(parents=True, exist_ok=True)
-        images_path.mkdir(parents=True, exist_ok=True)
+        if mask_path:
+            run_command([
+                sys.executable, str(Path(__file__).parent / "check_masks.py"),
+                "--images", str(tree_dir), "--masks", str(mask_path),
+                "--database", str(database_path), "--naming", "colmap",
+            ], logger=logger)
 
     # Step 1.5: Coded Target Detection (if enabled)
     pairs_file = None
@@ -285,7 +341,7 @@ def main() -> int:
             pairs_file = None
 
     # Step 2: Feature Matching (exhaustive or target-guided)
-    if not args.keep_existing or args.rebuild_from_matching:
+    if run_match:
         matcher_cfg = colmap_cfg.get("exhaustive_matcher", {}) or {}
 
         if use_coded_targets and pairs_file and pairs_file.exists():
@@ -432,6 +488,53 @@ def main() -> int:
             model_dir.name, model_counts[model_dir],
         )
 
+    total_photos = len([
+        f for f in tree_dir.iterdir()
+        if f.is_file() and f.suffix.lower() in (".jpg", ".jpeg")
+    ])
+    registered = count_registered_images(model_dir)
+    logger.info("registered %d of %d photographs in %s", registered, total_photos, model_dir.name)
+    if registered < total_photos / 2:
+        raise PipelineError(
+            f"Fewer than half the photographs registered: {registered} of {total_photos} "
+            f"in {model_dir}. Stopping: everything downstream would reconstruct only a "
+            "fraction of the object.")
+
+    # Turntable gate: arc/frame-order, and strict marker-board reference where one exists.
+    tc_cfg = colmap_cfg.get("turntable_check", {}) or {}
+    ref_dir = Path(tc_cfg.get("reference_dir", "pipeline/config/reference"))
+    if not ref_dir.is_absolute():
+        candidate = context.project_root / ref_dir
+        if not candidate.exists():
+            candidate = Path(__file__).resolve().parents[2] / ref_dir
+        ref_dir = candidate
+    try:
+        tree_id = str(tree_dir.resolve().relative_to(context.data_root.resolve())).replace("/", "-").replace("\\", "-")
+    except ValueError:
+        tree_id = f"{tree_dir.parent.name}-{tree_dir.name}"
+    ref_path = ref_dir / f"turntable-board-{tree_id}.json"
+    gate_cmd = [sys.executable, str(Path(__file__).parent / "check_turntable.py")]
+    if ref_path.exists():
+        gate_cmd += ["--reference", str(ref_path)]
+    gate_cmd.append(str(model_dir))
+    gate = run_command(gate_cmd, logger=logger, check=False)
+    if gate.stdout:
+        for line in gate.stdout.splitlines():
+            logger.info("%s", line)
+    if ref_path.exists():
+        if gate.returncode == 1:
+            raise PipelineError(
+                "The solve disagrees with the marker board. Stopping before the dense "
+                f"stage (reference {ref_path}).")
+        if gate.returncode != 0:
+            raise PipelineError(
+                f"The marker check did not run (status {gate.returncode}) for {ref_path}; "
+                "a gate that was asked for and silently skipped is worse than no gate.")
+    elif gate.returncode != 0:
+        logger.warning(
+            "No marker board reference for %s; camera-arc check ADVISORY (status %d).",
+            tree_id, gate.returncode)
+
     # Step 3.5: Optional sparse export for manual scaling
     if args.export_sparse:
         logger.info("Exporting sparse model for scale measurement...")
@@ -533,6 +636,23 @@ def main() -> int:
             )
         logger.info("Running image undistorter...")
         run_command(undistort_cmd, logger=logger)
+        # Push the surface mask set through the SAME undistortion, using the ORIGINAL
+        # sparse model (never dense/sparse) and the same max_image_size as the images.
+        mask_cfg = context.config.get("masks", {}) or {}
+        if mask_cfg.get("enabled", False):
+            src_masks = work_dir / mask_cfg.get("surface_set", "masks_measure")
+            if not src_masks.is_dir():
+                raise PipelineError(
+                    f"Masks enabled but surface mask set is missing: {src_masks}; "
+                    "run the mask stage first")
+            max_size = str(undistort_cfg.get("max_image_size", 6000))
+            env = dict(os.environ)
+            env["PYTHON"] = sys.executable
+            run_command([
+                "bash", str(Path(__file__).parent / "undistort_masks.sh"),
+                str(src_masks), str(model_dir), str(dense_dir),
+                str(dense_dir / "masks"), max_size,
+            ], logger=logger, env=env)
 
     logger.info("COLMAP pipeline complete for %s", tree_dir.name)
     return 0

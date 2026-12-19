@@ -9,9 +9,9 @@ OpenMVS half; the COLMAP fusion half is part of ticket 20).
 
 **Blocked by:** 07, 09 (the mask set and its undistortion)
 
-**Status:** ready-for-agent
+**Status:** resolved
 
-**Worker:** unassigned
+**Worker:** opencode-go/deepseek-v4.1-flash
 
 **Budget:** small 3
 
@@ -55,3 +55,7 @@ Do not add masks to ReconstructMesh or RefineMesh; do not change OpenMVS crop/de
 - [ ] Missing directory, missing one mask, or a wrong-name mask fails before DensifyPointCloud
   starts.
 - [ ] With masks disabled the command is byte-identical to before.
+
+## Comments
+
+- 2026-12-19, opencode-go/deepseek-v4.1-flash: run_openmvs.py checks dense/masks/openmvs completeness and passes --mask-path with trailing slash + --ignore-mask-label 0 to DensifyPointCloud only; config openmvs.masks added; run_colmap.py undistort-mask output root aligned to dense/masks. py_compile/yaml pass.

@@ -43,6 +43,7 @@ from lib.mesh_splitter import (
     write_component_meshes
 )
 from lib.pipeline_utils import PipelineError
+from lib.scale_sidecar import UNREADABLE, carry_sidecar, check_parent_sidecar
 
 
 def write_manifest(
@@ -205,6 +206,12 @@ def main():
     mesh_path = args.mesh.resolve()
     output_dir = args.out.resolve()
 
+    # Refuse a damaged parent scale record BEFORE anything is written or loaded.
+    ok, why = check_parent_sidecar(mesh_path)
+    if not ok:
+        print("REFUSED: " + why, file=sys.stderr)
+        return 1
+
     # Determine work directory (for runlog)
     # Assume mesh is in work_dir/dense_scaled/scene.ply
     if 'work_' in str(mesh_path):
@@ -314,6 +321,19 @@ def main():
             output_dir,
             file_format=args.format
         )
+        # Carry the parent's scale statement onto every derived sherd.
+        for out_path in written_paths:
+            outcome, message = carry_sidecar(
+                mesh_path, out_path,
+                operation=f"split_sherds.py: connected component kept (min_faces={args.min_faces}, "
+                          f"max_elongation={args.max_elongation}, bridge_quantile={args.bridge_quantile})",
+                note="splitting a mesh does not change its units",
+            )
+            print(f"  scale {out_path.name}: {message}")
+            if outcome == UNREADABLE:
+                out_path.unlink(missing_ok=True)
+                raise PipelineError("the parent's scale record became unreadable mid-run; "
+                                    "the sherd was deleted rather than left without one")
         print()
 
         # Step 7: Write manifests

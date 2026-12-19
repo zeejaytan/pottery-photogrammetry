@@ -9,9 +9,9 @@ ticket 02 row 20.
 
 **Blocked by:** 20 (the COLMAP dense route)
 
-**Status:** ready-for-agent
+**Status:** resolved
 
-**Worker:** unassigned
+**Worker:** opencode-go/deepseek-v4.1-flash
 
 **Budget:** small 3
 
@@ -45,3 +45,7 @@ Do not change Poisson settings (ticket 22), stereo/fusion settings, or the OpenM
 - [ ] With the shipped config the delaunay_mesher command contains
   `--DelaunayMeshing.max_proj_dist 5`.
 - [ ] Removing the key omits the flag.
+
+## Comments
+
+- 2026-12-19, opencode-go/deepseek-v4.1-flash: colmap_mesh.delaunay_max_proj_dist: 5 added; run_colmap_mesh.py passes --DelaunayMeshing.max_proj_dist from the key and omits it when absent. yaml/py_compile pass.

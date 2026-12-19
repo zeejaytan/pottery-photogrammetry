@@ -9,9 +9,9 @@ loudly instead of costing a solve. Ported from ticket 02 row 06.
 
 **Blocked by:** None (can start immediately)
 
-**Status:** ready-for-agent
+**Status:** resolved
 
-**Worker:** unassigned
+**Worker:** opencode-go/deepseek-v4.1-flash
 
 **Budget:** small 3
 
@@ -54,3 +54,7 @@ not already in `pipeline/requirements.txt` (PIL/Pillow is allowed).
 - [ ] Wrong extension name, wrong dimension, and missing mask each fail with the file named.
 - [ ] A database with keypoints in the black region fails the effect check.
 - [ ] `maskbuild` writes the COLMAP-accepted `<image filename>.png` form.
+
+## Comments
+
+- 2026-12-19, opencode-go/deepseek-v4.1-flash: ported check_masks.py, wired pre/post checks into run_colmap.py, fixed maskbuild_phase2.py to write <image>.JPG.png. Synthetic naming/dimension test passed and bad-name set exited 1.

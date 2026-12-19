@@ -10,9 +10,9 @@ comparison and is off by default until run. Ported from ticket 02 row 19.
 
 **Blocked by:** None (can start immediately)
 
-**Status:** ready-for-agent
+**Status:** resolved
 
-**Worker:** unassigned
+**Worker:** opencode-go/deepseek-v4.1-flash
 
 **Budget:** medium 5
 
@@ -59,3 +59,7 @@ images; do not change the split stage.
   are non-empty; a mocked missing `fused.ply` fails naming the path.
 - [ ] Depth-map shortfall fails with both counts.
 - [ ] With `colmap_mesh.enabled: false` the pipeline runs exactly as before.
+
+## Comments
+
+- 2026-12-19, opencode-go/deepseek-v4.1-flash: added run_colmap_mesh.py (gate, stereo, depth count, fusion with masks and fused.ply, delaunay/poisson) and an optional Stage 2b in pipeline_main.sh behind colmap_mesh.enabled false; config added. py_compile/bash -n/yaml pass; no cluster run.

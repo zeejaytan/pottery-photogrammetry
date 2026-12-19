@@ -10,9 +10,9 @@ advisory but printed. Ported from ticket 02 row 09.
 
 **Blocked by:** None (can start immediately)
 
-**Status:** ready-for-agent
+**Status:** resolved
 
-**Worker:** unassigned
+**Worker:** opencode-go/deepseek-v4.1-flash
 
 **Budget:** medium 5
 
@@ -63,3 +63,7 @@ to scale/split/patch code. Do not silently scale or rotate a model that fails.
 - [ ] A reference for the wrong capture exits 3 and names the frame mismatch.
 - [ ] `--self-test --reference <json>` exits 0 with both pass and fail cases exercised.
 - [ ] `run_colmap.py` stops before `image_undistorter` on a failing strict solve.
+
+## Comments
+
+- 2026-12-19, opencode-go/deepseek-v4.1-flash: ported check_turntable.py + reference JSON, wired strict/advisory gate into run_colmap.py before undistortion with config turntable_check. Self-test PASSED; py_compile/yaml pass.

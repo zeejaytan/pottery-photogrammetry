@@ -40,6 +40,23 @@ environment:
   - COLMAP/3.9-CUDA-11.7.0
   colmap_executable: colmap
   openmvs_bin_dir: /data/gpfs/projects/punim2657/Photogrammetry/openmvs/install/bin/OpenMVS
+scale:
+  reference_dir: pipeline/config/reference   # turntable-board-<date>-<tree>.json files from MILo
+  measure_base:
+    views: 16
+    sam3_env: /data/gpfs/projects/punim2657/tools/sam3
+masks:
+  enabled: true
+  # SAM 3 env from MILo's working route; run_masks.py calls this env's python.
+  sam3_env: /data/gpfs/projects/punim2657/tools/sam3
+  model: facebook/sam3
+  object_set: masks_object
+  surface_set: masks_measure
+  overlay_every: 20
+  # Per-capture gate from MILo slurm/sam3_masks.slurm:66-89.
+  min_coverage_pct: 1.5
+  max_coverage_pct: 15.0
+  min_best_score: 0.6
 colmap:
   database_name: database.db
   sparse_dir: sparse
@@ -50,6 +67,7 @@ colmap:
     max_image_size: 4096             # Denser keypoints
     max_num_features: 16000          # Increased from 12000 for better matching
     domain_size_pooling: 1           # GPU-safe pooling for smooth surfaces
+    estimate_affine_shape: 1         # affine-covariant SIFT for edge-on foreshortened sherds (MILo reconstruct_group.slurm:76-81,259); slower extraction
   exhaustive_matcher:                # Exhaustive ensures cross-ring connections
     gpu_index: 0
     use_gpu: 1
@@ -64,23 +82,31 @@ colmap:
     ba_refine_extra_params: 1
     num_threads: 8                   # Limit threads for stability
     multiple_models: 1               # 0 stops after the first model: 6/160 on 17062026/D01, 2/68 on A11
+  turntable_check:
+    reference_dir: pipeline/config/reference
+    tolerance_deg: 5.0
   image_undistorter:
     image_path: dense/images
     output_path: dense
     max_image_size: 6000
 openmvs:
   cuda_device: 0
+  masks:
+    enabled: true
+    subdir: masks/openmvs
   interface:
     image_folder: dense/images      # Undistorted images from COLMAP
   densify:
     resolution_level: 0             # Full resolution (0 = full, 1 = half, etc.)
     number_views: 8                 # Increased from 6 for better coverage
     number_views_fuse: 5            # Increased from 4 for more robust fusion
+    crop_to_roi: 0                  # 2.4.0 default crops the scene; A01 lost 5.9% of points (MILo reconstruct_group.slurm:58-67)
   reconstruct:
     # A decimation CEILING, not a floor: it only fires if the mesh exceeds it. A02 asked
     # for 10M and the graph-cut produced 3.86M, so this has never had any effect. Kept
     # only as a guard against a runaway mesh. Raising it does nothing.
     target_face_num: 10000000
+    crop_to_roi: 0                  # keep the whole scene, as DensifyPointCloud above
     # The knob that actually sets vertex count, if it is ever needed. OpenMVS default is
     # 1.5 px: a dense point whose projection lands within this distance of an already
     # inserted point is discarded (A02: 9.80M points -> 3.24M vertices). Lowering it is
@@ -96,6 +122,7 @@ openmvs:
     # moved the existing ones to fit the photographs. Raising `scales` adds smoothing
     # iterations, not detail — it is the wrong lever for fracture fidelity.
     scales: 2
+    decimate: 1                     # 1 = disabled; default 0 auto dropped 63% of faces before refining (MILo reconstruct_group.slurm:68-72)
     # The smoothing knob. OpenMVS default 0.2, balancing photo-consistency against a
     # smoothness prior. Lowering it (0.05-0.1) trusts the photographs more. This is the
     # parameter to attack if fracture edges keep disappearing. Left unset = 0.2.
@@ -107,6 +134,13 @@ openmvs:
     # scene_dense.mvs and scene_dense.ply are always kept: they are what make re-running
     # ReconstructMesh/RefineMesh cheap, which is how the smoothing knobs above get tuned.
     remove_depth_maps: false
+colmap_mesh:
+  enabled: false                    # optional third surface: COLMAP dense + Delaunay/Poisson (MILo colmap_mesh.slurm)
+  cache_gb: 32
+  use_surface_masks: true
+  delaunay_max_proj_dist: 5         # pixels; default 20 collapsed 6.9M A01 points to 270k vertices (MILo colmap_mesh.slurm:117-124)
+  poisson_depth: 11                 # default 13 gave 47.2M faces / 1.2 GB on A01 (MILo colmap_mesh.slurm:127-137)
+  poisson_trim: 12                  # removes Poisson's invented shell
 validation:
   # 100000 discarded every actual sherd on 16062025 — they come out between 18k and 82k
   # vertices — and kept only the clamp rig (232k) and the backdrop (227k). Vertex count

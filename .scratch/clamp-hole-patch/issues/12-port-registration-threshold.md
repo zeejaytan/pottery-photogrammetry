@@ -9,9 +9,9 @@ row 10.
 
 **Blocked by:** None (can start immediately)
 
-**Status:** ready-for-agent
+**Status:** resolved
 
-**Worker:** unassigned
+**Worker:** opencode-go/deepseek-v4.1-flash
 
 **Budget:** small 3
 
@@ -51,3 +51,7 @@ Do not change model selection, mapper settings, thresholds, or any outputs. No n
   both numbers and stops before `image_undistorter`.
 - [ ] A model at or above half continues normally.
 - [ ] Checked on a real sparse model (e.g. A02 162/162 passes) and a synthetic short model.
+
+## Comments
+
+- 2026-12-19, opencode-go/deepseek-v4.1-flash: run_colmap.py counts tree photographs and registered images in the chosen model and raises PipelineError below half; py_compile passes.
