@@ -462,6 +462,18 @@ def main() -> int:
             model_dir.name, model_counts[model_dir],
         )
 
+    total_photos = len([
+        f for f in tree_dir.iterdir()
+        if f.is_file() and f.suffix.lower() in (".jpg", ".jpeg")
+    ])
+    registered = count_registered_images(model_dir)
+    logger.info("registered %d of %d photographs in %s", registered, total_photos, model_dir.name)
+    if registered < total_photos / 2:
+        raise PipelineError(
+            f"Fewer than half the photographs registered: {registered} of {total_photos} "
+            f"in {model_dir}. Stopping: everything downstream would reconstruct only a "
+            "fraction of the object.")
+
     # Turntable gate: arc/frame-order, and strict marker-board reference where one exists.
     tc_cfg = colmap_cfg.get("turntable_check", {}) or {}
     ref_dir = Path(tc_cfg.get("reference_dir", "pipeline/config/reference"))
