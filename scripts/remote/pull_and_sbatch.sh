@@ -15,4 +15,4 @@ fi
 JOB_SCRIPT="$1"
 shift
 
-ssh "$SPARTAN_HOST" "cd $(printf '%q' "$REMOTE_ROOT") && git pull --ff-only && sbatch $(printf '%q' "$JOB_SCRIPT") $(printf '%q ' "$@")"
+ssh "$SPARTAN_HOST" "cd $(printf '%q' "$REMOTE_ROOT") && dirty=\$(git status --porcelain -- pipeline scripts) && { [ -z \"\$dirty\" ] || { echo 'The Spartan checkout has local modifications under pipeline/ or scripts/.' >&2; echo 'It is pull-only: commit on the laptop and pull here. Refusing to submit.' >&2; printf '%s\n' \"\$dirty\" >&2; exit 1; }; } && git pull --ff-only && sbatch $(printf '%q' "$JOB_SCRIPT") $(printf '%q ' "$@")"

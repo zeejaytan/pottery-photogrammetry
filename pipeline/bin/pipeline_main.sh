@@ -15,6 +15,7 @@ Options:
   --force-openmvs       Re-run OpenMVS even if outputs exist.
   --force-validate      Re-run split/validation even if outputs exist.
   --skip-masks          Reuse an existing complete mask set (refuse if incomplete).
+  --from <stage>        Start at stages: masks, colmap, openmvs, colmap_mesh, split.
   --config <path>       Override configuration path.
   -h, --help            Show this help message.
 EOF
@@ -25,6 +26,7 @@ FORCE_COLMAP=0
 FORCE_OPENMVS=0
 FORCE_VALIDATE=0
 SKIP_MASKS=0
+FROM_STAGE=""
 CONFIG_OVERRIDE=""
 TREE_PATH=""
 
@@ -52,6 +54,15 @@ while [[ $# -gt 0 ]]; do
       ;;
     --skip-masks)
       SKIP_MASKS=1
+      shift
+      ;;
+    --from)
+      FROM_STAGE="${2:-}"
+      if [[ -z "${FROM_STAGE}" ]]; then echo "ERROR: --from expects a stage" >&2; exit 2; fi
+      shift 2
+      ;;
+    --from=*)
+      FROM_STAGE="${1#--from=}"
       shift
       ;;
     --config)
@@ -102,6 +113,12 @@ if [[ -z "${CONFIG_OVERRIDE}" && $# -gt 0 ]]; then
 fi
 
 CONFIG_PATH="${CONFIG_OVERRIDE:-${PIPELINE_DIR}/config/pipeline_config.yaml}"
+if [[ -n "${FROM_STAGE}" ]]; then
+  case "${FROM_STAGE}" in
+    masks|colmap|openmvs|colmap_mesh|split) ;;
+    *) echo "ERROR: unknown stage '${FROM_STAGE}' -- use one of: masks colmap openmvs colmap_mesh split" >&2; exit 2 ;;
+  esac
+fi
 # Not `python3`: see bin/pipeline_python.sh. $PYTHON still wins, so anything that
 # already sets it keeps working.
 PYTHON_BIN="${PYTHON:-${PIPELINE_DIR}/bin/pipeline_python.sh}"
@@ -240,9 +257,39 @@ elif [[ "${RUN_OPENMVS}" -eq 1 ]]; then
   RUN_VALIDATE=1
 fi
 
+RUN_MASKS="${RUN_COLMAP}"
+if [[ -n "${FROM_STAGE}" ]]; then
+  case "${FROM_STAGE}" in
+    masks) FROM_IDX=0 ;;
+    colmap) FROM_IDX=1 ;;
+    openmvs) FROM_IDX=2 ;;
+    colmap_mesh) FROM_IDX=3 ;;
+    split) FROM_IDX=4 ;;
+    *) echo "ERROR: unknown stage '${FROM_STAGE}' -- use one of: masks colmap openmvs colmap_mesh split" >&2; exit 2 ;;
+  esac
+  RUN_MASKS=0; RUN_COLMAP=0; RUN_OPENMVS=0; RUN_VALIDATE=0
+  [[ "${FROM_IDX}" -le 0 ]] && RUN_MASKS=1
+  [[ "${FROM_IDX}" -le 1 ]] && RUN_COLMAP=1
+  [[ "${FROM_IDX}" -le 2 ]] && RUN_OPENMVS=1
+  [[ "${FROM_IDX}" -le 4 ]] && RUN_VALIDATE=1
+  if [[ "${FROM_IDX}" -ge 1 ]]; then
+    NPHOTO=$(find "${DATA_ROOT}/${TREE_PATH}" -maxdepth 1 -type f \( -iname '*.jpg' -o -iname '*.jpeg' \) 2>/dev/null | wc -l)
+    [[ "${NPHOTO}" -gt 0 ]] || { echo "--from ${FROM_STAGE}: no photographs at ${DATA_ROOT}/${TREE_PATH}" >&2; exit 1; }
+  fi
+  if [[ "${FROM_IDX}" -ge 2 ]]; then
+    [[ -d "${WORK_DIR}/dense/images" && -d "${WORK_DIR}/dense/sparse" ]] || {
+      echo "--from ${FROM_STAGE} needs an undistorted workspace at ${WORK_DIR}/dense/{images,sparse}" >&2; exit 1; }
+  fi
+  if [[ "${FROM_IDX}" -ge 4 ]]; then
+    [[ -s "${WORK_DIR}/scene_refined_mesh.ply" ]] || {
+      echo "--from split needs ${WORK_DIR}/scene_refined_mesh.ply" >&2; exit 1; }
+  fi
+  RESUME=0
+fi
+
 EXIT_CODE=0
 
-if [[ "${RUN_COLMAP}" -eq 1 ]]; then
+if [[ "${RUN_MASKS}" -eq 1 ]]; then
   echo "=== Stage 0: Masks ==="
   MASK_ARGS=(--tree "${TREE_PATH}" --config "${CONFIG_PATH}")
   if [[ "${SKIP_MASKS}" -eq 1 ]]; then
@@ -252,6 +299,9 @@ if [[ "${RUN_COLMAP}" -eq 1 ]]; then
     echo "ERROR: Mask stage failed" >&2
     exit 1
   fi
+fi
+
+if [[ "${RUN_COLMAP}" -eq 1 ]]; then
   echo "=== Stage 1: COLMAP ==="
   if ! bash "${PIPELINE_DIR}/bin/run_colmap.sh" "${TREE_PATH}" "${CONFIG_PATH}"; then
     echo "ERROR: COLMAP stage failed" >&2
@@ -279,7 +329,7 @@ else
   fi
 fi
 
-if [[ "${RUN_OPENMVS}" -eq 1 && "${COLMAP_MESH_ENABLED}" == "true" ]]; then
+if [[ "${COLMAP_MESH_ENABLED}" == "true" && ( "${RUN_OPENMVS}" -eq 1 || "${FROM_STAGE}" == "colmap_mesh" ) ]]; then
   echo "=== Stage 2b: COLMAP dense + mesh (optional) ==="
   if ! "${PYTHON_BIN}" "${PIPELINE_DIR}/bin/run_colmap_mesh.py" \
     --work "${WORK_DIR}" --config "${CONFIG_PATH}"; then

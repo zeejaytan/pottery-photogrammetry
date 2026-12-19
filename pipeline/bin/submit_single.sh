@@ -25,6 +25,16 @@ PROJECT_ROOT="${PROJECT_ROOT:-/data/gpfs/projects/punim2657/Photogrammetry}"
 PIPELINE_DIR="${PIPELINE_DIR:-${PROJECT_ROOT}/pipeline}"
 CONFIG_PATH="${CONFIG_PATH:-${PIPELINE_DIR}/config/pipeline_config.yaml}"
 
+if [[ -d "${PROJECT_ROOT}/.git" ]] && command -v git >/dev/null 2>&1; then
+  dirty="$(git -C "${PROJECT_ROOT}" status --porcelain -- pipeline scripts || true)"
+  if [[ -n "${dirty}" ]]; then
+    echo "The Spartan checkout has local modifications under pipeline/ or scripts/." >&2
+    echo "It is pull-only: commit on the laptop and pull here. Refusing to submit." >&2
+    printf "%s\n" "${dirty}" >&2
+    exit 1
+  fi
+fi
+
 echo "=== Slurm Single Job ==="
 echo "Job ID: ${SLURM_JOB_ID:-unknown}"
 echo "Tree: ${TREE_PATH}"
