@@ -8,7 +8,7 @@ nearby sherd surfaces) never runs. Ported from ticket 02 row 17.
 
 **Blocked by:** None (can start immediately)
 
-**Status:** ready-for-agent
+**Status:** resolved
 
 **Worker:** unassigned
 
@@ -48,3 +48,7 @@ any output names.
 - [ ] The RefineMesh command with the shipped config contains `--decimate 1`.
 - [ ] Removing `openmvs.refine.decimate` from the config omits the flag.
 - [ ] README no longer claims a flag the shipped config does not pass.
+
+## Comments
+
+- 2026-12-19, opencode-go/deepseek-v4.1-flash: added openmvs.refine.decimate: 1 so run_openmvs.py passes --decimate 1 (it already maps the key); README claim now matches config. yaml pass.

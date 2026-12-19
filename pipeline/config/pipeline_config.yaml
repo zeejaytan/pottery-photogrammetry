@@ -117,6 +117,7 @@ openmvs:
     # moved the existing ones to fit the photographs. Raising `scales` adds smoothing
     # iterations, not detail — it is the wrong lever for fracture fidelity.
     scales: 2
+    decimate: 1                     # 1 = disabled; default 0 auto dropped 63% of faces before refining (MILo reconstruct_group.slurm:68-72)
     # The smoothing knob. OpenMVS default 0.2, balancing photo-consistency against a
     # smoothness prior. Lowering it (0.05-0.1) trusts the photographs more. This is the
     # parameter to attack if fracture edges keep disappearing. Left unset = 0.2.
