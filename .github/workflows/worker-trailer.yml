@@ -1,4 +1,5 @@
-# worker-trailer -- fail a push that carries a code commit with no Worker: trailer.
+# worker-trailer -- report a code commit with no Worker: trailer. Warning only since
+# 2026-12-19 (AGENTS.md, Hard rules): the checker exits 0 unless WORKER_TRAILER_STRICT=1.
 #
 # The laptop's git hooks (scripts/githooks/commit-msg, from scripts/check_worker_trailer.py)
 # refuse such a commit as it is made. This runs the same checker again on GitHub, where a

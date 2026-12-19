@@ -23,7 +23,9 @@ What counts as code, what the trailer must say, and the valid forms are in the t
 .scratch/delegation-guardrails/issues/02-worker-trailer-gate.md, "Decisions" A.
 
 Read-only: this script writes nothing, commits nothing and changes no git state.
-Exit 0 = pass; 1 = refuse; 2 = the check could not run (bad arguments, git failed).
+Exit 0 = pass, or a missing trailer when not strict (warning only since 2026-12-19);
+1 = refuse, only with WORKER_TRAILER_STRICT=1; 2 = the check could not run (bad arguments,
+git failed).
 """
 
 import argparse
@@ -219,7 +221,7 @@ def warn_lapse(subject, value):
 def refusal(files, reason):
     """The text a refused commit sees: the files, the reason, and the forms that pass."""
     lines = [
-        "Commit refused: this commit changes code, but its message does not say who wrote it.",
+        "Worker trailer missing: this commit changes code, but its message does not say who wrote it.",
         "",
         "  " + reason,
         "",
@@ -270,7 +272,7 @@ def hook_mode(repo, message_path):
 
     files, error = staged_code(repo)
     if files is None:
-        sys.stderr.write("Commit refused: the staged files could not be listed (%s).\n\n%s\n"
+        sys.stderr.write("Worker trailer not checked: the staged files could not be listed (%s).\n\n%s\n"
                          % (error, POINTER))
         return REFUSE
     if not files:
@@ -279,7 +281,7 @@ def hook_mode(repo, message_path):
     try:
         message = read_message(message_path)
     except OSError as exc:
-        sys.stderr.write("Commit refused: the commit message could not be read (%s).\n\n%s\n"
+        sys.stderr.write("Worker trailer not checked: the commit message could not be read (%s).\n\n%s\n"
                          % (exc, POINTER))
         return REFUSE
 
@@ -422,8 +424,17 @@ def main(argv=None):
     args = parser.parse_args(argv)
 
     if args.message_file is not None:
-        return hook_mode(".", args.message_file)
-    return range_mode(args.repo, args.range_spec)
+        code = hook_mode(".", args.message_file)
+    else:
+        code = range_mode(args.repo, args.range_spec)
+    # Warn only (user, 2026-12-19, rules audit): the trailer is a suggestion, not a hard rule,
+    # so a missing one no longer refuses a commit or turns a push red. WORKER_TRAILER_STRICT=1
+    # restores the old refusal (the tests use it to keep the judging logic covered).
+    if code == REFUSE and os.environ.get("WORKER_TRAILER_STRICT") != "1":
+        sys.stderr.write("worker-trailer: warning only; the commit is not refused "
+                         "(AGENTS.md, Hard rules: the trailer is a suggestion since 2026-12-19).\n")
+        return OK
+    return code
 
 
 if __name__ == "__main__":
