@@ -881,24 +881,67 @@ def compute_visibility(
 # Stub detection
 # --------------------------------------------------------------------------------------
 
-def _reference_frame_for_region(V, normals, tree, region_set, vertex_normals):
-    """Fit an outer reference surface (quadric in the seed-average-normal frame)."""
-    seed_idx = sorted(region_set)
+def _reference_frame_for_region(V, normals, tree, region_set, vertex_normals,
+                              adj=None, fold=None):
+    """Fit an outer reference surface (quadric in the seed-average-normal frame).
+
+    The annulus is sampled around the seed boundary from clean same-side clay only:
+    seed vertices and their 1-ring neighbours are excluded, points must lie
+    1..12 mm (fallback 1..20 mm) from a seed-boundary vertex and agree with the
+    seed-average normal (dot >= 0.5) on non-fold vertices (fold <= 35 deg).  The
+    robust quadric must then fit with inlier_frac >= 0.70 and rms <= 0.60 mm.
+    """
+    seed_idx = sorted(int(v) for v in region_set)
+    if not seed_idx:
+        return None
     center = V[seed_idx].mean(axis=0)
     avg_n = normals[seed_idx].mean(axis=0)
-    if np.linalg.norm(avg_n) < 1e-9:
+    nlen = float(np.linalg.norm(avg_n))
+    if nlen < 1e-9:
         avg_n = np.array([0.0, 0.0, 1.0])
+    else:
+        avg_n = avg_n / nlen
     e1, e2, n = _frame_from_normal(avg_n)
-    # Annulus points around the seed region: vertices 6-12 mm from its centroid.
-    nbrs = tree.query_ball_point(center, 12.0)
-    if len(nbrs) < 12:
-        nbrs = tree.query_ball_point(center, 20.0)
-    sel = np.asarray(nbrs, dtype=np.int64)
-    if len(sel):
-        d = np.linalg.norm(V[sel] - center, axis=1)
-        ann = sel[d >= 4.0]
-        if len(ann) >= 6:
-            sel = ann
+    fold_arr = None if fold is None else np.asarray(fold, dtype=np.float64)
+    Nn = np.asarray(normals, dtype=np.float64)
+    Nn_unit = Nn / np.maximum(np.linalg.norm(Nn, axis=1, keepdims=True), 1e-15)
+    seed_set = set(seed_idx)
+    excluded = set(seed_set)
+    if adj is not None:
+        for v in seed_set:
+            for w in adj[v]:
+                excluded.add(int(w))
+        boundary = [v for v in seed_idx if any(int(w) not in seed_set for w in adj[v])]
+    else:
+        boundary = list(seed_idx)
+    if not boundary:
+        boundary = list(seed_idx)
+
+    def _collect(r_out):
+        pts = set()
+        for b in boundary:
+            for w in tree.query_ball_point(V[b], float(r_out)):
+                w = int(w)
+                if w in excluded:
+                    continue
+                d = float(np.linalg.norm(V[w] - V[b]))
+                if 1.0 <= d <= float(r_out):
+                    pts.add(w)
+        return pts
+
+    sel_set = _collect(12.0)
+    if len(sel_set) < 12:
+        sel_set_20 = _collect(20.0)
+        if len(sel_set_20) > len(sel_set):
+            sel_set = sel_set_20
+    if sel_set:
+        sel = np.asarray(sorted(sel_set), dtype=np.int64)
+        same_side = (Nn_unit[sel] @ avg_n) >= 0.5
+        if fold_arr is not None:
+            same_side &= fold_arr[sel] <= 35.0
+        sel = sel[same_side]
+    else:
+        sel = np.empty(0, dtype=np.int64)
     if len(sel) < 6:
         return None
     P = V[sel] - center
@@ -908,8 +951,12 @@ def _reference_frame_for_region(V, normals, tree, region_set, vertex_normals):
     coef, rms, ninl, ntot = _robust_quadric_fit(u, v, w, threshold=0.35)
     if coef is None:
         return None
+    inlier_frac = float(ninl) / max(1, ntot)
+    if not np.isfinite(rms) or inlier_frac < 0.70 or rms > 0.60:
+        return None
     return {"origin": center, "e1": e1, "e2": e2, "n": n, "coef": coef,
-            "rms": rms, "inlier_frac": float(ninl) / max(1, ntot), "n_points": ntot}
+            "rms": rms, "inlier_frac": inlier_frac, "n_points": ntot,
+            "fit_ok": True}
 
 
 def _height_above_reference(V, ref):
@@ -930,20 +977,38 @@ def _region_face_positions(F, region_set):
     return out
 
 
-def _grow_region(V, ref, seed, adj, max_growth_vertices, collar_mm=0.5):
-    """Expand outward by collar_mm / mesh adjacency while height above ref >= 0.3 mm."""
+def _grow_region(V, ref, seed, adj, max_growth_vertices, collar_mm=0.5, tree=None):
+    """Expand outward by collar_mm / mesh adjacency while height above ref >= 0.3 mm.
+
+    Expansion is bounded to the seed neighbourhood: a vertex is eligible only if it
+    is within max(4.0, 6.0 * collar_mm) of the nearest seed vertex, or within
+    seed_radius + max(4.0, 6.0 * collar_mm) of the seed centroid.
+    """
+    V = np.asarray(V, dtype=np.float64)
     h = _height_above_reference(V, ref)
     region = set(int(v) for v in seed)
+    if not region:
+        return region, h
     limit = max(int(max_growth_vertices), len(region) + 1)
+    if tree is None:
+        tree = cKDTree(V)
+    seed_arr = np.asarray(sorted(region), dtype=np.int64)
+    seed_pts = V[seed_arr]
+    seed_centroid = seed_pts.mean(axis=0)
+    seed_radius = float(np.max(np.linalg.norm(seed_pts - seed_centroid, axis=1)))
+    local_margin = max(4.0, 6.0 * float(collar_mm))
+    d_centroid = np.linalg.norm(V - seed_centroid, axis=1)
+    seed_tree = cKDTree(seed_pts)
+    d_near, _ = seed_tree.query(V, k=1)
+    allowed = (d_near <= local_margin) | (d_centroid <= seed_radius + local_margin)
     # Collar expansion: include every vertex within stub_collar_mm of the current
     # region whose height still stands >= 0.3 mm above the outer reference.
     if float(collar_mm) > 0.0 and region:
-        tree = cKDTree(V)
         seeds_now = sorted(region)
         for v in seeds_now:
             for w in tree.query_ball_point(V[v], float(collar_mm)):
                 w = int(w)
-                if w not in region and h[w] >= 0.3:
+                if w not in region and allowed[w] and h[w] >= 0.3:
                     region.add(w)
         if len(region) > limit:
             region = set(sorted(region)[:limit])
@@ -951,12 +1016,47 @@ def _grow_region(V, ref, seed, adj, max_growth_vertices, collar_mm=0.5):
     while q:
         v = q.popleft()
         for w in adj[v]:
-            if w not in region and h[w] >= 0.3:
+            w = int(w)
+            if w not in region and allowed[w] and h[w] >= 0.3:
                 region.add(w)
                 if len(region) > limit:
                     return region, h
                 q.append(w)
     return region, h
+
+
+def _region_boundary_perimeter(V, F, face_indices):
+    """Total length (mm) of edges on the boundary of a face subset."""
+    V = np.asarray(V, dtype=np.float64).reshape((-1, 3))
+    F = np.asarray(F, dtype=np.int64).reshape((-1, 3))
+    face_set = set(int(i) for i in face_indices)
+    if not face_set:
+        return 0.0
+    in_count = defaultdict(int)
+    for fi in face_set:
+        if fi < 0 or fi >= len(F):
+            continue
+        tri = F[fi]
+        a, b, c = int(tri[0]), int(tri[1]), int(tri[2])
+        for u, v in ((a, b), (b, c), (c, a)):
+            key = (u, v) if u < v else (v, u)
+            in_count[key] += 1
+    if not in_count:
+        return 0.0
+    out_count = defaultdict(int)
+    for fi, tri in enumerate(F):
+        if fi in face_set:
+            continue
+        a, b, c = int(tri[0]), int(tri[1]), int(tri[2])
+        for u, v in ((a, b), (b, c), (c, a)):
+            key = (u, v) if u < v else (v, u)
+            if key in in_count:
+                out_count[key] += 1
+    total = 0.0
+    for (u, v), cnt in in_count.items():
+        if cnt == 1 and out_count.get((u, v), 0) <= 1:
+            total += float(np.linalg.norm(V[u] - V[v]))
+    return float(total)
 
 
 def _concave_collar_components(V, F, fold_angles, concave_dihedral_deg, max_perimeter, max_area_frac):
@@ -1150,9 +1250,14 @@ def detect_stubs(
         seed_vertices = set(sd["vertices"])
         if not seed_vertices:
             continue
-        ref = _reference_frame_for_region(V, normals, tree, seed_vertices, normals)
-        # A fallback plane reference if the local quadric was not usable.
+        visibility_seeded = bool(sd.get("visibility_seeded", False))
+        ref = _reference_frame_for_region(
+            V, normals, tree, seed_vertices, normals, adj=adj, fold=fold
+        )
+        # A fallback plane reference is kept only for visibility-seeded stubs.
         if ref is None:
+            if not visibility_seeded:
+                continue
             center = V[sorted(seed_vertices)].mean(axis=0)
             avg_n = normals[sorted(seed_vertices)].mean(axis=0)
             e1, e2, n = _frame_from_normal(avg_n)
@@ -1160,14 +1265,21 @@ def detect_stubs(
                    "coef": np.array([0, 0, 0, 0, 0, 0.0]),
                    "rms": 0.0, "inlier_frac": 1.0, "n_points": 0}
         region, heights_all = _grow_region(
-            V, ref, seed_vertices, adj, max_growth, collar_mm=float(stub_collar_mm)
+            V, ref, seed_vertices, adj, max_growth, collar_mm=float(stub_collar_mm),
+            tree=tree,
         )
         if len(region) < int(stub_min_vertices):
             continue
         # Shape check for geometric seeds: a broad low hump is a closed-over patch,
         # not a protruding stub.  Use the smaller lateral span of the candidate region
         # in the reference tangent plane so a tall ridge is not rejected by its length.
-        if not bool(sd.get("visibility_seeded", False)):
+        if not visibility_seeded:
+            seed_arr = np.fromiter(sorted(seed_vertices), dtype=np.int64)
+            seed_heights = heights_all[seed_arr]
+            if float(np.max(seed_heights)) < float(stub_min_height_mm):
+                continue
+            if float(np.median(seed_heights)) < 0.35 * float(stub_min_height_mm):
+                continue
             v_reg = np.asarray(sorted(region), dtype=np.int64)
             pts = V[v_reg] - V[v_reg].mean(axis=0)
             e1, e2, _n = _frame_from_normal(ref["n"])
@@ -1182,13 +1294,14 @@ def detect_stubs(
         face_indices = _region_face_positions(F, region)
         if not face_indices:
             continue
+        if _region_boundary_perimeter(V, F, face_indices) > float(max_hole_perimeter_mm):
+            continue
         removed_area = float(areas[face_indices].sum())
         area_frac = removed_area / total_area if total_area > 0 else 1.0
         if area_frac > float(stub_max_area_frac):
             continue
         v_arr = np.fromiter(region, dtype=np.int64)
         worst_height = float(np.max(heights_all[v_arr]))
-        visibility_seeded = bool(sd.get("visibility_seeded", False))
         if not visibility_seeded and worst_height < float(stub_min_height_mm):
             continue
         # Check overlap with accepted stubs.
@@ -1249,6 +1362,7 @@ def detect_closed_patches(
     smoothness_radius_mm=3.0,
     stub_min_height_mm=1.5,
     large_span_mm=8.0,
+    max_hole_perimeter_mm=150.0,
     **kwargs,
 ):
     """Detect closed-over clamp patches (visibility-driven, or geometry fallback)."""
@@ -1426,6 +1540,8 @@ def detect_closed_patches(
         expanded = {v for v in expanded if vertex_has_nonstub[v]}
         face_idx = [int(fi) for fi in keep_faces if any(int(x) in expanded for x in F[fi])]
         if not face_idx:
+            continue
+        if _region_boundary_perimeter(V, F, face_idx) > float(max_hole_perimeter_mm):
             continue
         area = float(areas[face_idx].sum())
         area_frac = area / total_area if total_area > 0 else 1.0

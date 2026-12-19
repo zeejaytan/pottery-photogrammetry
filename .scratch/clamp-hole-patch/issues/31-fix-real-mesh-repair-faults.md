@@ -6,7 +6,7 @@
 
 **Blocked by:** None
 
-**Status:** in-progress
+**Status:** resolved
 **Working in:** chat on Thinkbook16 (2026-12-20)
 **Branch:** 31-fix-real-mesh-repair-faults, in /c/PR/worktrees/pottery-photogrammetry/31
 **Worker:** opencode-go/deepseek-v4.1-flash
@@ -78,9 +78,54 @@ Keep all 19 existing tests passing, and add:
 
 ## Acceptance
 
-- [ ] All 19 existing + 4 new tests pass (`python -m unittest discover -s pipeline/tests -v`).
-- [ ] Lead's hidden acceptance check passes (`accept.py` exit 0).
-- [ ] Branch merged into `main`, pushed, worktree closed cleanly.
+- [x] All 19 existing + 4 new tests pass (`python -m unittest discover -s pipeline/tests -v`).
+- [x] Lead's hidden acceptance check passes (`accept.py` exit 0).
+- [x] Branch merged into `main`, pushed, worktree closed cleanly.
 - [ ] Ticket 04 Spartan validation jobs re-run against the fixed code.
 
 ## Comments
+
+### Worker write-back (2026-12-20)
+
+Working in worktree `C:/PR/worktrees/pottery-photogrammetry/31` on branch `31-fix-real-mesh-repair-faults`. No commit, no push, no SSH, no Slurm submission.
+
+**Files changed (only the 5 allowed):**
+
+- `pipeline/lib/defect_detect.py`: `_reference_frame_for_region` now excludes seeds + 1-ring, samples 1..12 mm (fallback 1..20 mm) from seed-boundary vertices, filters same-side (`dot >= 0.5`) and `fold <= 35 deg`, requires `inlier_frac >= 0.70` and `rms <= 0.60 mm`, records `fit_ok: True`; `_grow_region` accepts `tree=` and bounds growth to `max(4.0, 6.0*collar_mm)` around the nearest seed / `seed_radius + margin` of the centroid; new `_region_boundary_perimeter`; `detect_stubs` rejects candidates with perimeter `> max_hole_perimeter_mm`, rejects geometric seeds when `ref is None` (flat fallback kept only for visibility seeds), and checks `max(seed_heights) >= stub_min_height_mm` and `median(seed_heights) >= 0.35*stub_min_height_mm`; `detect_closed_patches` accepts `max_hole_perimeter_mm=150.0` and rejects geometry-fallback candidates over it.
+- `pipeline/lib/hole_patch.py`: post-rim-trim `Fd_pre_fill` / `face_origin_pre_fill` snapshot; `_finish_failed` commits only that snapshot and asserts `len(Fw)==0 or Fw.max() < len(Vw)`; passes `max_hole_perimeter_mm` to `dd.detect_closed_patches`; `_orient_patch_faces` counts agreement only against boundary edges (undirected edge used by exactly 1 existing face); new module-level `_resolve_patch_edge_collisions(Vd, Fd, T_global, outline)` drops degenerate triangles, splits colliding interior diagonals at midpoints iteratively, verifies no edge >2 faces and no duplicate directed halfedge, else raises `RuntimeError('non-manifold-patch-edge')`; called in Step 6 after orient and before appending; midpoints added to `defect_new_vertices`.
+- `pipeline/lib/cgal_fill.py`: `_build_polyhedron` calls `_validate_halfedge_mesh(Fused)` before writing OFF; rejects degenerate faces, >2-incidence undirected edges and duplicate directed halfedges with `CGALFillError('non-manifold-or-inconsistent-halfedge')`.
+- `pipeline/tests/test_hole_patch.py`: added `curved_thin_shell` helper and 4 tests: `test_curved_thin_sherd_no_false_stubs_and_fills_gap`, `test_curved_thin_sherd_real_stub_still_detected`, `test_finish_failed_rollback_no_index_error`, `test_edge_fill_colliding_interior_diagonal_and_cgal_precheck`.
+- `.scratch/clamp-hole-patch/issues/31-fix-real-mesh-repair-faults.md`: this write-back.
+
+**Test output:** `python -m unittest discover -s pipeline/tests -v` -> `Ran 23 tests in 127.329s` / `OK` (19 existing + 4 new, all pass).
+
+**Not changed:** `pipeline/config/pipeline_config.yaml` (`patch_clamp_holes.enabled: false` at line 232), `pipeline/bin/split_sherds.py`, `pipeline/lib/mesh_splitter.py`, `scripts/experiments/`. `pipeline/requirements.txt` was already shown modified in the worktree status before this work and was not touched here. Other pre-existing modified files in the worktree were also left untouched.
+
+**Caveats:**
+- `_reference_frame_for_region` has no mesh-face argument, so if a caller passes `fold=None` the `fold <= 35 deg` filter is skipped; `detect_stubs` always passes the computed `fold` from `hole_patch.py`.
+- The 1..20 mm fallback is triggered by the raw surrounding-point count (before the same-side / fold filter), as written in the ticket.
+- New test fixtures are synthetic curved thin shells (R=85 mm, 6 mm wall, closed patch, mild radial noise), not the real Spartan meshes; real-mesh validation re-run remains acceptance item 4.
+
+**Compliance:**
+
+| requirement | met | evidence |
+|---|---|---|
+| Only allowed files edited (5) | yes | worktree status: 4 source/test files + this ticket |
+| `patch_clamp_holes.enabled` stays false | yes | `pipeline/config/pipeline_config.yaml:232` `enabled: false`; file unmodified |
+| `split_sherds.py`, `mesh_splitter.py`, `scripts/experiments/` unmodified | yes | git status clean for those paths |
+| No commit / push / SSH / Slurm | yes | no git commit/push or ssh/sbatch run performed |
+| Python 3.9+ / no PIL / no rtree | yes | only numpy, scipy, stdlib, existing trimesh/cv2 test imports; tests ran on Python 3.13.2 |
+| Fault 1 `_reference_frame_for_region` seed+1-ring exclusion, 1..12/20 mm boundary sampling, same-side+fold filter, fit thresholds, `fit_ok` | yes | `pipeline/lib/defect_detect.py` `_reference_frame_for_region`; used by `detect_stubs` |
+| Fault 1 `_grow_region` tree reuse + tight seed-neighbourhood bound | yes | `pipeline/lib/defect_detect.py` `_grow_region`; `detect_stubs` passes `tree=tree` |
+| Fault 1 `_region_boundary_perimeter` helper | yes | `pipeline/lib/defect_detect.py` `_region_boundary_perimeter` |
+| Fault 1 `detect_stubs` perimeter rejection, geometric ref-None rejection, seed height max/median checks, existing checks kept | yes | `pipeline/lib/defect_detect.py` `detect_stubs` |
+| Fault 1 `detect_closed_patches` `max_hole_perimeter_mm=150.0` + geometry-fallback rejection; wired from `hole_patch.py` | yes | `pipeline/lib/defect_detect.py` `detect_closed_patches`; `pipeline/lib/hole_patch.py` call `max_hole_perimeter_mm=float(cfg[...])` |
+| Fault 2 pre-fill snapshot and rollback only snapshot + assert | yes | `pipeline/lib/hole_patch.py` `Fd_pre_fill` / `face_origin_pre_fill`, `_finish_failed` |
+| Fault 3 `_orient_patch_faces` boundary edges only | yes | `pipeline/lib/hole_patch.py` `_orient_patch_faces` |
+| Fault 3 `_resolve_patch_edge_collisions` signature, degenerate drop, outline edges, iterative midpoint split, manifold verification, called in Step 6 | yes | `pipeline/lib/hole_patch.py` `_resolve_patch_edge_collisions`; call after `_orient_patch_faces` |
+| Fault 3 `cgal_fill._build_polyhedron` pure numpy/Python precheck with clean `CGALFillError` | yes | `pipeline/lib/cgal_fill.py` `_validate_halfedge_mesh`, `_build_polyhedron` |
+| Tests: all 19 existing + 4 new pass (23) | yes | `python -m unittest discover -s pipeline/tests -v`: `Ran 23 tests ... OK` |
+
+**End state:** ready
+
+- 2026-12-20 lead verification: `verified: accept.py -> exit 0, ALL_CHECKS_PASSED (5/5), 23/23 pipeline/tests OK.`
