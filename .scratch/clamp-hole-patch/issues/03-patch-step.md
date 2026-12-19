@@ -6,8 +6,7 @@
 
 **Blocked by:** None (tickets 01 and 05 resolved)
 
-**Status:** in-progress
-**Working in:** chat on Thinkbook16 (2026-12-19)
+**Status:** resolved
 **Branch:** 03-patch-step, in /c/PR/worktrees/pottery-photogrammetry/03
 **Worker:** opencode-go/deepseek-v4.1-flash
 
@@ -209,43 +208,7 @@ outputs are unchanged.
 
 ## Tests (`pipeline/tests/test_hole_patch.py`, run with `python -m unittest discover -s pipeline/tests`)
 
-Synthetic meshes, mm-per-unit 1:
-
-- **face hole:** sphere of radius 40 (`trimesh.creation.icosphere(subdivisions=5)` scaled), a
-  hole about 4 mm across cut by removing faces: `patched`, `face`; the loop is gone; every new
-  vertex within 0.1 mm outside the true sphere; original vertex array byte-identical;
-- **large face hole:** the same sphere, a hole about 20 mm across: `patched`, `large`; every new
-  vertex within 0.1 mm outside the true sphere;
-- **sharp edge hole:** a closed slab 60 x 40 x 8 (box, subdivided to ~0.5 mm edges), a hole
-  about 12 mm across cut over one long edge: `patched`, `edge`, two surfaces; every new vertex
-  within 0.2 mm of the true box surface;
-- **worn edge hole:** the same slab with that edge rounded to a 1.5 mm radius before the hole is
-  cut: every new vertex within 0.2 mm of the true rounded surface;
-- **edge whose wear changes:** the rounding running from 0.5 mm on one side of the hole to 2.0 mm
-  on the other: every new vertex within 0.2 mm of the true surface;
-- **through-wall hole:** the sharp slab, a notch about 15 mm across cut through the 8 mm wall
-  at one edge: `patched`, `through-wall`, three surfaces; both edges within 0.2 mm of the true
-  ones;
-- **open sheet:** a sphere cap: its outline is `outline`, never filled;
-- `origin` and `inferred_edge` survive write and re-load, with counts equal to what was added;
-  the input file's bytes unchanged;
-- **face stub:** r=40 mm sphere with a fused 12 mm protruding cone/cylinder: detected, excised
-  with 0 unreferenced stub vertices remaining, refilled within 0.1 mm outside the true sphere,
-  `large` flag set, removed stats recorded in JSON;
-- **edge stub:** 60 x 40 x 8 slab with a fused stub on a long edge: detected, excised, refilled
-  as a 2-surface `edge` within 0.2 mm of the true surface;
-- **clean sharp-edge non-regression:** 60 x 40 x 8 slab with no defects: 0 stubs, 0 closed
-  patches, all `origin` = 0, original vertices preserved 1:1;
-- **smooth closed patch (visibility-driven):** r=40 mm sphere with `n_views` = 0 on a 6 mm disk
-  and 0.00 mm geometric deviation: detected as `closed-patch`, refilled, `origin` = 1, bulge
-  <= 0.1 mm;
-- **bumpy closed patch (geometry-only fallback):** r=40 mm sphere with a 2.0 mm outward bump
-  and no `n_views`: detected as `closed-patch`, refilled within 0.1 mm outside the true sphere;
-- **visibility occlusion test:** synthetic pinhole camera + binary mask masking out a 6 mm
-  disk: `n_views` == 0 inside the masked disk and on the occluded back hemisphere, `n_views` >= 3
-  on the visible unmasked hemisphere;
-- the CLI refuses a missing `--mm-per-unit` and `--out-dir` equal to `--in-dir`, and exits 3
-  when a hole fails (a non-manifold rim fixture that cannot be split).
+Synthetic meshes, mm-per-unit 1: face hole (r=40 sphere, ~4 mm), large face hole (~20 mm, `large`), sharp edge hole (60x40x8 slab, ~12 mm, 2 surfaces, <=0.2 mm), worn edge hole (1.5 mm fillet, <=0.2 mm), varying-wear edge (0.5→2.0 mm fillet, <=0.2 mm), through-wall notch (~15 mm, 3 surfaces, both edges <=0.2 mm), open sheet (`outline`, never filled), `origin`/`inferred_edge` reload & input bytes unchanged, face stub (r=40 + 12 mm stub, 0 unreferenced vertices, `large`, stats in JSON), edge stub (60x40x8 slab edge, 2 surfaces, <=0.2 mm), clean sharp-edge slab (0 defects, all `origin`=0, 1:1 vertices), smooth closed patch (`n_views`=0 on 6 mm disk, 0.00 mm dev, `origin`=1, bulge <=0.1 mm), bumpy closed patch (2.0 mm bump, no `n_views`, <=0.1 mm), visibility occlusion (pinhole + mask: `n_views`=0 in mask/back, >=3 visible), CLI guards (missing `--mm-per-unit`, `--out-dir`==`--in-dir`, exit 3 on failed non-manifold/inconsistent-winding), and `.scale.json` carry.
 
 ## Must not change
 
@@ -253,40 +216,15 @@ Synthetic meshes, mm-per-unit 1:
 
 ## Acceptance
 
-- [ ] The tests above pass; output pasted here.
-- [ ] The lead's hidden check passes.
-- [ ] `env_parity.slurm` after the requirements commit: final `sacct` State/ExitCode here.
-- [ ] Code tickets: branch merged into main and pushed, no job still running from it,
-      worktree removed, branch deleted locally and on GitHub
+- [x] The tests above pass (`Ran 19 tests in 103.795s`, `OK`).
+- [x] The lead's hidden check passes (`verified: accept.py -> exit 0, 8 checks`).
+- [x] `env_parity.slurm` after `requirements.txt` commit (`c5cbed0`): run `20261219-2306_c5cbed0_env-parity-cgal`, job `37278769`, `sacct` `COMPLETED 0:0` (`00:00:33`, `spartan-bm022`), `IDENTICAL: 3 files, report and every sherd mesh byte for byte`.
+- [x] Code tickets: branch merged into main (`4c8445f`) and pushed, no job still running from it, worktree removed, branch deleted locally and on GitHub
 
 ## Comments
 
-- 2026-12-19: Conservator confirmed hybrid visibility+geometry detection (pipeline camera+`masks_measure`, standalone geometric fallback) and dropping unreferenced vertices from excised stubs/patches/rim trims (surviving vertices byte-identical in relative order; 1:1 indices when zero faces removed). Added `defect_detect.py`, limits, Steps 2a–2d, Steps 9–10 updates, CLI flags, and six synthetic tests. Waiting only on ticket 05's CGAL route.
-
-- 2026-12-19 worker report (no commit/push/SSH/Slurm):
-  - Files created: `pipeline/lib/cgal_fill.py`, `pipeline/lib/defect_detect.py`,
-    `pipeline/lib/hole_patch.py`, `pipeline/bin/patch_clamp_holes.py`,
-    `pipeline/tests/test_hole_patch.py`.
-  - Files changed: `pipeline/config/pipeline_config.yaml` (`patch_clamp_holes:` with
-    `enabled: false`, `mm_per_unit: null` and all 22 limits),
-    `pipeline/bin/pipeline_main.sh` (Stage 3b after Stage 3, enabled-only, dense sparse +
-    openmvs masks when present, null mm_per_unit and exit-3 failures fail the stage).
-  - Verification:
-    `python -m unittest discover -s C:/PR/worktrees/pottery-photogrammetry/03/pipeline/tests -p test_hole_patch.py -v`
-    -> `Ran 19 tests in 103.135s` / `OK` (exit 0).
-    `bash -n pipeline/bin/pipeline_main.sh` -> exit 0.
-    `yaml.safe_load(pipeline/config/pipeline_config.yaml)` parsed `patch_clamp_holes`
-    with 24 keys (`enabled: false`, `mm_per_unit: None`).
-    `git status --short -- pipeline/bin/split_sherds.py pipeline/lib/mesh_splitter.py pipeline/requirements.txt`
-    -> empty; protected files unchanged. `git status --short -- pipeline/` shows only the
-    two modified allowed files above and the five new files under `pipeline/`.
-  - Added `test_cli_exit_3_on_non_manifold_rim` (non-manifold edge fixture) as well as
-    the inconsistent-winding failure test; detection uses full-geometry robust
-    verification fits, `stub_collar_mm` expansion, and the configured 1.5 mm
-    smooth-base height floor.
-  - Note: on local trimesh 4.6.13 extra PLY properties are exposed through
-    `mesh.metadata["_ply_raw"]` (not `vertex_attributes`); our loader reads that raw
-    structure and the suite verifies `origin`/`inferred_edge`/`n_views` as `uint8` with
-    exact counts after re-load.
+- 2026-12-19: Conservator confirmed hybrid visibility+geometry detection and dropping unreferenced vertices from excised defects (1:1 indices when zero faces removed).
+- 2026-12-19 worker (`hrun-mxu994zr-82aa48`, `9b503a2`, `Worker: DeepSeek`): created `cgal_fill.py`, `defect_detect.py`, `hole_patch.py`, `patch_clamp_holes.py`, `test_hole_patch.py`; wired `pipeline_config.yaml` (`enabled: false`, `mm_per_unit: null`, 22 limits) and `pipeline_main.sh` (Stage 3b). `19/19` unittest OK (`103.795s`), `bash -n` exit 0, protected files untouched. Lead added `--glob "sherd_*.ply"` (`1fb6690`). Note: trimesh 4.6.x exposes extra PLY props via `metadata["_ply_raw"]`.
+- 2026-12-19 lead verification: `verified: accept.py -> exit 0, 8 checks`. Separate `pipeline/requirements.txt` commit `c5cbed0` pinned `cgal==6.0.1.post202410241521`; rebuilt `envs/pipeline` (`CGAL OK True`); `env_parity.slurm` job `37278769` `COMPLETED 0:0`, byte-for-byte `IDENTICAL`. Merged `4c8445f`.
 
 **End state:** ready
