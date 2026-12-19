@@ -133,7 +133,7 @@ colmap_mesh:
   enabled: false                    # optional third surface: COLMAP dense + Delaunay/Poisson (MILo colmap_mesh.slurm)
   cache_gb: 32
   use_surface_masks: true
-  # Delaunay/Poisson thresholds live here (tickets 21-22).
+  delaunay_max_proj_dist: 5         # pixels; default 20 collapsed 6.9M A01 points to 270k vertices (MILo colmap_mesh.slurm:117-124)
 validation:
   # 100000 discarded every actual sherd on 16062025 — they come out between 18k and 82k
   # vertices — and kept only the clamp rig (232k) and the backdrop (227k). Vertex count
