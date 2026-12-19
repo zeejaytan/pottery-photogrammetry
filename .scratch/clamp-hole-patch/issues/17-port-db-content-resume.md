@@ -10,7 +10,7 @@ instead of causing a silent failure or skipping a needed stage. Ported from tick
 
 **Blocked by:** None (can start immediately)
 
-**Status:** ready-for-agent
+**Status:** resolved
 
 **Worker:** unassigned
 
@@ -54,3 +54,7 @@ output paths. Do not change `run_command`.
   matching, not extraction, and not a full rebuild.
 - [ ] A database with partial keypoints runs extraction.
 - [ ] A missing database behaves as today.
+
+## Comments
+
+- 2026-12-19, opencode-go/deepseek-v4.1-flash: added sqlite keypoint/verified-pair counts and reworked run_colmap.py keep-existing/rebuild-from-matching to run only the missing stage. Synthetic DB and missing-DB helper test passed.
