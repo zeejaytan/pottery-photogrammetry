@@ -119,6 +119,21 @@ def colmap_option_prefixes(colmap_exec: Any) -> Dict[str, str]:
     }
 
 
+
+
+def is_tolerated_colmap_segv(cmd_list: List[str], returncode: int) -> bool:
+    """A COLMAP-only shutdown SIGSEGV status (139 / -11) may be tolerated by callers.
+
+    Only the colmap executable gets this; every other command and every other non-zero
+    status still raises. Callers must verify the artefact the step should have produced.
+    """
+    if returncode not in (139, -11):
+        return False
+    if not cmd_list:
+        return False
+    return Path(cmd_list[0]).stem.lower() == "colmap"
+
+
 def run_command(
     cmd: Iterable[str],
     *,
@@ -150,6 +165,12 @@ def run_command(
             logger.debug("stderr:\n%s", process.stderr.strip())
 
     if check and process.returncode != 0:
+        if is_tolerated_colmap_segv(cmd_list, process.returncode):
+            if logger:
+                logger.warning(
+                    "COLMAP exited with status %d (known shutdown crash); judging the "
+                    "stage by the artefact it produced", process.returncode)
+            return process
         raise PipelineError(
             f"Command failed ({process.returncode}): {' '.join(cmd_list)}\n"
             f"stdout:\n{process.stdout}\n"
