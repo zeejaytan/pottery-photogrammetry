@@ -35,6 +35,7 @@ PHOTO_ROOT="${PHOTO_ROOT:-/data/gpfs/projects/punim2657/Photogrammetry}"
 CANONICAL="${CANONICAL:-$PHOTO_ROOT}"
 PY="$PHOTO_ROOT/envs/pipeline/bin/python"
 CODE_ROOT="$PHOTO_ROOT"
+PHOTO_COMMIT="${SOURCE_COMMIT:-canonical checkout}"
 if [[ -n "${SOURCE_COMMIT:-}" ]]; then
     CODE_ROOT="$(mktemp -d "${TMPDIR:-/tmp}/patch-val-sfs-code.XXXXXXXX")"
     git -C "$CANONICAL" archive "$SOURCE_COMMIT" pipeline scripts/experiments \
@@ -56,7 +57,7 @@ if [[ -z "${SRC:-}" || ! -d "$SRC" ]]; then
 fi
 echo "=== validate_patch_sfs job ${SLURM_JOB_ID:-?} on $(hostname) ==="
 echo "run directory: $RUN_DIR"
-echo "photo code:    $CODE_ROOT (${SOURCE_COMMIT:-canonical checkout})"
+echo "photo code:    $CODE_ROOT ($PHOTO_COMMIT)"
 echo "sfs source:    $SRC ($SFS_COMMIT)"
 echo "python:        $PY"
 

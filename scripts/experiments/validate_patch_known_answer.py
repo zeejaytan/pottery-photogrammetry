@@ -351,7 +351,7 @@ def select_clean_face_sites(V, F, fold, normals, excl_pts, diameters, used, rng,
     idxs = np.nonzero(clean)[0]
     if excl_pts is not None and len(excl_pts):
         d_ex, _ = cKDTree(excl_pts).query(V)
-        idxs = idxs[d_ex > 10.0]
+        idxs = idxs[d_ex[idxs] > 10.0]
     if len(idxs) == 0:
         return []
     # Deterministic shuffled order; scan at most a bounded number of candidates.

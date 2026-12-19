@@ -235,7 +235,42 @@ def write_pcd_ascii(path, token_lines):
             fh.write(line + "\n")
 
 
+def _load_obj_mesh(path):
+    """Pure-Python OBJ reader (avoids trimesh importing PIL via material/texture resolvers)."""
+    verts = []
+    faces = []
+    with open(str(path), "r", encoding="utf-8", errors="replace") as fh:
+        for raw in fh:
+            line = raw.strip()
+            if not line or line.startswith("#"):
+                continue
+            if line.startswith("v "):
+                parts = line.split()
+                if len(parts) >= 4:
+                    verts.append((float(parts[1]), float(parts[2]), float(parts[3])))
+            elif line.startswith("f "):
+                parts = line.split()[1:]
+                idx = []
+                n_v = len(verts)
+                for tok in parts:
+                    vstr = tok.split("/", 1)[0]
+                    if not vstr:
+                        continue
+                    vi = int(vstr)
+                    vi = vi - 1 if vi > 0 else n_v + vi
+                    idx.append(vi)
+                if len(idx) >= 3:
+                    a = idx[0]
+                    for k in range(1, len(idx) - 1):
+                        faces.append((a, idx[k], idx[k + 1]))
+    V = np.asarray(verts, dtype=np.float64).reshape((-1, 3)) if verts else np.empty((0, 3), dtype=np.float64)
+    F = np.asarray(faces, dtype=np.int64).reshape((-1, 3)) if faces else np.empty((0, 3), dtype=np.int64)
+    return trimesh.Trimesh(vertices=V, faces=F, process=False)
+
+
 def _load_mesh(path):
+    if Path(path).suffix.lower() == ".obj":
+        return _load_obj_mesh(path)
     m = trimesh.load(str(path), process=False, force="mesh")
     if isinstance(m, trimesh.Scene):
         geoms = list(m.geometry.values())
