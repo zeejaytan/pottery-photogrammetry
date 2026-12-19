@@ -14,3 +14,5 @@ scipy==1.13.1
 networkx==3.2.1
 trimesh==4.6.8
 opencv-python-headless==4.11.0.86
+# Route A CGAL bindings verified on Spartan Python 3.9 in ticket 05 (job 37275215).
+cgal==6.0.1.post202410241521
