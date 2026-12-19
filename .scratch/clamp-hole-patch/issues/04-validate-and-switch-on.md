@@ -182,3 +182,21 @@ This dispatch builds the offline-testable validation suite, Slurm batch scripts,
 - [ ] U23 updated in the same commit as this ticket's result.
 
 ## Comments
+
+- 2026-12-20 worker (DeepSeek V4.1 Flash): created the six allowed files under `scripts/experiments/`: `validate_patch_known_answer.py`, `validate_patch_sfs_downstream.py`, `render_patch_contact_sheet.py`, `validate_patch_a03.slurm`, `validate_patch_sfs_downstream.slurm`, `test_validate_patch.py`. No `pipeline/` file, `Rabati2025/`, `sfs_main/original_samples/`, `intent/U23-*.md` or other worktree was changed; `patch_clamp_holes.enabled` remains `false`. No commit, push, SSH or Slurm submission was made.
+- Checks run (laptop, offline): `python -B scripts/experiments/test_validate_patch.py -v` -> `Ran 12 tests in 103.091s`, `OK`; `bash -n scripts/experiments/validate_patch_a03.slurm && bash -n scripts/experiments/validate_patch_sfs_downstream.slurm` -> exit 0; `python -B -m py_compile` on the four Python files -> exit 0; `grep` for `PIL`/`Pillow` imports -> none; manual stub-fixture check of `validate_patch_sfs_downstream.py prepare` -> `status=patched`, `removed_faces=152`, `kept_original=2720`, `excluded_original=280`, `patched_sampled=136`.
+- Caveats: the known-answer runner skips a case only when a synthetic cut genuinely cannot be constructed/measured (for example the 4 mm face hole on a coarse synthetic mesh when the patch adds no new vertices); on the coarse 2-facet synthetic worn slab some worn/through-wall cuts can record `failed: surfaces-unclear` rather than crashing. All expected kinds (face, sharp and worn edge, through-wall, synthetic stub, synthetic closed patch) are generated on the offline fixtures; Test 1 on A03 and Test 2/Test 3 on Spartan remain for the lead to run and verify.
+- Compliance table:
+
+| requirement | met | evidence |
+|---|---|---|
+| 6 allowed files under `scripts/experiments/` only; ticket write-back | yes | `git status`: six `?? scripts/experiments/...` files; this comment |
+| `pipeline/` unchanged, `patch_clamp_holes.enabled: false` | yes | `grep -n enabled: pipeline/config/pipeline_config.yaml` line 232 `false` |
+| Test 1 known-answer CLI flags, cuts, metrics, pass gate, CSV/summary | yes | `scripts/experiments/validate_patch_known_answer.py`; `Test1KnownAnswer` 3 tests OK |
+| Test 2 `prepare`/`evaluate` contracts, fail-stop exit 3, PCD preservation/sampling, 3-build spread | yes | `scripts/experiments/validate_patch_sfs_downstream.py`; `Test2PrepareEvaluate` 8 tests OK |
+| Test 3 contact sheet renderer cv2/no PIL, ordering, views, colours, manifest/index | yes | `scripts/experiments/render_patch_contact_sheet.py`; `Test3ContactSheet` test OK |
+| A03 Slurm script headers, Test 1, real plain/carved patch, exit-3 continuation, contact sheet | yes | `scripts/experiments/validate_patch_a03.slurm` (`bash -n` exit 0) |
+| SFS Slurm script headers, commit unpack, SIF build from root CMakeLists, corpus MD5 assert, prepare exit 3 stop, 6 builds, evaluate, stage deletion record | yes | `scripts/experiments/validate_patch_sfs_downstream.slurm` (`bash -n` exit 0) |
+| Offline unittest suite covering Test 1/2/3, no Spartan/Apptainer/Pillow | yes | `python -B scripts/experiments/test_validate_patch.py -v` -> `Ran 12 tests in 103.091s OK` |
+
+**End state:** ready
