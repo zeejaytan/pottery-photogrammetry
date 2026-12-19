@@ -1,19 +1,17 @@
-# 01: Count and classify the open holes on A03's split sherds
+# 01: Inventory clamp defects on A03's split sherds: open holes, stubs, closed-over patches
 
-**What to build:** a measured answer to "how many open holes does a real cropped sherd carry,
-how big are they in mm, and how many sit on one face, over an edge, or through the wall?", with
-a picture of every hole, before any patch code is written. Every hole will be repaired
-(conservator, 2026-12-18), so this does not decide which holes to fill; it gives ticket 03 the
-real range of sizes and shapes to test against, and checks the surface-grouping rule on real
-rims. One small probe script and one Slurm job; no pipeline change.
+**What to build:** a measured inventory of the clamp defects on A03's split sherds — open
+holes, protruding clamp stubs and closed-over clamp patches — with sizes, locations and a
+picture of each defect, before any repair code is written. Shows whether real clamp holes
+exist in the pipeline meshes, gives ticket 03 the real range of stub sizes and closed-patch
+relief to test against, and checks the surface-grouping rule on real rims. Spec decision 1
+amended the scope on 2026-12-19 (not just open holes). No pipeline change.
 
 **Answers:** U23
 
 **Blocked by:** None (can start immediately)
 
-**Status:** in-progress
-**Working in:** T3 Code / OpenCode Go (2026-12-19)
-**Branch:** 01-hole-census, in /c/PR/worktrees/pottery-photogrammetry/01
+**Status:** resolved
 **Worker:** opencode-go/deepseek-v4.1-flash
 
 
@@ -82,14 +80,25 @@ Never write into either folder. All outputs go to a run directory (below).
 - [x] `hole_census.csv` for both routes in the run's `out/`, and the run id written here.
 - [x] A worked check on one hole: perimeter and largest empty circle recomputed independently from
       its rim vertices, written here with the numbers.
-- [ ] A cross-check against the one earlier measurement: A03 sherd 2's holes 0 and 1 had
+- [x] A cross-check against the one earlier measurement: A03 sherd 2's holes 0 and 1 had
       perimeters 100.8 and 60.7 mm and 44 % and 1 % of rim normals opposed (MILo
       `artifacts/A03_metric/_hole_closeup.py`, on the carved route's `sherd_2_clean.ply`). Find
       the same holes here (by position) and give both sets of numbers; they are different
-      meshes, so a difference is reported, not fixed.
+      meshes, so a difference is reported, not fixed. Result in "Carved-route cross-check":
+      the first rim reproduces 100.81 mm / 44.39 %; the 60.7 mm / 1 % baseline is not
+      reproduced by either current mesh (nearest are 56.97 plain / 69.92 eroded).
 - [x] Summary written here, per route: split components, candidate holes (outlines excluded), and how many have 1,
       2 and 3 surfaces, with the span range of each group. No verdict on thresholds; the lead
       reads the renders, checks the grouping by eye, and sets the limits in ticket 03.
+- [x] Raw A03 meshes checked before the split's bridge cut: **0 open clamp holes** on the
+      ten plain and ten eroded sherds (all watertight; only the base plate has an open
+      outline). `split_sherds.py` `break_long_edge_bridges` removed 5,762 plain / 4,593
+      eroded faces and made the census loops; the candidate counts are split artifacts.
+- [x] Clamp-defect inventory delivered in
+      `pottery-photogrammetry/artifacts/clamp-hole-patch/01-lead/`:
+      `clamp_stubs_a03.csv` (26 stub clusters, all 10 sherds), `clamp_stubs_contact.png`
+      and `clamp_stubs_overview.png`; `clamp_closed_patches_a03.csv` (11 carved-rim
+      closed-patch locations on 3 sherds) with `openmvs_clamp_plain_vs_eroded_sherd{1,2,3}.png`.
 - [x] Final `sacct` State/ExitCode of every job recorded below.
 - [ ] Code tickets: branch merged into main and pushed, no job still running from it,
       worktree removed, branch deleted locally and on GitHub
@@ -201,10 +210,48 @@ already loses 0.6-0.9 mm of break edge by construction. Pictures:
 `pottery-photogrammetry/artifacts/clamp-hole-patch/01-lead/openmvs_clamp_plain_vs_eroded_sherd{1,2,3}.png`
 (plain left of each pair, eroded right; red = carved clamp rim).
 
-**Next step:** the census's open rims on the pipeline split sherds are the split's own
-long-edge cuts, not clamp holes; the raw masked meshes are closed over. Decide with the
-conservator whether to (a) re-run the census on the A03 carved route (3 clean sherds,
-11 openings), (b) fix the split/hole probe on raw meshes, or (c) record that the current
-masked OpenMVS route has no open clamp holes to patch. Do not promote the current
-candidate count to a clamp-hole count or set ticket 03's limits from it. The worktree and
-run outputs are retained for that check.
+### Clamp-defect inventory (2026-12-19) — ticket 01 result
+
+The census's open rims on the pipeline split sherds are the split's own long-edge cuts,
+not clamp holes; the raw masked meshes are closed over. Under spec decision 1 the inventory
+covers stubs and closed-over patches too.
+
+- **Open holes:** none on raw A03 OpenMVS plain or eroded — all ten sherds watertight in
+  each; only the base plate has one outline loop. The carved MILo route remains the only
+  place with real openings: 11 on 3 clean sherds (already listed above).
+- **Stubs (all ten sherds):** 26 clusters (>=20 vertices more than 2 mm from the eroded
+  mesh); 6,358 vertices in those clusters, 6,415 / 204,884 plain vertices >2 mm total
+  (3.13%). Per-sherd largest protrusion 13.1–35.3 mm; overall 35.3 mm on sherd 7
+  (`sherd_08_comp007`). Full per-cluster rows in `clamp_stubs_a03.csv`; every cluster
+  rendered in `clamp_stubs_contact.png`; whole-sherd locations in
+  `clamp_stubs_overview.png`.
+
+  | sherd (split id) | stub clusters | cluster vertices | max protrusion mm |
+  |---|---:|---:|---:|
+  | 1 `sherd_02_comp001` | 2 | 981 | 29.96 |
+  | 2 `sherd_03_comp002` | 3 | 978 | 26.45 |
+  | 3 `sherd_04_comp003` | 2 | 742 | 26.59 |
+  | 4 `sherd_05_comp004` | 3 | 559 | 13.15 |
+  | 5 `sherd_06_comp005` | 3 | 686 | 16.93 |
+  | 6 `sherd_07_comp006` | 3 | 594 | 13.14 |
+  | 7 `sherd_08_comp007` | 2 | 718 | 35.30 |
+  | 8 `sherd_09_comp008` | 2 | 427 | 13.85 |
+  | 9 `sherd_10_comp009` | 4 | 416 | 15.12 |
+  | 10 `sherd_11_comp010` | 2 | 257 | 13.06 |
+
+- **Closed-over clamp patches:** measured at the 11 carved-rim clamp locations on sherds
+  1–3 (the only independently located clamp boundaries). On plain, the surface inside
+  each rim departs from the quadratic fitted to its surrounding ring by a median
+  **-2.95 to +12.55 mm** (patch RMS 0.07–13.61 mm; extremes **-14.5 / +16.3 mm** on sherd
+  3 patch 0). On eroded, the closed patch is smooth and close to the surrounding face:
+  median **-0.28 to +1.50 mm**; ordinary face rims ring RMS 0.20–0.66 mm, and the two
+  edge-wrapping rims spread to about **-2.44 / +1.87 mm** (p05/p95); random open-face
+  patches give median RMS 0.36–0.78 mm. Per-patch rows in
+  `clamp_closed_patches_a03.csv`; pictures `openmvs_clamp_plain_vs_eroded_sherd{1,2,3}.png`
+  (plain left vs eroded right, red = carved rim). The other seven sherds have stubs but no
+  independent carved boundary, so their hidden clamp footprints still need ticket 03's
+  detector (spec default "Finding stubs and closed-over clamp patches").
+- `verified: inventory_clamp_defects.py -> clamp_stubs_a03.csv 26 rows across 10 sherds,
+  clamp_closed_patches_a03.csv 11 rows; both PNGs read back`. Branch `01-hole-census`
+  contains the census probe and these records; ticket 03's range for tests is the stub
+  table plus the 11 closed-patch relief rows.
