@@ -1,31 +1,15 @@
 # 03: Repair step — fill holes, remove stubs, repair closed patches, mark `origin` = 1
 
-**What to build:** a pipeline step that reads every split sherd and repairs **every clamp
-defect**, not only open holes, so the surface is smooth like the rest of the sherd's face
-(spec decision 1, amended 2026-12-19). Holes on one face are filled with CGAL's Liepa fill.
-Holes over an edge are split along a line joining the scanned edge either side (Wang et al.
-2012), each part is filled the same way, and the edge's cross-section measured on the scanned
-edge either side is carried across: as sharp or as worn as the sherd's own edge, nothing
-invented. **Also in scope:** remove protruding **clamp stubs** (spikes/horns/ridges standing
-proud of the face, back to clean clay, continuing the face across) and repair **closed-over
-clamp patches** (no open boundary; clamp areas the mesher closed into a hump, dent or
-irregular patch so the face continues smoothly like the rest of the sherd). Those two parts
-are not yet detailed in the algorithm below; their detector and repair are to be added from
-ticket 01's inventory before this ticket is dispatched. Every added or replacement vertex and
-triangle carries `origin` = 1 in a new PLY, with a JSON record that also records removed stub
-geometry. The split sherd is never changed. Spec: `../spec.md` (decisions 1–4, 7–8 and
-"Method and tool", agreed by the conservator 2026-12-19).
+**What to build:** a pipeline step that reads every split sherd and repairs every clamp defect so the surface is smooth like the rest of the face (spec decision 1, amended 2026-12-19). Face holes use CGAL Liepa fill; edge holes are split along a curve joining the scanned edge either side (Wang et al. 2012), filled per part, and given the measured cross-section. Protruding **clamp stubs** and **closed-over clamp patches** funnel into the same repair core via hybrid visibility+geometry detection (conservator, 2026-12-19): camera + `masks_measure` visibility in the pipeline (catches smooth `< 0.1 mm` closed patches and stubs), plus geometric fallback for standalone PLYs. Added/replacement geometry gets `origin` = 1 in a new PLY; JSON records removed stub geometry; inputs are never modified. Spec: `../spec.md`.
 
 **Answers:** U23
 
 **Blocked by:** 05 (which route reaches CGAL on Spartan, and whether the three part-by-part
 calls exist)
 
-**Status:** needs-info — method agreed 2026-12-19; ticket 01 inventory landed (no real open
-clamp holes on OpenMVS; 26 stub clusters up to 35 mm; 11 carved-rim closed patches measured).
-Waiting on ticket 05 and the lead's stub/closed-patch detector design for the amended scope;
-the lead then fills in the "CGAL route" line and limits, writes the hidden check, and sets
-`ready-for-agent`
+**Status:** needs-info — stub and closed-patch detector/repair design settled (conservator,
+2026-12-19); waiting only on ticket 05's CGAL route before writing the hidden check and
+setting `ready-for-agent`
 
 **Worker:** unassigned
 
@@ -41,6 +25,7 @@ outside the worktree (never shown to the worker)
 
 | File | Change |
 |---|---|
+| `pipeline/lib/defect_detect.py` | new: multi-view visibility projection and geometric stub + closed-patch detectors, no CLI |
 | `pipeline/lib/hole_patch.py` | new: the algorithm below, no CLI |
 | `pipeline/lib/cgal_fill.py` | new: the only module that touches CGAL; four functions, below |
 | `pipeline/bin/patch_clamp_holes.py` | new: CLI over a folder of sherd PLYs |
@@ -68,13 +53,28 @@ unchanged and in the same order; if not, it raises.
 
 | Key | Default | Meaning |
 |---|---|---|
-| `group_spread_deg` | 45.0 | a normal group is accepted when every member is within this of the group mean |
-| `surface_split_deg` | 60.0 | two groups are separate surfaces when their means differ by more than this |
-| `max_hole_perimeter_mm` | 150.0 | a longer loop is the outline of an open sheet: listed as `outline`, not filled |
-| `large_span_mm` | 8.0 | holes with a larger span get the `large` flag (filled anyway) |
-| `max_bulge_mm` | 0.1 | no patched vertex ends more than this outside any fitted surface |
-| `rim_trim_mm` | 0.0 | width of clamp-blended surface removed round each rim before filling (Rummel 2024); set from ticket 01's renders |
-| `edge_entry_tol_mm` | 0.5 | how far the two surfaces' meeting line may pass from the scanned edge at an entry point |
+| `group_spread_deg` | 45.0 | normal group accepted when all members lie within this of mean |
+| `surface_split_deg` | 60.0 | two groups are separate surfaces if means differ by more than this |
+| `max_hole_perimeter_mm` | 150.0 | longer loop is an open-sheet `outline`, not filled |
+| `large_span_mm` | 8.0 | larger holes/stubs get `large` flag (repaired anyway) |
+| `max_bulge_mm` | 0.1 | max outward offset of any patched vertex above any fitted surface |
+| `rim_trim_mm` | 0.0 | width trimmed round each rim before filling (Rummel 2024) |
+| `edge_entry_tol_mm` | 0.5 | max gap between quadric intersection curve and scanned edge at entry |
+| `min_observed_views` | 3 | min unoccluded in-mask views (within `visibility_max_incidence_deg`) |
+| `visibility_max_incidence_deg` | 70.0 | grazing looks beyond 70° ignored |
+| `visibility_out_of_mask_frac` | 0.5 | min out-of-mask fraction (unoccluded views) to seed stubs |
+| `visibility_max_views` | 0 | `0` = all views; positive N subsamples evenly |
+| `stub_concave_dihedral_deg` | 25.0 | concave crease seed for stub collars (convex edges ignored) |
+| `stub_min_height_mm` | 1.5 | min height above outer quadric (A03 stubs 2.8–35.3 mm; clay p90 RMS 0.33) |
+| `stub_min_vertices` | 15 | min vertices per stub cluster (smallest A03 cluster 29) |
+| `stub_max_area_frac` | 0.15 | guard: max fraction of sherd area per stub |
+| `stub_collar_mm` | 0.5 | collar expansion step until height above outer quadric < 0.3 mm |
+| `closed_patch_min_vertices` | 10 | min vertices per closed-patch region |
+| `closed_patch_max_area_frac` | 0.20 | guard: max fraction of sherd area per closed patch |
+| `closed_patch_min_dev_mm` | 0.5 | geo fallback: min |dev| from 6–12 mm annulus quadric |
+| `closed_patch_rms_mult` | 3.5 | geo fallback: 3 mm plane-fit RMS multiple of sherd median |
+| `closed_patch_min_rms_mm` | 0.5 | geo fallback: RMS floor (excluding fold vertices > 35°) |
+| `smoothness_radius_mm` | 3.0 | plane-fit radius for Decision 4 smoothness check |
 
 ## The algorithm (`hole_patch.py`), in order
 
@@ -85,8 +85,38 @@ unchanged and in the same order; if not, it raises.
 2. **Find rims and defects:** boundary edges are edges used by exactly one face; chain them
    into loops. A vertex with more than two boundary edges: split the loops at it so each is
    simple. A loop longer than `max_hole_perimeter_mm` is `outline`, listed and not filled.
-   Stubs and closed-over clamp patches have no boundary loop and are found separately (spec
-   decision 1; detector to be specified from ticket 01).
+   - **2a. Visibility (`defect_detect.compute_visibility`, optional):** reuse existing
+     `vertex_attributes["n_views"]` if present on the PLY; otherwise, if `--colmap-sparse` and
+     `--masks-dir` are supplied, load cameras and poses (reusing `pipeline/lib/colmap_io.py`
+     for TXT models and supporting BIN COLMAP models; scaling coordinates into the COLMAP
+     frame explicitly via `--colmap-mm-per-unit` or the sidecar so there is no silent frame
+     mismatch), and run occluded z-buffer/ray visibility against `masks_measure` with the
+     `visibility_max_incidence_deg` (70°) incidence check to compute `n_views` (`uint8`,
+     saturated at 255) and `out_of_mask_frac`. Sanity floor: fail loudly if median
+     `n_views < min_observed_views` when cameras and masks were supplied.
+   - **2b. Stub detection (`defect_detect.detect_stubs`):** seed from
+     `out_of_mask_frac >= visibility_out_of_mask_frac` (when visibility is available) AND
+     geometry-only seeds: (i) concave-collar edges where `dot(n_a, c_b - c_a) > 0` and dihedral
+     `>= stub_concave_dihedral_deg` (convex break edges have `dot < 0` and are never seeded),
+     taking smaller separated components with collar perimeter `<= max_hole_perimeter_mm` and
+     `area_frac <= stub_max_area_frac`; (ii) smooth-base protrusions on non-fold vertices
+     (`vertex_fold_deg <= 35°`) standing `>= stub_min_height_mm` above a robust 6–12 mm annulus
+     quadric. Expand outward by `stub_collar_mm` until height above the outer 2-ring quadric
+     drops below 0.3 mm, verify `n_vertices >= stub_min_vertices` and
+     `worst_height_removed_mm >= stub_min_height_mm` (or visibility-seeded), and record
+     `n_vertices_removed`, `n_faces_removed`, `removed_area_mm2`, `protrusion_extent_mm`,
+     `worst_height_removed_mm` and `large` (`protrusion_extent_mm > large_span_mm`).
+   - **2c. Closed-patch detection (`defect_detect.detect_closed_patches`):** on faces not
+     already excised as stubs: when `n_views` is available, connected components with
+     `n_views < min_observed_views` (`n_vertices >= closed_patch_min_vertices`,
+     `area_frac <= closed_patch_max_area_frac`) are accepted even when geometric deviation is
+     `< 0.1 mm`; when `n_views` is absent, geometry-only fallback flags non-fold
+     (`vertex_fold_deg <= 35°`) connected patches where `|deviation| >= closed_patch_min_dev_mm`
+     OR local 3 mm plane-fit RMS `>= max(closed_patch_rms_mult * sherd_median_rms,
+     closed_patch_min_rms_mm)`, expanded by 1 ring to clean clay.
+   - **2d. Excision and unified loop repair:** delete excised stub and closed-patch faces,
+     merge touching defect loops cleanly (primary kind precedence `stub` > `closed-patch` >
+     `hole`), and pass every resulting boundary loop through Steps 3–8 identically.
 3. **Rim trim** (only if `rim_trim_mm` > 0): remove the faces with any vertex within
    `rim_trim_mm` of the rim, measured along the surface; the removed faces and vertices are
    recorded in the JSON (count and area) and the loop is re-found. Removed scanned surface is
@@ -139,33 +169,45 @@ unchanged and in the same order; if not, it raises.
    `s > max_bulge_mm` for some surface moves back along that `n_j` to exactly `max_bulge_mm`.
    Record the largest after (`bulge_after_mm`, never above the limit) and the deepest inward
    offset from its own surface (`dip_mm`, reported, not limited).
-9. **Write** original vertices then new ones, original faces then new ones (faces removed by
-   the rim trim dropped, their vertices kept so indices do not move);
-   `vertex_attributes["origin"]` and `face_attributes["origin"]` as `uint8` (0 original, 1 new),
-   `vertex_attributes["inferred_edge"]` as `uint8` (1 on the inferred edge, else 0). Export
-   binary PLY. **Re-load the written file** and fail loudly if `origin` or `inferred_edge` is
-   missing or its counts differ: a silently dropped marking is the one failure this step must
-   never have.
+9. **Write:** when zero faces were removed (open holes only, `rim_trim_mm == 0`), keep all
+   original vertices in exact 1:1 order and byte-identical coordinates, followed by new
+   vertices. When faces were removed (stub, closed-patch, or `rim_trim_mm > 0`), drop
+   unreferenced vertices so no floating ghost stub points remain, keeping every surviving
+   scanned vertex byte-identical in its original relative order (`origin` = 0), followed by
+   new vertices (`origin` = 1) (conservator, 2026-12-19). Write original faces then new ones
+   (removed faces dropped); `vertex_attributes["origin"]` and `face_attributes["origin"]` as
+   `uint8` (0 original, 1 new), `vertex_attributes["inferred_edge"]` as `uint8` (1 on the
+   inferred edge, else 0), and `vertex_attributes["n_views"]` as `uint8` when computed or
+   present on input. Export binary PLY. **Re-load the written file** and fail loudly if
+   `origin`, `inferred_edge` (or `n_views` when written) is missing or its counts differ: a
+   silently dropped marking is the one failure this step must never have. Carry `.scale.json`
+   onto the output PLY via `pipeline/lib/scale_sidecar.carry_sidecar` when present.
 10. **Record** `sherd_NNN_patched.json` per mesh (fields in `../spec.md`, "Record file"), one
-    entry per loop, with the method per hole (`cgal-liepa` or `cgal-liepa-split-edge`). A mesh
-    with no holes still gets its PLY (all `origin` 0) and a record with zero patches.
+    entry per defect, including per-defect `repaired_smoothness_rms_mm` and
+    `surrounding_face_rms_mm` (`smoothness_radius_mm` plane-fit RMS), removed stub stats, and
+    the method per defect (`cgal-liepa`, `cgal-liepa-split-edge`, stub trim, closed-patch
+    fairing). A mesh with no defects still gets its PLY (all `origin` 0) and a record with zero
+    defects.
 
 ## CLI (`patch_clamp_holes.py`)
 
 `patch_clamp_holes.py --in-dir <split_sherds> --out-dir <split_sherds>/patched --mm-per-unit <F>
-[--config pipeline/config/pipeline_config.yaml]`. Writes `<stem>_patched.ply`,
-`<stem>_patched.json` per sherd and `patch_report.csv` (one row per loop) in `--out-dir`, and
-prints one line per `failed` hole. Exits non-zero, writing nothing, when `--mm-per-unit` is
-missing or not positive, or when `--out-dir` resolves to `--in-dir`. Exits 3 after writing
-everything when any hole `failed`, so a failure cannot pass unseen. Command-line limits override
-the config.
+[--config pipeline/config/pipeline_config.yaml] [--colmap-sparse <dir>] [--masks-dir <dir>]
+[--colmap-mm-per-unit <F>]`. Writes `<stem>_patched.ply`,
+`<stem>_patched.json` per sherd and `patch_report.csv` (one row per defect/loop) in `--out-dir`,
+and prints one line per `failed` defect. Exits non-zero, writing nothing, when `--mm-per-unit`
+is missing or not positive, or when `--out-dir` resolves to `--in-dir`. Exits 3 after writing
+everything when any defect `failed`, so a failure cannot pass unseen. Command-line limits
+override the config.
 
 ## Pipeline wiring
 
 `pipeline_config.yaml`: a `patch_clamp_holes:` section with `enabled: false`, `mm_per_unit:
 null` and the limits. `pipeline_main.sh`: after Stage 3, when `enabled` is true, run the CLI on
-the split folder; `mm_per_unit` null fails the stage with a message saying why; exit 3 fails the
-stage. With `enabled: false` the pipeline's behaviour and outputs are unchanged.
+the split folder, passing `--colmap-sparse "${WORK_DIR}/dense/sparse"` and `--masks-dir
+"${WORK_DIR}/dense/masks/openmvs"` when present; `mm_per_unit` null fails the stage with a
+message saying why; exit 3 fails the stage. With `enabled: false` the pipeline's behaviour and
+outputs are unchanged.
 
 ## Tests (`pipeline/tests/test_hole_patch.py`, run with `python -m unittest discover -s pipeline/tests`)
 
@@ -189,6 +231,21 @@ Synthetic meshes, mm-per-unit 1:
 - **open sheet:** a sphere cap: its outline is `outline`, never filled;
 - `origin` and `inferred_edge` survive write and re-load, with counts equal to what was added;
   the input file's bytes unchanged;
+- **face stub:** r=40 mm sphere with a fused 12 mm protruding cone/cylinder: detected, excised
+  with 0 unreferenced stub vertices remaining, refilled within 0.1 mm outside the true sphere,
+  `large` flag set, removed stats recorded in JSON;
+- **edge stub:** 60 x 40 x 8 slab with a fused stub on a long edge: detected, excised, refilled
+  as a 2-surface `edge` within 0.2 mm of the true surface;
+- **clean sharp-edge non-regression:** 60 x 40 x 8 slab with no defects: 0 stubs, 0 closed
+  patches, all `origin` = 0, original vertices preserved 1:1;
+- **smooth closed patch (visibility-driven):** r=40 mm sphere with `n_views` = 0 on a 6 mm disk
+  and 0.00 mm geometric deviation: detected as `closed-patch`, refilled, `origin` = 1, bulge
+  <= 0.1 mm;
+- **bumpy closed patch (geometry-only fallback):** r=40 mm sphere with a 2.0 mm outward bump
+  and no `n_views`: detected as `closed-patch`, refilled within 0.1 mm outside the true sphere;
+- **visibility occlusion test:** synthetic pinhole camera + binary mask masking out a 6 mm
+  disk: `n_views` == 0 inside the masked disk and on the occluded back hemisphere, `n_views` >= 3
+  on the visible unmasked hemisphere;
 - the CLI refuses a missing `--mm-per-unit` and `--out-dir` equal to `--in-dir`, and exits 3
   when a hole fails (a non-manifold rim fixture that cannot be split).
 
@@ -207,3 +264,5 @@ in its own commit, as above.
       worktree removed, branch deleted locally and on GitHub
 
 ## Comments
+
+- 2026-12-19: Conservator confirmed hybrid visibility+geometry detection (pipeline camera+`masks_measure`, standalone geometric fallback) and dropping unreferenced vertices from excised stubs/patches/rim trims (surviving vertices byte-identical in relative order; 1:1 indices when zero faces removed). Added `defect_detect.py`, limits, Steps 2a–2d, Steps 9–10 updates, CLI flags, and six synthetic tests. Waiting only on ticket 05's CGAL route.
