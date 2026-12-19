@@ -8,9 +8,11 @@ the stage is judged by the artefacts it produced. Ported from ticket 02 row 14.
 
 **Blocked by:** decision to upgrade COLMAP (ticket 15); do not run while on COLMAP 3.9
 
-**Status:** ready-for-agent — user 2026-12-19: use the upgraded COLMAP (4.1.1 at `/data/gpfs/projects/punim2657/tools/sfm/bin/colmap`) and pin no version
+**Status:** in-progress
+**Working in:** T3 Code / OpenCode Go (2026-12-19) (2026-12-19)
+**Branch:** 16-port-colmap4-exit-crash, in /c/PR/worktrees/pottery-photogrammetry/16
+**Worker:** opencode-go/deepseek-v4.1-flash
 
-**Worker:** unassigned
 
 **Budget:** small 3
 
