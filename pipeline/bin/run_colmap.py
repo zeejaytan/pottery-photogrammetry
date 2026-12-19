@@ -410,6 +410,18 @@ def main() -> int:
                     ["--SiftMatching.num_threads", str(matcher_cfg["num_workers"])]
                 )
 
+            # High-resolution two-view geometry (MILo reconstruct_group.slurm:73-75,278-297):
+            # epipolar error up to 10 and relative poses computed in the matcher.
+            if "two_view_max_error" in matcher_cfg:
+                matcher_cmd.extend(
+                    ["--TwoViewGeometry.max_error", str(matcher_cfg["two_view_max_error"])]
+                )
+            if "compute_relative_pose" in matcher_cfg:
+                matcher_cmd.extend(
+                    ["--TwoViewGeometry.compute_relative_pose",
+                     str(matcher_cfg["compute_relative_pose"])]
+                )
+
             logger.info("Running exhaustive matcher with guided matching...")
             run_command(matcher_cmd, logger=logger)
 
