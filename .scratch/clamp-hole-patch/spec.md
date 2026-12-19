@@ -226,6 +226,8 @@ unattended session. These are the defaults; each is one config value and can be 
 Ticket 03 is blocked by 05 as well as 01: it calls CGAL through whichever route ticket 05 shows
 works on Spartan.
 
+Port tickets from ticket 02 are issues 06-30 (one per open row of its table).
+
 ## Out of scope
 
 - Recovering the actual clay surface under the clamp (no photograph saw it): the repair is an

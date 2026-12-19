@@ -98,3 +98,5 @@ those meshes rather than their units/crop/masks writ large.
   row 09 (turntable check before training).
 - `verified: git -C C:/PR/worktrees/pottery-photogrammetry/02 status --short -> only this ticket
   file modified (checked before commit)`.
+- 2026-12-19: the lead's port tickets are issues 06-30, one per open row of the table
+  (rows 01-03 done, row 18 equivalent present). None is ported yet.
