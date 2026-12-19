@@ -17,6 +17,7 @@ import trimesh
 from pipeline.lib.maskbuild_utils import list_images
 from pipeline.lib.pipeline_utils import (
     PipelineError,
+    colmap_option_prefixes,
     configure_logging,
     ensure_directory,
     load_config,
@@ -59,6 +60,7 @@ def run_phase1(
 
     # Get executables
     colmap_exec = env_cfg.get("colmap_executable", "colmap")
+    opt = colmap_option_prefixes(colmap_exec)
     openmvs_bin_dir = Path(env_cfg.get("openmvs_bin_dir", ""))
 
     # Setup workspace
@@ -100,11 +102,11 @@ def run_phase1(
         "--image_path", str(images_dir),
         "--ImageReader.single_camera", "1",
         "--ImageReader.camera_model", "SIMPLE_RADIAL",
-        "--SiftExtraction.use_gpu", "1",
-        "--SiftExtraction.gpu_index", "0",
-        "--SiftExtraction.max_image_size", str(mb_cfg.get("max_image_size", 2048)),
-        "--SiftExtraction.max_num_features", str(mb_cfg.get("max_num_features", 8000)),
-        "--SiftExtraction.domain_size_pooling", "1",
+        f"--{opt['feature_generic']}.use_gpu", "1",
+        f"--{opt['feature_generic']}.gpu_index", "0",
+        f"--{opt['feature_generic']}.max_image_size", str(mb_cfg.get("max_image_size", 2048)),
+        f"--{opt['feature_sift']}.max_num_features", str(mb_cfg.get("max_num_features", 8000)),
+        f"--{opt['feature_sift']}.domain_size_pooling", "1",
     ]
     run_command(feature_cmd, logger=logger)
 
@@ -116,9 +118,9 @@ def run_phase1(
         colmap_exec,
         "exhaustive_matcher",
         "--database_path", str(database_path),
-        "--SiftMatching.use_gpu", "1",
-        "--SiftMatching.gpu_index", "0",
-        "--SiftMatching.guided_matching", str(mb_cfg.get("guided_matching", 1)),
+        f"--{opt['matching_generic']}.use_gpu", "1",
+        f"--{opt['matching_generic']}.gpu_index", "0",
+        f"--{opt['matching_generic']}.guided_matching", str(mb_cfg.get("guided_matching", 1)),
     ]
     run_command(match_cmd, logger=logger)
 

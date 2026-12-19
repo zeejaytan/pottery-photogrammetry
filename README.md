@@ -25,7 +25,7 @@ This pipeline processes multi-ring turntable photographs (120-170 images per bat
 ### Software Dependencies
 
 - Python 3.10+
-- COLMAP 3.9+ (with CUDA 11.7+)
+- COLMAP 4.x (upgraded binary under `/data/gpfs/projects/punim2657/tools/sfm/bin/colmap`, CUDA build; no versioned Lmod module pin)
 - OpenMVS 2.3+ (with CUDA support)
 - Slurm (for HPC job scheduling)
 

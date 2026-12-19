@@ -10,8 +10,7 @@ options) that 4.1.1 requires. Ported from ticket 02 row 13.
 **Blocked by:** decision to upgrade COLMAP (not a ticket); do not run while the repo is on
 COLMAP 3.9
 
-**Status:** in-progress
-**Working in:** T3 Code / OpenCode Go (2026-12-19) (2026-12-19)
+**Status:** resolved
 **Branch:** 15-port-colmap4-cli-names, in /c/PR/worktrees/pottery-photogrammetry/15
 **Worker:** opencode-go/deepseek-v4.1-flash
 
@@ -56,3 +55,5 @@ in this ticket unless the upgrade is the decision that unblocks it.
 ## Comments
 
 - 2026-12-19, ssh spartan check: `/data/gpfs/projects/punim2657/tools/sfm/bin/colmap -h` -> COLMAP 4.1.1 (commit a0d785f, CUDA). 4.1.1 help shows FeatureExtraction.{use_gpu,gpu_index,max_image_size,num_threads}, FeatureMatching.{use_gpu,gpu_index,guided_matching,num_threads}, SiftExtraction/SiftMatching for SIFT options. `module avail COLMAP` finds no module.
+
+- 2026-12-19, opencode-go/deepseek-v4.1-flash: added parse_colmap_major/colmap_major_version/colmap_option_prefixes in pipeline_utils; run_colmap.py and maskbuild_phase1.py build option prefixes from `colmap -h` (4.x: FeatureExtraction/FeatureMatching generic, Sift* SIFT; 3.x all Sift*). Config points at tools/sfm/bin/colmap and drops the COLMAP/3.9 module. Version parser unit test (4.1.1, 3.9, missing) passed; py_compile/yaml pass.

@@ -8,6 +8,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+import re
 import subprocess
 import sys
 from dataclasses import dataclass
@@ -72,6 +73,50 @@ def configure_logging(log_file: Path, console: bool = True) -> logging.Logger:
         logger.addHandler(stream)
 
     return logger
+
+
+
+
+def parse_colmap_major(help_text: str) -> int:
+    """Read the COLMAP major version from `colmap -h` output (no pinned version)."""
+    match = re.search(r"\bCOLMAP\s+(\d+)\.", help_text or "")
+    if not match:
+        raise PipelineError(
+            "Could not read the COLMAP version from `colmap -h`; refusing to guess "
+            "whether the 3.9 or 4.x option names apply")
+    return int(match.group(1))
+
+
+def colmap_major_version(colmap_exec: Any) -> int:
+    try:
+        proc = subprocess.run(
+            [str(colmap_exec), "-h"], capture_output=True, text=True, check=False)
+    except OSError as exc:
+        raise PipelineError(f"Cannot run COLMAP at {colmap_exec}: {exc}") from exc
+    return parse_colmap_major((proc.stdout or "") + (proc.stderr or ""))
+
+
+def colmap_option_prefixes(colmap_exec: Any) -> Dict[str, str]:
+    """Option namespaces for feature extraction and matching, by installed COLMAP major.
+
+    COLMAP 4.x moved generic options to FeatureExtraction / FeatureMatching while SIFT
+    options stay under SiftExtraction / SiftMatching; COLMAP 3.x kept everything under
+    SiftExtraction / SiftMatching. Nothing is pinned: the installed binary decides.
+    """
+    major = colmap_major_version(colmap_exec)
+    if major >= 4:
+        return {
+            "feature_generic": "FeatureExtraction",
+            "feature_sift": "SiftExtraction",
+            "matching_generic": "FeatureMatching",
+            "matching_sift": "SiftMatching",
+        }
+    return {
+        "feature_generic": "SiftExtraction",
+        "feature_sift": "SiftExtraction",
+        "matching_generic": "SiftMatching",
+        "matching_sift": "SiftMatching",
+    }
 
 
 def run_command(

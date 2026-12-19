@@ -19,6 +19,7 @@ sys.path.insert(0, str(Path(__file__).parent.parent))
 from lib.pipeline_utils import (
     PipelineContext,
     PipelineError,
+    colmap_option_prefixes,
     get_tree_workdir,
     run_command,
 )
@@ -121,6 +122,7 @@ def main() -> int:
     colmap_cfg = context.config.get("colmap", {})
     env_cfg = context.config.get("environment", {})
     colmap_exec = env_cfg.get("colmap_executable", "colmap")
+    opt = colmap_option_prefixes(colmap_exec)
 
     work_dir = get_tree_workdir(tree_dir)
     database_path = work_dir / colmap_cfg.get("database_name", "database.db")
@@ -251,40 +253,40 @@ def main() -> int:
         # GPU settings
         if "use_gpu" in feature_cfg:
             feature_cmd.extend(
-                ["--SiftExtraction.use_gpu", str(feature_cfg["use_gpu"])]
+                [f"--{opt['feature_generic']}.use_gpu", str(feature_cfg["use_gpu"])]
             )
         if "gpu_index" in feature_cfg:
             feature_cmd.extend(
-                ["--SiftExtraction.gpu_index", str(feature_cfg["gpu_index"])]
+                [f"--{opt['feature_generic']}.gpu_index", str(feature_cfg["gpu_index"])]
             )
 
         # Feature density settings
         if "max_image_size" in feature_cfg:
             feature_cmd.extend(
-                ["--SiftExtraction.max_image_size", str(feature_cfg["max_image_size"])]
+                [f"--{opt['feature_generic']}.max_image_size", str(feature_cfg["max_image_size"])]
             )
         if "max_num_features" in feature_cfg:
             feature_cmd.extend(
-                ["--SiftExtraction.max_num_features", str(feature_cfg["max_num_features"])]
+                [f"--{opt['feature_sift']}.max_num_features", str(feature_cfg["max_num_features"])]
             )
         if "domain_size_pooling" in feature_cfg:
             feature_cmd.extend(
-                ["--SiftExtraction.domain_size_pooling", str(feature_cfg["domain_size_pooling"])]
+                [f"--{opt['feature_sift']}.domain_size_pooling", str(feature_cfg["domain_size_pooling"])]
             )
         if "estimate_affine_shape" in feature_cfg:
             feature_cmd.extend(
-                ["--SiftExtraction.estimate_affine_shape",
+                [f"--{opt['feature_sift']}.estimate_affine_shape",
                  str(feature_cfg["estimate_affine_shape"])]
             )
 
         # Optional threshold tuning
         if "sift_peak_threshold" in feature_cfg:
             feature_cmd.extend(
-                ["--SiftExtraction.peak_threshold", str(feature_cfg["sift_peak_threshold"])]
+                [f"--{opt['feature_sift']}.peak_threshold", str(feature_cfg["sift_peak_threshold"])]
             )
         if "sift_edge_threshold" in feature_cfg:
             feature_cmd.extend(
-                ["--SiftExtraction.edge_threshold", str(feature_cfg["sift_edge_threshold"])]
+                [f"--{opt['feature_sift']}.edge_threshold", str(feature_cfg["sift_edge_threshold"])]
             )
 
         logger.info("Running feature extraction...")
@@ -362,17 +364,17 @@ def main() -> int:
             # GPU settings
             if "use_gpu" in matcher_cfg:
                 matcher_cmd.extend(
-                    ["--SiftMatching.use_gpu", str(matcher_cfg["use_gpu"])]
+                    [f"--{opt['matching_generic']}.use_gpu", str(matcher_cfg["use_gpu"])]
                 )
             if "gpu_index" in matcher_cfg:
                 matcher_cmd.extend(
-                    ["--SiftMatching.gpu_index", str(matcher_cfg["gpu_index"])]
+                    [f"--{opt['matching_generic']}.gpu_index", str(matcher_cfg["gpu_index"])]
                 )
 
             # Guided matching
             if "guided_matching" in matcher_cfg:
                 matcher_cmd.extend(
-                    ["--SiftMatching.guided_matching", str(matcher_cfg["guided_matching"])]
+                    [f"--{opt['matching_generic']}.guided_matching", str(matcher_cfg["guided_matching"])]
                 )
 
             logger.info("Running matches_importer with pair list...")
@@ -391,23 +393,23 @@ def main() -> int:
             # GPU settings
             if "use_gpu" in matcher_cfg:
                 matcher_cmd.extend(
-                    ["--SiftMatching.use_gpu", str(matcher_cfg["use_gpu"])]
+                    [f"--{opt['matching_generic']}.use_gpu", str(matcher_cfg["use_gpu"])]
                 )
             if "gpu_index" in matcher_cfg:
                 matcher_cmd.extend(
-                    ["--SiftMatching.gpu_index", str(matcher_cfg["gpu_index"])]
+                    [f"--{opt['matching_generic']}.gpu_index", str(matcher_cfg["gpu_index"])]
                 )
 
             # Guided matching - critical for turntable stability across height rings
             if "guided_matching" in matcher_cfg:
                 matcher_cmd.extend(
-                    ["--SiftMatching.guided_matching", str(matcher_cfg["guided_matching"])]
+                    [f"--{opt['matching_generic']}.guided_matching", str(matcher_cfg["guided_matching"])]
                 )
 
             # Threading
             if "num_workers" in matcher_cfg:
                 matcher_cmd.extend(
-                    ["--SiftMatching.num_threads", str(matcher_cfg["num_workers"])]
+                    [f"--{opt['matching_generic']}.num_threads", str(matcher_cfg["num_workers"])]
                 )
 
             # High-resolution two-view geometry (MILo reconstruct_group.slurm:73-75,278-297):
