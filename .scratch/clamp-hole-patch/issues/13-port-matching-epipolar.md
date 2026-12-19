@@ -8,9 +8,7 @@ in the matcher (`TwoViewGeometry.compute_relative_pose 1`). Ported from ticket 0
 
 **Blocked by:** None (can start immediately)
 
-**Status:** needs-info — confirm the pinned COLMAP 3.9 build accepts
-`--TwoViewGeometry.compute_relative_pose` (`colmap exhaustive_matcher -h` on Spartan); if it
-does not, the flag is held until COLMAP 4.x (tickets 15-16) and only `max_error` is ported
+**Status:** ready-for-agent — confirmed on Spartan 2026-12-19: pinned COLMAP 3.9 (commit ff8842e7) accepts both `--TwoViewGeometry.max_error` (default 4) and `--TwoViewGeometry.compute_relative_pose` (default 0); `colmap exhaustive_matcher -h` recorded in Comments
 
 **Worker:** unassigned
 
@@ -52,3 +50,8 @@ change the `max_error` default of any other matcher.
   `--TwoViewGeometry.max_error 10` and `--TwoViewGeometry.compute_relative_pose 1` in that order.
 - [ ] With the coded-target path active, `matches_importer` is unchanged.
 - [ ] Pinned COLMAP 3.9 help output for both options is recorded on the ticket.
+
+
+## Comments
+
+- 2026-12-19, ssh spartan one-shot check: `colmap exhaustive_matcher -h` under module `COLMAP/3.9-CUDA-11.7.0` shows `--TwoViewGeometry.max_error arg (=4)` and `--TwoViewGeometry.compute_relative_pose arg (=0)`; both flags exist in the pinned build, so ticket is unblocked.
