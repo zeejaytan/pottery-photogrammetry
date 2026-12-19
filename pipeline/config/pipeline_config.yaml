@@ -134,6 +134,8 @@ colmap_mesh:
   cache_gb: 32
   use_surface_masks: true
   delaunay_max_proj_dist: 5         # pixels; default 20 collapsed 6.9M A01 points to 270k vertices (MILo colmap_mesh.slurm:117-124)
+  poisson_depth: 11                 # default 13 gave 47.2M faces / 1.2 GB on A01 (MILo colmap_mesh.slurm:127-137)
+  poisson_trim: 12                  # removes Poisson's invented shell
 validation:
   # 100000 discarded every actual sherd on 16062025 — they come out between 18k and 82k
   # vertices — and kept only the clamp rig (232k) and the backdrop (227k). Vertex count

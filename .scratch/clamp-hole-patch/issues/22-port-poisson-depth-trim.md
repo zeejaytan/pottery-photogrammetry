@@ -9,7 +9,7 @@ over space it never saw. Ported from ticket 02 row 21.
 
 **Blocked by:** 20 (the COLMAP dense route)
 
-**Status:** ready-for-agent
+**Status:** resolved
 
 **Worker:** unassigned
 
@@ -45,3 +45,7 @@ Do not change Delaunay settings (ticket 21), stereo/fusion settings, or the Open
 - [ ] With the shipped config the poisson_mesher command contains
   `--PoissonMeshing.depth 11` and `--PoissonMeshing.trim 12`.
 - [ ] Removing either key omits that flag only.
+
+## Comments
+
+- 2026-12-19, opencode-go/deepseek-v4.1-flash: colmap_mesh.poisson_depth: 11 and poisson_trim: 12 added; run_colmap_mesh.py passes both flags when present. yaml pass.
