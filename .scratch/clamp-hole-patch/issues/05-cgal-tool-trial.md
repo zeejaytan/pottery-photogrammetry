@@ -73,3 +73,21 @@ On a compute node (one small CPU Slurm job, or a held allocation), never the log
 `scripts/experiments/env_parity.slurm`, after the conservator agrees the method).
 
 ## Comments
+
+2026-12-19 worker write-back (scaffolding complete; no Spartan run, no commit):
+
+- Files created under `scripts/experiments/`: `cgal_fill_trial.py`, `build_cgal_trial_env.sh`,
+  `cgal_fill_trial.slurm`, `build_meshrepair_route_b.sh`, `cgal_route_b_trial.slurm`,
+  `test_cgal_fill_trial.py`.
+- Verification run from `C:/PR/worktrees/pottery-photogrammetry/05`:
+  - `python -m unittest discover -s scripts/experiments -p test_cgal_fill_trial.py -v`
+    -> `Ran 12 tests in 11.761s` / `OK` (exit 0).
+  - `bash -n` on all four `.sh`/`.slurm` scripts -> no syntax errors (exit 0).
+  - `git status --short` lists only the six new untracked files above;
+    `git diff -- pipeline/` is empty.
+- Not run by the worker: Spartan SSH, `build_cgal_trial_env.sh`, any Slurm submission,
+  `build_meshrepair_route_b.sh`, or commit/push. The lead runs the environment build and
+  the registered Route A job; Route B remains the fallback.
+
+**End state:** ready
+
