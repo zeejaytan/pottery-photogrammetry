@@ -580,6 +580,71 @@ def _fallback_removed_edge(Vrem, Frem):
     return Vrem[np.nonzero(is_edge)[0]], (Vrem[sel] if len(sel) else np.empty((0, 2, 3), np.float64))
 
 
+def _closest_point_on_mesh(mesh, points):
+    """Exact closest point on triangles without rtree (uses cKDTree + trimesh.triangles)."""
+    pts = np.asarray(points, dtype=np.float64).reshape((-1, 3))
+    n = len(pts)
+    if n == 0:
+        return (
+            np.empty((0, 3), dtype=np.float64),
+            np.empty((0,), dtype=np.float64),
+            np.empty((0,), dtype=np.int64),
+        )
+    V = np.asarray(mesh.vertices, dtype=np.float64).reshape((-1, 3))
+    F = np.asarray(mesh.faces, dtype=np.int64).reshape((-1, 3))
+    nf = len(F)
+    if nf == 0:
+        raise RuntimeError("mesh has no faces for closest_point query")
+    tris = V[F]
+    if nf <= 64:
+        cand_all = np.arange(nf, dtype=np.int64)
+        closest = np.empty((n, 3), dtype=np.float64)
+        dists = np.empty((n,), dtype=np.float64)
+        fids = np.empty((n,), dtype=np.int64)
+        for i in range(n):
+            p_rep = np.repeat(pts[i : i + 1], nf, axis=0)
+            q_all = trimesh.triangles.closest_point(tris, p_rep)
+            d_all = np.linalg.norm(q_all - pts[i : i + 1], axis=1)
+            best = int(np.argmin(d_all))
+            closest[i] = q_all[best]
+            dists[i] = d_all[best]
+            fids[i] = cand_all[best]
+        return closest, dists, fids
+
+    centroids = tris.mean(axis=1)
+    ct = cKDTree(centroids)
+    vt = cKDTree(V)
+    v2f = [[] for _ in range(len(V))]
+    for fi, (a, b, c) in enumerate(F):
+        v2f[int(a)].append(fi)
+        v2f[int(b)].append(fi)
+        v2f[int(c)].append(fi)
+    kc = min(nf, 16)
+    kv = min(len(V), 8)
+    _, ci_arr = ct.query(pts, k=kc)
+    _, vi_arr = vt.query(pts, k=kv)
+    if kc == 1:
+        ci_arr = ci_arr[:, None]
+    if kv == 1:
+        vi_arr = vi_arr[:, None]
+    closest = np.empty((n, 3), dtype=np.float64)
+    dists = np.empty((n,), dtype=np.float64)
+    fids = np.empty((n,), dtype=np.int64)
+    for i in range(n):
+        cset = set(int(x) for x in ci_arr[i])
+        for vi in vi_arr[i]:
+            cset.update(v2f[int(vi)])
+        cidx = np.asarray(sorted(cset), dtype=np.int64)
+        p_rep = np.repeat(pts[i : i + 1], len(cidx), axis=0)
+        q_all = trimesh.triangles.closest_point(tris[cidx], p_rep)
+        d_all = np.linalg.norm(q_all - pts[i : i + 1], axis=1)
+        best = int(np.argmin(d_all))
+        closest[i] = q_all[best]
+        dists[i] = d_all[best]
+        fids[i] = cidx[best]
+    return closest, dists, fids
+
+
 def compute_case_metrics(case_dir, meta):
     case_dir = Path(case_dir)
     after = case_dir / "after.ply"
@@ -654,7 +719,7 @@ def compute_case_metrics(case_dir, meta):
             removed = load_trimesh_mesh(case_dir / "removed.ply")
             if len(removed.faces):
                 pts = np.asarray(V_after, dtype=np.float64)[origin1]
-                cp = trimesh.proximity.closest_point(removed, pts)
+                cp = _closest_point_on_mesh(removed, pts)
                 q = np.asarray(cp[0], dtype=np.float64)
                 tri = np.asarray(cp[2], dtype=np.int64)
                 fn = np.asarray(removed.face_normals, dtype=np.float64)[tri]
