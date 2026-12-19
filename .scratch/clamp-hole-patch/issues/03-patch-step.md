@@ -1,12 +1,19 @@
-# 03: Patch step — fill every hole with CGAL, carry scanned edges across, mark `origin` = 1
+# 03: Repair step — fill holes, remove stubs, repair closed patches, mark `origin` = 1
 
-**What to build:** a pipeline step that reads every split sherd and closes **every** open hole,
-including holes that run over a break edge or through the wall. Holes on one face are filled
-with CGAL's Liepa fill. Holes over an edge are split along a line joining the scanned edge
-either side (Wang et al. 2012), each part is filled the same way, and the edge's cross-section
-measured on the scanned edge either side is carried across: as sharp or as worn as the sherd's
-own edge, nothing invented. Every added vertex and triangle carries `origin` = 1 in a new PLY,
-with a JSON record. The split sherd is never changed. Spec: `../spec.md` (decisions 2, 3, 7 and
+**What to build:** a pipeline step that reads every split sherd and repairs **every clamp
+defect**, not only open holes, so the surface is smooth like the rest of the sherd's face
+(spec decision 1, amended 2026-12-19). Holes on one face are filled with CGAL's Liepa fill.
+Holes over an edge are split along a line joining the scanned edge either side (Wang et al.
+2012), each part is filled the same way, and the edge's cross-section measured on the scanned
+edge either side is carried across: as sharp or as worn as the sherd's own edge, nothing
+invented. **Also in scope:** remove protruding **clamp stubs** (spikes/horns/ridges standing
+proud of the face, back to clean clay, continuing the face across) and repair **closed-over
+clamp patches** (no open boundary; clamp areas the mesher closed into a hump, dent or
+irregular patch so the face continues smoothly like the rest of the sherd). Those two parts
+are not yet detailed in the algorithm below; their detector and repair are to be added from
+ticket 01's inventory before this ticket is dispatched. Every added or replacement vertex and
+triangle carries `origin` = 1 in a new PLY, with a JSON record that also records removed stub
+geometry. The split sherd is never changed. Spec: `../spec.md` (decisions 1–4, 7–8 and
 "Method and tool", agreed by the conservator 2026-12-19).
 
 **Answers:** U23
@@ -74,9 +81,11 @@ unchanged and in the same order; if not, it raises.
    and the original vertices must keep their order and values exactly. If
    `mesh.is_winding_consistent` is false, every hole is `failed: inconsistent-winding` and
    nothing is added.
-2. **Find rims:** boundary edges are edges used by exactly one face; chain them into loops. A
-   vertex with more than two boundary edges: split the loops at it so each is simple. A loop
-   longer than `max_hole_perimeter_mm` is `outline`, listed and not filled.
+2. **Find rims and defects:** boundary edges are edges used by exactly one face; chain them
+   into loops. A vertex with more than two boundary edges: split the loops at it so each is
+   simple. A loop longer than `max_hole_perimeter_mm` is `outline`, listed and not filled.
+   Stubs and closed-over clamp patches have no boundary loop and are found separately (spec
+   decision 1; detector to be specified from ticket 01).
 3. **Rim trim** (only if `rim_trim_mm` > 0): remove the faces with any vertex within
    `rim_trim_mm` of the rim, measured along the surface; the removed faces and vertices are
    recorded in the JSON (count and area) and the loop is re-found. Removed scanned surface is
