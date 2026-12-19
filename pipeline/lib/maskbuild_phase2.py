@@ -191,8 +191,9 @@ def run_phase2(
                 erosion=erosion
             )
 
-            # Save mask (same basename as image, but .png extension)
-            mask_filename = Path(image_name).stem + ".png"
+            # Save mask with COLMAP's required name: the full image filename + ".png"
+            # (extension kept, e.g. A21_0891.JPG -> A21_0891.JPG.png).
+            mask_filename = image_name + ".png"
             mask_path = masks_dir / mask_filename
 
             cv2.imwrite(str(mask_path), mask)

@@ -208,8 +208,12 @@ def main() -> int:
             str(tree_dir),
         ]
 
-        # Add mask path if available
+        # Add mask path if available, after the precondition check
         if mask_path:
+            run_command([
+                sys.executable, str(Path(__file__).parent / "check_masks.py"),
+                "--images", str(tree_dir), "--masks", str(mask_path), "--naming", "colmap",
+            ], logger=logger)
             feature_cmd.extend(["--ImageReader.mask_path", str(mask_path)])
 
         # Single camera flag
@@ -256,6 +260,12 @@ def main() -> int:
         logger.debug("PATH=%s", os.environ.get("PATH", ""))
         logger.debug("LD_LIBRARY_PATH=%s", os.environ.get("LD_LIBRARY_PATH", ""))
         run_command(feature_cmd, logger=logger)
+        if mask_path:
+            run_command([
+                sys.executable, str(Path(__file__).parent / "check_masks.py"),
+                "--images", str(tree_dir), "--masks", str(mask_path),
+                "--database", str(database_path), "--naming", "colmap",
+            ], logger=logger)
     else:
         logger.info("Keeping existing database and directories")
         sparse_dir.mkdir(parents=True, exist_ok=True)
