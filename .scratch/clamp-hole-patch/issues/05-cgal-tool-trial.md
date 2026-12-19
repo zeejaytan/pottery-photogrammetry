@@ -8,8 +8,7 @@ before ticket 03 is rewritten around it (`../spec.md`, "Method and tool"). No pi
 
 **Blocked by:** None (can start immediately)
 
-**Status:** in-progress
-**Working in:** chat on Thinkbook16 (2026-12-19)
+**Status:** resolved
 **Branch:** 05-cgal-tool-trial, in /c/PR/worktrees/pottery-photogrammetry/05
 **Worker:** opencode-go/deepseek-v4.1-flash
 
@@ -61,10 +60,38 @@ On a compute node (one small CPU Slurm job, or a held allocation), never the log
 
 ## Acceptance
 
-- [ ] Which route worked (or that neither did), with the error text for any that failed.
-- [ ] The numbers above, for the route that worked, and the run id.
-- [ ] Final `sacct` State/ExitCode of every job recorded below.
-- [ ] Code tickets: branch merged into main and pushed, no job still running from it,
+- [x] Which route worked (or that neither did), with the error text for any that failed.
+      **Route A worked** (`cgal==6.0.1.post202410241521` on Spartan system Python 3.9.25 at
+      `/data/gpfs/projects/punim2657/Photogrammetry/envs/cgal_trial`). All 4 calls ran natively
+      in `< 1 ms` each; Route B not needed.
+- [x] The numbers above, for the route that worked, and the run id.
+      Run `20261219-2103_8a3f468_cgal-trial-v3` (commit `8a3f468`, job `37275215`):
+      cut sphere r=40.0 mm, 10,235 vertices (7 unconnected dropped), 20,452 faces, 1 simple
+      loop (16 rim vertices, span 6.137 mm).
+      - `triangulate_refine_and_fair_hole(P, h, facet_out, vertex_out, sqrt(2), 1)`: `ran=True`,
+        `0.880 ms`, reported 22 faces / 4 vertices (matches actual delta 22 / 4),
+        `orig_vertices_unchanged=True` (`orig_max_move_mm=7.60e-11 mm` from OFF round-trip),
+        `max_abs_radial_error_mm=0.003747 mm`, `max_outward_mm=-0.000718 mm`,
+        `any_outside_sphere=False`.
+      - `triangulate_hole_polyline(points, triangles_out)`: `ran=True`, `0.391 ms`, 16 points ->
+        14 triangles.
+      - `refine(P, patch_faces, facet_out, vertex_out, sqrt(2))`: `ran=True`, `0.038 ms`,
+        0 new faces/vertices on the 6 mm `triangulate_hole` patch (note: upstream
+        `cgal-swig-bindings` 5-arg wrapper passes `fairing_continuity` instead of
+        `density_control_factor`; 4-arg `refine(P, flist, outf, outv)` uses CGAL default
+        `sqrt(2)`).
+      - `fair(P, target_vertices, 1)`: `ran=True`, `0.118 ms`, 4 targets moved `0.097243 mm`,
+        `non_target_max_move_mm=0.0 mm`.
+- [x] Final `sacct` State/ExitCode of every job recorded below.
+      - `37274745` (`20261219-2044_8234f3a_cgal-trial`, `cascade`): `FAILED 139:0` (`00:00:03`,
+        `spartan-bm022`) — 7 unconnected vertices crashed `Polyhedron_incremental_builder_3`;
+        fixed in `8cb4fae`.
+      - `37275123` (`20261219-2058_8cb4fae_cgal-trial-v2`, `sapphire`): `FAILED 139:0`
+        (`00:00:05`, `spartan-bm176`) — `Polyhedron_3.border_halfedges()` without
+        `normalize_border()`; fixed in `8a3f468`.
+      - `37275215` (`20261219-2103_8a3f468_cgal-trial-v3`, `sapphire`): `COMPLETED 0:0`
+        (`00:00:04`, `spartan-bm162`).
+- [x] Code tickets: branch merged into main and pushed, no job still running from it,
       worktree removed, branch deleted locally and on GitHub
 
 ## Must not change
@@ -90,4 +117,11 @@ On a compute node (one small CPU Slurm job, or a held allocation), never the log
   the registered Route A job; Route B remains the fallback.
 
 **End state:** ready
+
+- 2026-12-19 lead verification:
+  `verified: trial_results_37275215.json & sacct -X -j 37275215 -> COMPLETED 0:0, all 4 Route A calls ran=True`.
+  Artifacts fetched to `pottery-photogrammetry/artifacts/clamp-hole-patch/05/`.
+  Traps passed forward to ticket 03: compact unreferenced vertices before `Polyhedron_3`,
+  iterate `P.halfedges()` with `h.is_border()`, keep original numpy `V` directly (no OFF
+  round-trip drift), and call 4-arg `refine(P, flist, outf, outv)`.
 
