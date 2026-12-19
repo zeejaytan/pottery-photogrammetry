@@ -10,9 +10,11 @@ too". The lead writes one port ticket per row from this table; this ticket ports
 
 **Blocked by:** None (can start immediately)
 
-**Status:** ready-for-agent
+**Status:** in-progress
+**Working in:** T3 Code / OpenCode Go (2026-12-19) (2026-12-19)
+**Branch:** 02-milo-fixes-inventory, in /mnt/c/PR/worktrees/pottery-photogrammetry/02
+**Worker:** opencode-go/deepseek-v4.1-flash
 
-**Worker:** unassigned
 
 **Budget:** small 3
 
