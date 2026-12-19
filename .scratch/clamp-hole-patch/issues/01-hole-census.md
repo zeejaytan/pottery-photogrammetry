@@ -100,7 +100,7 @@ Never write into either folder. All outputs go to a run directory (below).
       and `clamp_stubs_overview.png`; `clamp_closed_patches_a03.csv` (11 carved-rim
       closed-patch locations on 3 sherds) with `openmvs_clamp_plain_vs_eroded_sherd{1,2,3}.png`.
 - [x] Final `sacct` State/ExitCode of every job recorded below.
-- [ ] Code tickets: branch merged into main and pushed, no job still running from it,
+- [x] Code tickets: branch merged into main and pushed, no job still running from it,
       worktree removed, branch deleted locally and on GitHub
 
 ## Must not change

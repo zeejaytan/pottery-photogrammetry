@@ -18,12 +18,13 @@ geometry. The split sherd is never changed. Spec: `../spec.md` (decisions 1–4,
 
 **Answers:** U23
 
-**Blocked by:** 01 (real hole sizes and shapes; the grouping angles; whether a clamp-blended
-band sits round the rims), 05 (which route reaches CGAL on Spartan, and whether the three
-part-by-part calls exist)
+**Blocked by:** 05 (which route reaches CGAL on Spartan, and whether the three part-by-part
+calls exist)
 
-**Status:** needs-info — method agreed 2026-12-19; waiting on tickets 01 and 05. The lead then
-fills in the "CGAL route" line and the limits, writes the hidden check, and sets
+**Status:** needs-info — method agreed 2026-12-19; ticket 01 inventory landed (no real open
+clamp holes on OpenMVS; 26 stub clusters up to 35 mm; 11 carved-rim closed patches measured).
+Waiting on ticket 05 and the lead's stub/closed-patch detector design for the amended scope;
+the lead then fills in the "CGAL route" line and limits, writes the hidden check, and sets
 `ready-for-agent`
 
 **Worker:** unassigned
