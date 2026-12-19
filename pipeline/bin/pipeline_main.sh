@@ -365,7 +365,7 @@ if [[ "${PATCH_CLAMP_HOLES_ENABLED}" == "true" ]]; then
     echo "ERROR: patch_clamp_holes.enabled is true but patch_clamp_holes.mm_per_unit is null; set the millimetres-per-unit before enabling the stage" >&2
     exit 1
   fi
-  PATCH_ARGS=(--in-dir "${WORK_DIR}" --out-dir "${WORK_DIR}/patched" --mm-per-unit "${PATCH_MM_PER_UNIT}" --config "${CONFIG_PATH}")
+  PATCH_ARGS=(--in-dir "${WORK_DIR}" --out-dir "${WORK_DIR}/patched" --glob "sherd_*.ply" --mm-per-unit "${PATCH_MM_PER_UNIT}" --config "${CONFIG_PATH}")
   if [[ -d "${WORK_DIR}/dense/sparse" ]]; then
     PATCH_ARGS+=(--colmap-sparse "${WORK_DIR}/dense/sparse")
   fi

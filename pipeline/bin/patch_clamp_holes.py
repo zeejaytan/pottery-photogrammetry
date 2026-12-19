@@ -78,6 +78,8 @@ def parse_args(argv=None):
                     help="Millimetres per split-mesh coordinate unit (required, finite, > 0).")
     ap.add_argument("--config", default=str(_default_config_path()),
                     help="Pipeline configuration YAML.")
+    ap.add_argument("--glob", default="*.ply",
+                    help="Filename glob pattern inside --in-dir (default: *.ply).")
     ap.add_argument("--colmap-sparse", default=None, help="COLMAP sparse model directory.")
     ap.add_argument("--masks-dir", default=None, help="Surface mask directory (masks_measure/openmvs).")
     ap.add_argument("--colmap-mm-per-unit", type=float, default=None,
@@ -140,7 +142,7 @@ def main(argv=None):
             cfg[key] = val
 
     out_dir.mkdir(parents=True, exist_ok=True)
-    in_pls = sorted(in_dir.glob("*.ply"))
+    in_pls = sorted(in_dir.glob(args.glob))
     all_rows = []
     any_failed = False
     failed_messages = []
