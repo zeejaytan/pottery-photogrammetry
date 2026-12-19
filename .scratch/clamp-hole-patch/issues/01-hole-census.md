@@ -185,6 +185,22 @@ the 99.5th percentile). Checked the raw inputs before that step:
   holes too but is the worst capture and mixes two photo series; A02's carved artifact is
   only the one SH6 sherd, not a batch.
 
+**OpenMVS surface check (2026-12-19).** The sherd face itself is smooth: local 3 mm
+plane-fit RMS median **0.13 mm** (p90 0.33) on plain `openmvs_refined_mm.ply` and **0.12**
+(p90 0.29) on eroded. But the plain mesh is not clean: **6,415 of 204,884 vertices (3.13%)**
+sit more than 2 mm from the eroded surface, in **26 clusters** (>=20 vertices) across the
+ten sherds; per-sherd largest protrusion is 13.1-35.3 mm. On the 11 carved clamp rims the
+plain surface inside the rim stands from a quadratic fitted to its surrounding ring by a
+median **-2.95 to +12.55 mm** (patch RMS 0.07-13.61 mm; extreme residuals -14.5 and
++16.3 mm on sherd 3 hole 0) — real protruding stubs/ridges, not a flat patch. The eroded
+mesh is spike-free: its closed clamp patches are smooth and near the surrounding quadric
+(median residual -0.28 to +1.50 mm), though a few edge-wrapping rims spread to -2.44..+1.87
+mm; random open-face patches give median RMS 0.36-0.78 mm. So plain needs stub removal and
+patch work; eroded needs no stub cut but still invents a gentle closed-over patch and
+already loses 0.6-0.9 mm of break edge by construction. Pictures:
+`pottery-photogrammetry/artifacts/clamp-hole-patch/01-lead/openmvs_clamp_plain_vs_eroded_sherd{1,2,3}.png`
+(plain left of each pair, eroded right; red = carved clamp rim).
+
 **Next step:** the census's open rims on the pipeline split sherds are the split's own
 long-edge cuts, not clamp holes; the raw masked meshes are closed over. Decide with the
 conservator whether to (a) re-run the census on the A03 carved route (3 clean sherds,
