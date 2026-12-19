@@ -6,9 +6,11 @@
 
 **Blocked by:** None (tickets 01 and 05 resolved)
 
-**Status:** ready-for-agent
+**Status:** in-progress
+**Working in:** chat on Thinkbook16 (2026-12-19)
+**Branch:** 03-patch-step, in /c/PR/worktrees/pottery-photogrammetry/03
+**Worker:** opencode-go/deepseek-v4.1-flash
 
-**Worker:** unassigned
 
 **Budget:** large 8
 
