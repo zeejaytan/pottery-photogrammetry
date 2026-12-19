@@ -199,6 +199,9 @@ def main() -> int:
             ["--number-views-fuse", str(densify_cfg["number_views_fuse"])]
         )
 
+    if "crop_to_roi" in densify_cfg:
+        densify_cmd.extend(["--crop-to-roi", str(densify_cfg["crop_to_roi"])])
+
     # Surface masks (masks_measure, undistorted by ticket 09): clamps, rod and dial must
     # not end up in the mesh. OpenMVS silently ignores a mask path that does not resolve.
     masks_cfg = context.config.get("masks", {}) or {}
@@ -255,6 +258,8 @@ def main() -> int:
     # so the default applies, but exposed so it can be turned down without editing code.
     if "smooth" in reconstruct_cfg:
         reconstruct_cmd.extend(["--smooth", str(reconstruct_cfg["smooth"])])
+    if "crop_to_roi" in reconstruct_cfg:
+        reconstruct_cmd.extend(["--crop-to-roi", str(reconstruct_cfg["crop_to_roi"])])
 
     logger.info("Reconstructing mesh without decimation (target: %d faces)...",
                 reconstruct_cfg.get("target_face_num", 5000000))

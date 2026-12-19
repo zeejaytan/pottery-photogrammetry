@@ -95,11 +95,13 @@ openmvs:
     resolution_level: 0             # Full resolution (0 = full, 1 = half, etc.)
     number_views: 8                 # Increased from 6 for better coverage
     number_views_fuse: 5            # Increased from 4 for more robust fusion
+    crop_to_roi: 0                  # 2.4.0 default crops the scene; A01 lost 5.9% of points (MILo reconstruct_group.slurm:58-67)
   reconstruct:
     # A decimation CEILING, not a floor: it only fires if the mesh exceeds it. A02 asked
     # for 10M and the graph-cut produced 3.86M, so this has never had any effect. Kept
     # only as a guard against a runaway mesh. Raising it does nothing.
     target_face_num: 10000000
+    crop_to_roi: 0                  # keep the whole scene, as DensifyPointCloud above
     # The knob that actually sets vertex count, if it is ever needed. OpenMVS default is
     # 1.5 px: a dense point whose projection lands within this distance of an already
     # inserted point is discarded (A02: 9.80M points -> 3.24M vertices). Lowering it is

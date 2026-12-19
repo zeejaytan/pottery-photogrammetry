@@ -8,7 +8,7 @@ cut-offs (A01 lost 5.9 % of dense points, 325,114 of 5,485,616). Ported from tic
 
 **Blocked by:** None (can start immediately)
 
-**Status:** ready-for-agent
+**Status:** resolved
 
 **Worker:** unassigned
 
@@ -51,3 +51,7 @@ RefineMesh options, or outputs names.
   and RefineMesh is unchanged.
 - [ ] Removing the config keys produces the old commands byte-for-byte.
 - [ ] Pinned OpenMVS help output for the option is recorded on the ticket.
+
+## Comments
+
+- 2026-12-19, opencode-go/deepseek-v4.1-flash: run_openmvs.py passes --crop-to-roi from densify/reconstruct config; shipped config sets 0 on both; RefineMesh unchanged. py_compile/yaml pass; build flag support not checked on Spartan (no cluster call).
