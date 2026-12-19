@@ -9,9 +9,11 @@ contact sheet the conservator signs off.
 
 **Blocked by:** None (tickets 01, 03, 05 resolved)
 
-**Status:** ready-for-agent
+**Status:** in-progress
+**Working in:** chat on Thinkbook16 (2026-12-19)
+**Branch:** 04-validate-and-switch-on, in /c/PR/worktrees/pottery-photogrammetry/04
+**Worker:** opencode-go/deepseek-v4.1-flash
 
-**Worker:** unassigned
 
 **Budget:** medium 5
 
