@@ -133,6 +133,7 @@ PY
 }
 
 DATA_ROOT="$(get_python_value 'str(ctx.data_root)')"
+COLMAP_MESH_ENABLED="$(get_python_value "str(ctx.config.get('colmap_mesh', {}).get('enabled', False)).lower()")"
 LOG_DIR="$(get_python_value "str(resolve_path(ctx.config, 'paths.log_dir'))")"
 mkdir -p "${LOG_DIR}"
 
@@ -275,6 +276,15 @@ else
   echo "=== Stage 2: OpenMVS (skipped: resume) ==="
   if [[ "${RESUME}" -eq 1 ]]; then
     record_stage_completion "openmvs"
+  fi
+fi
+
+if [[ "${RUN_OPENMVS}" -eq 1 && "${COLMAP_MESH_ENABLED}" == "true" ]]; then
+  echo "=== Stage 2b: COLMAP dense + mesh (optional) ==="
+  if ! "${PYTHON_BIN}" "${PIPELINE_DIR}/bin/run_colmap_mesh.py" \
+    --work "${WORK_DIR}" --config "${CONFIG_PATH}"; then
+    echo "ERROR: COLMAP dense/mesh stage failed" >&2
+    exit 2
   fi
 fi
 

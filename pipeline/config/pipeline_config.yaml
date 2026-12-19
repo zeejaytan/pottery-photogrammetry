@@ -129,6 +129,11 @@ openmvs:
     # scene_dense.mvs and scene_dense.ply are always kept: they are what make re-running
     # ReconstructMesh/RefineMesh cheap, which is how the smoothing knobs above get tuned.
     remove_depth_maps: false
+colmap_mesh:
+  enabled: false                    # optional third surface: COLMAP dense + Delaunay/Poisson (MILo colmap_mesh.slurm)
+  cache_gb: 32
+  use_surface_masks: true
+  # Delaunay/Poisson thresholds live here (tickets 21-22).
 validation:
   # 100000 discarded every actual sherd on 16062025 — they come out between 18k and 82k
   # vertices — and kept only the clamp rig (232k) and the backdrop (227k). Vertex count
