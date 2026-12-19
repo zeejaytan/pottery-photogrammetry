@@ -33,6 +33,34 @@ def count_pngs(d: Path) -> int:
     return len(list(d.glob("*.png"))) if d.is_dir() else 0
 
 
+def check_gate(work_dir: Path, mask_cfg: dict) -> None:
+    """Per-capture coverage/confidence gate (MILo sam3_masks.slurm:66-89)."""
+    mj = work_dir / "masks.json"
+    if not mj.exists():
+        raise PipelineError(f"Missing {mj}; mask builder did not write its record")
+    rows = json.loads(mj.read_text())
+    if not rows:
+        raise PipelineError("masks.json is empty")
+    cov = [100.0 * float(r["sherd_coverage"]) for r in rows]
+    best = [float(r["sherd_best"]) for r in rows]
+    med_cov, med_best = st.median(cov), st.median(best)
+    lo = float(mask_cfg.get("min_coverage_pct", 1.5))
+    hi = float(mask_cfg.get("max_coverage_pct", 15.0))
+    min_best = float(mask_cfg.get("min_best_score", 0.6))
+    print(f"[masks] sherd coverage median {med_cov:.1f}% (limits {lo}-{hi}%), "
+          f"best score median {med_best:.3f} (floor {min_best})")
+    if med_cov < lo or med_cov > hi:
+        raise PipelineError(
+            "COVERAGE IS UNLIKE THE TREES ALREADY CHECKED: median %.1f%% is outside "
+            "%.1f-%.1f%%; re-sweep the prompt before using these masks"
+            % (med_cov, lo, hi))
+    if med_best < min_best:
+        raise PipelineError(
+            "CONFIDENCE IS LOW: median best score %.3f is below %.2f; re-sweep the prompt"
+            % (med_best, min_best))
+    print("[masks] coverage and confidence are in line with the trees already checked")
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--tree", required=True, help="Tree path relative to data_root or absolute")
@@ -77,10 +105,12 @@ def main() -> int:
                 "%s has %d, %s has %d"
                 % (n, obj_dir.name, count_pngs(obj_dir), surface_dir.name,
                    count_pngs(surface_dir)))
+        check_gate(work_dir, mask_cfg)
         print(f"[masks] reusing complete mask sets: {obj_dir.name}, {surface_dir.name} ({n} each)")
         return 0
 
     if user_complete and obj_complete and surface_complete:
+        check_gate(work_dir, mask_cfg)
         print(f"[masks] complete mask sets already present ({n} each); reusing")
         return 0
 
@@ -112,30 +142,7 @@ def main() -> int:
         print(f"[masks] complete masks_user set present ({n}); solver uses masks_user")
 
     # Per-capture coverage/confidence gate (MILo sam3_masks.slurm:66-89).
-    mj = work_dir / "masks.json"
-    if not mj.exists():
-        raise PipelineError(f"Missing {mj}; mask builder did not write its record")
-    rows = json.loads(mj.read_text())
-    if not rows:
-        raise PipelineError("masks.json is empty")
-    cov = [100.0 * float(r["sherd_coverage"]) for r in rows]
-    best = [float(r["sherd_best"]) for r in rows]
-    med_cov, med_best = st.median(cov), st.median(best)
-    lo = float(mask_cfg.get("min_coverage_pct", 1.5))
-    hi = float(mask_cfg.get("max_coverage_pct", 15.0))
-    min_best = float(mask_cfg.get("min_best_score", 0.6))
-    print(f"[masks] sherd coverage median {med_cov:.1f}% (limits {lo}-{hi}%), "
-          f"best score median {med_best:.3f} (floor {min_best})")
-    if med_cov < lo or med_cov > hi:
-        raise PipelineError(
-            "COVERAGE IS UNLIKE THE TREES ALREADY CHECKED: median %.1f%% is outside "
-            "%.1f-%.1f%%; re-sweep the prompt before using these masks"
-            % (med_cov, lo, hi))
-    if med_best < min_best:
-        raise PipelineError(
-            "CONFIDENCE IS LOW: median best score %.3f is below %.2f; re-sweep the prompt"
-            % (med_best, min_best))
-    print("[masks] coverage and confidence are in line with the trees already checked")
+    check_gate(work_dir, mask_cfg)
     return 0
 
 
