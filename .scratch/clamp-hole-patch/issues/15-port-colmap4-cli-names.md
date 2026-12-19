@@ -10,9 +10,11 @@ options) that 4.1.1 requires. Ported from ticket 02 row 13.
 **Blocked by:** decision to upgrade COLMAP (not a ticket); do not run while the repo is on
 COLMAP 3.9
 
-**Status:** ready-for-agent — user 2026-12-19: use the upgraded COLMAP and pin no version. Switch config to `/data/gpfs/projects/punim2657/tools/sfm/bin/colmap` (COLMAP 4.1.1 confirmed by `-h`), drop the Lmod `COLMAP/3.9` module, and make option prefixes version-detected at run time.
+**Status:** in-progress
+**Working in:** T3 Code / OpenCode Go (2026-12-19) (2026-12-19)
+**Branch:** 15-port-colmap4-cli-names, in /c/PR/worktrees/pottery-photogrammetry/15
+**Worker:** opencode-go/deepseek-v4.1-flash
 
-**Worker:** unassigned
 
 **Budget:** small 3
 
