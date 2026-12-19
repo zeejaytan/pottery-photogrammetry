@@ -9,9 +9,11 @@ rather than silently solving unmasked. Ported from ticket 02 row 04.
 
 **Blocked by:** None (can start immediately)
 
-**Status:** ready-for-agent
+**Status:** in-progress
+**Working in:** T3 Code / OpenCode Go (2026-12-19) (2026-12-19)
+**Branch:** 06-port-sam3-mask-stage, in /c/PR/worktrees/pottery-photogrammetry/06
+**Worker:** opencode-go/deepseek-v4.1-flash
 
-**Worker:** unassigned
 
 **Budget:** medium 5
 
