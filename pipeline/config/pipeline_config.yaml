@@ -40,6 +40,18 @@ environment:
   - COLMAP/3.9-CUDA-11.7.0
   colmap_executable: colmap
   openmvs_bin_dir: /data/gpfs/projects/punim2657/Photogrammetry/openmvs/install/bin/OpenMVS
+masks:
+  enabled: true
+  # SAM 3 env from MILo's working route; run_masks.py calls this env's python.
+  sam3_env: /data/gpfs/projects/punim2657/tools/sam3
+  model: facebook/sam3
+  object_set: masks_object
+  surface_set: masks_measure
+  overlay_every: 20
+  # Per-capture gate from MILo slurm/sam3_masks.slurm:66-89.
+  min_coverage_pct: 1.5
+  max_coverage_pct: 15.0
+  min_best_score: 0.6
 colmap:
   database_name: database.db
   sparse_dir: sparse

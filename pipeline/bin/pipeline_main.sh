@@ -14,6 +14,7 @@ Options:
   --force-colmap        Re-run COLMAP even if outputs exist.
   --force-openmvs       Re-run OpenMVS even if outputs exist.
   --force-validate      Re-run split/validation even if outputs exist.
+  --skip-masks          Reuse an existing complete mask set (refuse if incomplete).
   --config <path>       Override configuration path.
   -h, --help            Show this help message.
 EOF
@@ -23,6 +24,7 @@ RESUME=1
 FORCE_COLMAP=0
 FORCE_OPENMVS=0
 FORCE_VALIDATE=0
+SKIP_MASKS=0
 CONFIG_OVERRIDE=""
 TREE_PATH=""
 
@@ -46,6 +48,10 @@ while [[ $# -gt 0 ]]; do
       ;;
     --force-validate|--rerun-validate)
       FORCE_VALIDATE=1
+      shift
+      ;;
+    --skip-masks)
+      SKIP_MASKS=1
       shift
       ;;
     --config)
@@ -236,6 +242,15 @@ fi
 EXIT_CODE=0
 
 if [[ "${RUN_COLMAP}" -eq 1 ]]; then
+  echo "=== Stage 0: Masks ==="
+  MASK_ARGS=(--tree "${TREE_PATH}" --config "${CONFIG_PATH}")
+  if [[ "${SKIP_MASKS}" -eq 1 ]]; then
+    MASK_ARGS+=(--reuse)
+  fi
+  if ! "${PYTHON_BIN}" "${PIPELINE_DIR}/bin/run_masks.py" "${MASK_ARGS[@]}"; then
+    echo "ERROR: Mask stage failed" >&2
+    exit 1
+  fi
   echo "=== Stage 1: COLMAP ==="
   if ! bash "${PIPELINE_DIR}/bin/run_colmap.sh" "${TREE_PATH}" "${CONFIG_PATH}"; then
     echo "ERROR: COLMAP stage failed" >&2

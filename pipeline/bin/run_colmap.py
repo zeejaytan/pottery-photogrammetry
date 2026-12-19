@@ -160,22 +160,42 @@ def main() -> int:
         dense_dir.mkdir(parents=True, exist_ok=True)
         images_path.mkdir(parents=True, exist_ok=True)
 
-        # Check for user-provided masks (from maskbuild)
+        # Check for user-provided masks (from maskbuild), then SAM 3 masks_object.
+        mask_cfg = context.config.get("masks", {}) or {}
+        n_photos = len([
+            f for f in tree_dir.iterdir()
+            if f.is_file() and f.suffix.lower() in (".jpg", ".jpeg")
+        ])
         mask_path = None
+
+        def _complete(d: Path) -> bool:
+            return d.is_dir() and len(list(d.glob("*.png"))) == n_photos
+
         if args.mask_path:
             mask_path = Path(args.mask_path)
             if not mask_path.is_absolute():
                 mask_path = work_dir / mask_path
+            if not _complete(mask_path):
+                raise PipelineError(
+                    f"Mask directory {mask_path} does not hold one PNG per photograph "
+                    f"({len(list(mask_path.glob('*.png')))} of {n_photos})")
             logger.info("Using user-specified masks: %s", mask_path)
         else:
-            # Auto-detect masks_user in work directory
-            auto_mask_dir = work_dir / "masks_user"
-            if auto_mask_dir.exists() and any(auto_mask_dir.glob("*.png")):
-                mask_path = auto_mask_dir
-                logger.info("Auto-detected user masks: %s", mask_path)
-                # Count masks
-                mask_count = len(list(mask_path.glob("*.png")))
-                logger.info("  Found %d mask files", mask_count)
+            user_mask_dir = work_dir / "masks_user"
+            sam3_mask_dir = work_dir / mask_cfg.get("object_set", "masks_object")
+            if _complete(user_mask_dir):
+                mask_path = user_mask_dir
+                logger.info("Auto-detected complete user masks: %s", mask_path)
+            elif _complete(sam3_mask_dir):
+                mask_path = sam3_mask_dir
+                logger.info("Auto-detected complete SAM 3 masks: %s", mask_path)
+            elif mask_cfg.get("enabled", False):
+                raise PipelineError(
+                    "masks.enabled is true but neither masks_user nor "
+                    f"{sam3_mask_dir.name} holds one PNG per photograph ({n_photos}); "
+                    "run the mask stage (pipeline/bin/run_masks.py) first")
+            else:
+                logger.warning("No complete mask directory found; solving unmasked")
 
         # Step 1: Feature Extraction
         feature_cfg = colmap_cfg.get("feature_extractor", {}) or {}
