@@ -1,0 +1,1458 @@
+"""Clamp-defect detection: visibility, protruding stubs and closed-over patches.
+
+All geometry here is in millimetres.  hole_patch.py converts the mesh from its
+reconstruction units before calling these routines and converts new vertices back.
+Coordinates passed to compute_visibility are converted into the COLMAP frame using
+'scale' (mm_per_unit / colmap_mm_per_unit) explicitly, never silently assumed.
+"""
+
+from __future__ import annotations
+
+import math
+import struct
+from collections import defaultdict, deque
+from pathlib import Path
+
+import numpy as np
+from scipy.spatial import cKDTree
+
+# --------------------------------------------------------------------------------------
+# Basic mesh helpers
+# --------------------------------------------------------------------------------------
+
+
+def compute_vertex_normals(V, F):
+    V = np.asarray(V, dtype=np.float64).reshape((-1, 3))
+    F = np.asarray(F, dtype=np.int64).reshape((-1, 3))
+    fn = np.zeros_like(V)
+    if len(F) == 0:
+        return fn
+    a = V[F[:, 1]] - V[F[:, 0]]
+    b = V[F[:, 2]] - V[F[:, 0]]
+    n = np.cross(a, b)
+    for k in range(3):
+        np.add.at(fn, F[:, k], n)
+    lens = np.linalg.norm(fn, axis=1, keepdims=True)
+    good = lens[:, 0] > 1e-15
+    fn[good] = fn[good] / lens[good]
+    return fn
+
+
+def _face_normals(V, F):
+    a = V[F[:, 1]] - V[F[:, 0]]
+    b = V[F[:, 2]] - V[F[:, 0]]
+    n = np.cross(a, b)
+    lens = np.linalg.norm(n, axis=1, keepdims=True)
+    good = lens[:, 0] > 1e-15
+    n[good] = n[good] / lens[good]
+    n[~good] = 0.0
+    return n
+
+
+def compute_vertex_fold_deg(V, F):
+    """Per-vertex steepest dihedral fold on any edge touching the vertex (degrees)."""
+    F = np.asarray(F, dtype=np.int64).reshape((-1, 3))
+    nv = len(np.asarray(V))
+    out = np.zeros(nv, dtype=np.float64)
+    if len(F) == 0:
+        return out
+    fn = _face_normals(np.asarray(V, dtype=np.float64), F)
+    edge_faces = defaultdict(list)
+    for fi, tri in enumerate(F):
+        a, b, c = int(tri[0]), int(tri[1]), int(tri[2])
+        for u, v in ((a, b), (b, c), (c, a)):
+            key = (u, v) if u < v else (v, u)
+            edge_faces[key].append(fi)
+    for (u, v), fl in edge_faces.items():
+        if len(fl) != 2:
+            continue
+        d = float(np.dot(fn[fl[0]], fn[fl[1]]))
+        ang = math.degrees(math.acos(max(-1.0, min(1.0, d))))
+        if ang > out[u]:
+            out[u] = ang
+        if ang > out[v]:
+            out[v] = ang
+    return out
+
+
+def face_edge_maps(F):
+    edge_faces = defaultdict(list)
+    for fi, tri in enumerate(F):
+        a, b, c = int(tri[0]), int(tri[1]), int(tri[2])
+        for u, v in ((a, b), (b, c), (c, a)):
+            key = (u, v) if u < v else (v, u)
+            edge_faces[key].append(fi)
+    return edge_faces
+
+
+def vertex_adjacency_arrays(V, F):
+    F = np.asarray(F, dtype=np.int64).reshape((-1, 3))
+    adj = [set() for _ in range(len(V))]
+    for tri in F:
+        a, b, c = int(tri[0]), int(tri[1]), int(tri[2])
+        adj[a].add(b); adj[a].add(c)
+        adj[b].add(a); adj[b].add(c)
+        adj[c].add(a); adj[c].add(b)
+    return adj
+
+
+def face_areas(V, F):
+    F = np.asarray(F, dtype=np.int64).reshape((-1, 3))
+    if len(F) == 0:
+        return np.empty(0, dtype=np.float64)
+    a = V[F[:, 1]] - V[F[:, 0]]
+    b = V[F[:, 2]] - V[F[:, 0]]
+    return 0.5 * np.linalg.norm(np.cross(a, b), axis=1)
+
+
+def connected_components_vertices(vertices, adj):
+    vertices = set(int(v) for v in vertices)
+    comps = []
+    seen = set()
+    for start in vertices:
+        if start in seen:
+            continue
+        q = [start]
+        seen.add(start)
+        comp = []
+        while q:
+            v = q.pop()
+            comp.append(v)
+            for w in adj[v]:
+                if w in vertices and w not in seen:
+                    seen.add(w)
+                    q.append(w)
+        comps.append(comp)
+    return comps
+
+
+def connected_components_faces(face_mask, F, adj_edges_blocked=None):
+    """Connected components of faces, optionally not crossing blocked edge keys."""
+    F = np.asarray(F, dtype=np.int64).reshape((-1, 3))
+    nf = len(F)
+    selected = [i for i in range(nf) if face_mask[i]]
+    edge_faces = defaultdict(list)
+    for fi in selected:
+        tri = F[fi]
+        a, b, c = int(tri[0]), int(tri[1]), int(tri[2])
+        for u, v in ((a, b), (b, c), (c, a)):
+            key = (u, v) if u < v else (v, u)
+            edge_faces[key].append(fi)
+    blocked = adj_edges_blocked or set()
+    fadj = defaultdict(list)
+    for key, fl in edge_faces.items():
+        if key in blocked:
+            continue
+        for i in range(len(fl)):
+            for j in range(i + 1, len(fl)):
+                fadj[fl[i]].append(fl[j])
+                fadj[fl[j]].append(fl[i])
+    comps = []
+    seen = set()
+    for start in selected:
+        if start in seen:
+            continue
+        q = [start]
+        seen.add(start)
+        comp = []
+        while q:
+            f = q.pop()
+            comp.append(f)
+            for g in fadj[f]:
+                if g not in seen:
+                    seen.add(g)
+                    q.append(g)
+        comps.append(comp)
+    return comps
+
+
+# --------------------------------------------------------------------------------------
+# Local quadrics, annulus heights and local plane RMS
+# --------------------------------------------------------------------------------------
+
+def _frame_from_normal(n):
+    n = np.asarray(n, dtype=np.float64)
+    norm = float(np.linalg.norm(n))
+    if norm < 1e-12:
+        n = np.array([0.0, 0.0, 1.0])
+    else:
+        n = n / norm
+    axis = np.array([1.0, 0.0, 0.0])
+    if abs(float(np.dot(axis, n))) > 0.9:
+        axis = np.array([0.0, 1.0, 0.0])
+    e1 = np.cross(n, axis)
+    e1 = e1 / np.linalg.norm(e1)
+    e2 = np.cross(n, e1)
+    return e1, e2, n
+
+
+def _fit_quadric_uvw(u, v, w):
+    if len(u) < 6:
+        return None
+    A = np.column_stack([u * u, u * v, v * v, u, v, np.ones_like(u)])
+    try:
+        coef = np.linalg.solve(A.T @ A, A.T @ w)
+        if np.all(np.isfinite(coef)):
+            return coef
+    except Exception:
+        pass
+    try:
+        coef, *_ = np.linalg.lstsq(A, w, rcond=None)
+    except Exception:
+        return None
+    return coef
+
+
+def _quadric_predict(coef, u, v):
+    return coef[0] * u * u + coef[1] * u * v + coef[2] * v * v + coef[3] * u + coef[4] * v + coef[5]
+
+
+def _robust_quadric_fit(u, v, w, threshold=0.35, rng=None):
+    coef = _fit_quadric_uvw(u, v, w)
+    if coef is None:
+        return None, 0.0, 0, len(u)
+    pred = _quadric_predict(coef, u, v)
+    res = w - pred
+    n = len(u)
+    # Initial inliers from a robust scale of residuals.
+    med = float(np.median(res))
+    mad = float(np.median(np.abs(res - med)))
+    thr = max(0.15, min(threshold, 3.5 * 1.4826 * mad if mad > 0 else threshold))
+    inlier = np.abs(res - med) <= thr
+    if inlier.sum() < 6:
+        inlier = np.ones(n, dtype=bool)
+    for _ in range(5):
+        c2 = _fit_quadric_uvw(u[inlier], v[inlier], w[inlier])
+        if c2 is None:
+            break
+        res2 = w - _quadric_predict(c2, u, v)
+        med2 = float(np.median(res2[inlier]))
+        mad2 = float(np.median(np.abs(res2[inlier] - med2)))
+        t2 = max(0.15, min(threshold, 4.0 * 1.4826 * mad2 if mad2 > 0 else threshold))
+        new_inlier = np.abs(res2 - med2) <= t2
+        if new_inlier.sum() < 6:
+            break
+        if np.array_equal(new_inlier, inlier):
+            coef, inlier = c2, new_inlier
+            break
+        coef, inlier = c2, new_inlier
+    # If the trimmed fit kept too few points or residuals are still large, try RANSAC
+    # on a small deterministic sample of 6-point subsets (helps with minority outliers).
+    inlier_frac = float(inlier.sum()) / max(1, n)
+    if inlier.sum() >= 6:
+        res_in = w[inlier] - _quadric_predict(coef, u[inlier], v[inlier])
+        rms = float(np.sqrt(np.mean(res_in * res_in)))
+    else:
+        rms = float("inf")
+    if 0.35 < inlier_frac < 0.72 and n >= 12:
+        if rng is None:
+            rng = np.random.default_rng(12345)
+        best = None
+        tries = 6
+        for _ in range(tries):
+            idx = rng.choice(n, size=6, replace=False)
+            c_try = _fit_quadric_uvw(u[idx], v[idx], w[idx])
+            if c_try is None:
+                continue
+            r_try = np.abs(w - _quadric_predict(c_try, u, v))
+            in_try = r_try <= threshold
+            if best is None or in_try.sum() > best[0]:
+                best = (int(in_try.sum()), in_try)
+        if best is not None and best[0] >= 6:
+            in_try = best[1]
+            c_try = _fit_quadric_uvw(u[in_try], v[in_try], w[in_try])
+            if c_try is not None:
+                res_in = w[in_try] - _quadric_predict(c_try, u[in_try], v[in_try])
+                rms2 = float(np.sqrt(np.mean(res_in * res_in)))
+                frac2 = float(in_try.sum()) / max(1, n)
+                if frac2 >= inlier_frac and rms2 <= max(rms, 1e-9) * 1.5:
+                    coef, inlier, rms, inlier_frac = c_try, in_try, rms2, frac2
+    if coef is None:
+        return None, 0.0, 0, n
+    return coef, rms, int(inlier.sum()), n
+
+
+def annulus_quadric_for_vertex(V, normals, tree, i, r_in=6.0, r_out=12.0, robust=False,
+                                ref_tree=None, ref_V=None, ref_normals=None):
+    """Fit a quadric to the 6-12 mm annulus around vertex i.
+
+    Returns (height, coeff, e1, e2, n, inlier_frac, rms, n_points).  height is the
+    signed offset of vertex i along n above the fitted surface (positive outward).
+    ref_* optionally supply a spatially uniform subsample for the annulus points on
+    dense meshes (speed), while the evaluated vertex and normal stay the real one.
+    """
+    c = V[i]
+    if ref_tree is None:
+        ref_tree = tree
+        ref_V = V
+        ref_normals = normals
+    nbrs = ref_tree.query_ball_point(c, r_out)
+    if not nbrs:
+        return None
+    sel = np.asarray(nbrs, dtype=np.int64)
+    sel = sel[np.linalg.norm(ref_V[sel] - c, axis=1) >= r_in]
+    if len(sel):
+        # Keep the local outer surface: reject points on the opposite/perpendicular
+        # faces of a thin slab whose Euclidean annulus crosses the wall thickness.
+        ni = np.asarray(normals[i], dtype=np.float64)
+        nl = float(np.linalg.norm(ni))
+        if nl > 1e-12:
+            ni = ni / nl
+            nn = np.asarray(ref_normals[sel], dtype=np.float64)
+            nn = nn / np.maximum(np.linalg.norm(nn, axis=1, keepdims=True), 1e-15)
+            sel = sel[(nn @ ni) >= 0.01]
+    if len(sel) < 6:
+        return None
+    e1, e2, n = _frame_from_normal(normals[i])
+    P = ref_V[sel] - c
+    u = P @ e1
+    v = P @ e2
+    w = P @ n
+    if robust:
+        coef, rms, ninl, ntot = _robust_quadric_fit(u, v, w, threshold=0.35)
+    else:
+        coef = _fit_quadric_uvw(u, v, w)
+        if coef is None:
+            return None
+        res = w - _quadric_predict(coef, u, v)
+        rms = float(np.sqrt(np.mean(res * res)))
+        ninl, ntot = len(u), len(u)
+    if coef is None:
+        return None
+    # Surface height at (u=0, v=0) is f; the vertex sits at w=0.
+    height = -float(coef[5])
+    return height, coef, e1, e2, n, float(ninl) / max(1, ntot), rms, len(u)
+
+
+def annulus_heights(V, normals, tree, indices, r_in=6.0, r_out=12.0, robust=False):
+    out = {}
+    for i in indices:
+        r = annulus_quadric_for_vertex(V, normals, tree, int(i), r_in, r_out, robust=robust)
+        if r is not None:
+            out[int(i)] = r
+    return out
+
+
+def local_plane_rms(V, tree, indices, radius=3.0, normals=None, min_dot=0.01):
+    """Best-fit plane RMS (sqrt smallest covariance eigenvalue) of the radius ball."""
+    out = {}
+    V = np.asarray(V, dtype=np.float64)
+    Nn = None
+    if normals is not None:
+        Nn = np.asarray(normals, dtype=np.float64)
+        Nn = Nn / np.maximum(np.linalg.norm(Nn, axis=1, keepdims=True), 1e-15)
+    for i in indices:
+        i = int(i)
+        nbrs = tree.query_ball_point(V[i], float(radius))
+        if Nn is not None and len(nbrs):
+            arr = np.asarray(nbrs, dtype=np.int64)
+            arr = arr[(Nn[arr] @ Nn[i]) >= float(min_dot)]
+            nbrs = arr
+        if len(nbrs) < 4:
+            out[i] = 0.0
+            continue
+        P = V[np.asarray(nbrs, dtype=np.int64)]
+        P = P - P.mean(axis=0)
+        cov = (P.T @ P) / max(1, len(P))
+        try:
+            ev = np.linalg.eigvalsh(cov)
+            out[i] = float(math.sqrt(max(0.0, float(ev[0]))))
+        except Exception:
+            out[i] = 0.0
+    return out
+
+
+# --------------------------------------------------------------------------------------
+# Visibility: COLMAP model loading, masks, ray occlusion
+# --------------------------------------------------------------------------------------
+
+_COLMAP_CAMERA_MODELS = {
+    0: ("SIMPLE_PINHOLE", 3),
+    1: ("PINHOLE", 4),
+    2: ("SIMPLE_RADIAL", 4),
+    3: ("RADIAL", 5),
+    4: ("OPENCV", 8),
+    5: ("OPENCV_FISHEYE", 8),
+    6: ("FULL_OPENCV", 12),
+    7: ("FOV", 5),
+    8: ("SIMPLE_RADIAL_FISHEYE", 4),
+    9: ("RADIAL_FISHEYE", 5),
+    10: ("THIN_PRISM_FISHEYE", 12),
+}
+
+
+def _camera_matrix_from_params(model, params):
+    p = [float(x) for x in params]
+    if model in ("SIMPLE_PINHOLE", "SIMPLE_RADIAL", "SIMPLE_RADIAL_FISHEYE"):
+        f, cx, cy = p[:3]
+        return np.array([[f, 0.0, cx], [0.0, f, cy], [0.0, 0.0, 1.0]], dtype=np.float64)
+    if model in ("PINHOLE", "OPENCV", "FULL_OPENCV", "FOV", "THIN_PRISM_FISHEYE"):
+        fx, fy, cx, cy = p[:4]
+        return np.array([[fx, 0.0, cx], [0.0, fy, cy], [0.0, 0.0, 1.0]], dtype=np.float64)
+    if model in ("RADIAL", "RADIAL_FISHEYE", "OPENCV_FISHEYE"):
+        if model == "OPENCV_FISHEYE":
+            fx, fy, cx, cy = p[:4]
+        else:
+            f, cx, cy = p[:3]
+            fx = fy = f
+        return np.array([[fx, 0.0, cx], [0.0, fy, cy], [0.0, 0.0, 1.0]], dtype=np.float64)
+    fx = fy = p[0]
+    cx = p[1] if len(p) > 1 else 0.0
+    cy = p[2] if len(p) > 2 else 0.0
+    return np.array([[fx, 0.0, cx], [0.0, fy, cy], [0.0, 0.0, 1.0]], dtype=np.float64)
+
+
+def _find_sparse_model_dir(sparse_dir):
+    sparse_dir = Path(sparse_dir)
+    if not sparse_dir.exists():
+        raise FileNotFoundError("COLMAP sparse directory not found: %s" % sparse_dir)
+    candidates = [sparse_dir]
+    # Common layout: sparse/0/...
+    for sub in sorted(sparse_dir.iterdir()) if sparse_dir.is_dir() else []:
+        if sub.is_dir():
+            candidates.append(sub)
+    for d in candidates:
+        if (d / "cameras.txt").exists() and (d / "images.txt").exists():
+            return d, "txt"
+        if (d / "cameras.bin").exists() and (d / "images.bin").exists():
+            return d, "bin"
+    raise FileNotFoundError(
+        "No COLMAP cameras.txt/images.txt or cameras.bin/images.bin under %s" % sparse_dir
+    )
+
+
+def _load_cameras_txt_with_dims(path):
+    cams = {}
+    with open(path, "r", encoding="utf-8", errors="replace") as fh:
+        for line in fh:
+            line = line.strip()
+            if not line or line.startswith("#"):
+                continue
+            parts = line.split()
+            if len(parts) < 5:
+                continue
+            cid = int(parts[0])
+            model = parts[1]
+            w = int(parts[2])
+            h = int(parts[3])
+            params = [float(x) for x in parts[4:]]
+            cams[cid] = {
+                "camera_id": cid,
+                "model": model,
+                "width": w,
+                "height": h,
+                "params": params,
+                "K": _camera_matrix_from_params(model, params),
+            }
+    return cams
+
+
+def _load_cameras_bin(path):
+    cams = {}
+    with open(path, "rb") as fh:
+        data = fh.read()
+    pos = 0
+    if len(data) < 8:
+        raise ValueError("cameras.bin is too short")
+    (num_cams,) = struct.unpack_from("<Q", data, pos)
+    pos += 8
+    for _ in range(num_cams):
+        if pos + 4 + 4 + 8 + 8 > len(data):
+            raise ValueError("cameras.bin truncated")
+        cid, model_id = struct.unpack_from("<ii", data, pos)
+        pos += 8
+        width, height = struct.unpack_from("<QQ", data, pos)
+        pos += 16
+        if model_id not in _COLMAP_CAMERA_MODELS:
+            raise ValueError("unsupported COLMAP camera model id %d" % model_id)
+        model, nparams = _COLMAP_CAMERA_MODELS[model_id]
+        if pos + 8 * nparams > len(data):
+            raise ValueError("cameras.bin parameter block truncated")
+        params = list(struct.unpack_from("<" + "d" * nparams, data, pos))
+        pos += 8 * nparams
+        cams[cid] = {
+            "camera_id": cid,
+            "model": model,
+            "width": int(width),
+            "height": int(height),
+            "params": params,
+            "K": _camera_matrix_from_params(model, params),
+        }
+    return cams
+
+
+def _load_images_txt(path):
+    # COLMAP images.txt is two lines per image (image pose line, then the 2D
+    # observations line, which may be empty or populated).  Parse the pairs
+    # directly, using colmap_io's quaternion convention for the pose.
+    from .colmap_io import quaternion_to_rotation_matrix
+
+    raw_lines = Path(path).read_text(encoding="utf-8", errors="replace").splitlines()
+    out = []
+    for img_line in raw_lines:
+        s = img_line.strip()
+        if not s or s.startswith("#"):
+            continue
+        parts = s.split()
+        if len(parts) < 10:
+            continue
+        # POINTS2D lines are numeric triples; an image line ends in a filename.
+        try:
+            float(parts[9])
+            continue
+        except ValueError:
+            pass
+        try:
+            image_id = int(parts[0])
+            qw, qx, qy, qz = map(float, parts[1:5])
+            tx, ty, tz = map(float, parts[5:8])
+            cid = int(parts[8])
+            name = parts[9]
+        except ValueError:
+            continue
+        R = quaternion_to_rotation_matrix(qw, qx, qy, qz)
+        t = np.array([tx, ty, tz], dtype=np.float64)
+        C = -R.T @ t
+        out.append({"name": name, "camera_id": cid, "R": R, "C": C})
+    return out
+
+
+def _read_cstring(data, pos):
+    end = data.find(b"\x00", pos)
+    if end < 0:
+        raise ValueError("unterminated string in images.bin")
+    s = data[pos:end].decode("utf-8", errors="replace")
+    return s, end + 1
+
+
+def _load_images_bin(path):
+    from .colmap_io import quaternion_to_rotation_matrix
+
+    with open(path, "rb") as fh:
+        data = fh.read()
+    pos = 0
+    if len(data) < 8:
+        raise ValueError("images.bin is too short")
+    (num_images,) = struct.unpack_from("<Q", data, pos)
+    pos += 8
+    out = []
+    for _ in range(num_images):
+        if pos + 64 > len(data):
+            raise ValueError("images.bin truncated")
+        image_id = struct.unpack_from("<i", data, pos)[0]
+        pos += 4
+        qw, qx, qy, qz, tx, ty, tz = struct.unpack_from("<7d", data, pos)
+        pos += 56
+        cid = struct.unpack_from("<i", data, pos)[0]
+        pos += 4
+        name, pos = _read_cstring(data, pos)
+        if pos + 8 > len(data):
+            raise ValueError("images.bin points block truncated")
+        num_pts = struct.unpack_from("<Q", data, pos)[0]
+        pos += 8
+        pos += 24 * int(num_pts)
+        R = quaternion_to_rotation_matrix(qw, qx, qy, qz)
+        t = np.array([tx, ty, tz], dtype=np.float64)
+        C = -R.T @ t
+        out.append({"name": name, "camera_id": int(cid), "R": R, "C": C})
+    return out
+
+
+def load_colmap_model(sparse_dir):
+    model_dir, fmt = _find_sparse_model_dir(sparse_dir)
+    if fmt == "txt":
+        cams = _load_cameras_txt_with_dims(model_dir / "cameras.txt")
+        images = _load_images_txt(model_dir / "images.txt")
+    else:
+        cams = _load_cameras_bin(model_dir / "cameras.bin")
+        images = _load_images_bin(model_dir / "images.bin")
+    if not images:
+        raise ValueError("COLMAP model has no images in %s" % model_dir)
+    return model_dir, fmt, cams, images
+
+
+def _mask_index(masks_dir):
+    masks_dir = Path(masks_dir)
+    if not masks_dir.exists():
+        raise FileNotFoundError("masks directory not found: %s" % masks_dir)
+    dirs = [masks_dir]
+    # A caller may hand the parent 'masks' directory or the work-dir/dense/masks.
+    for sub in (masks_dir / "masks_measure", masks_dir / "openmvs", masks_dir / "colmap"):
+        if sub.is_dir():
+            dirs.append(sub)
+    index = {}
+    for d in dirs:
+        for p in sorted(d.glob("*.png")):
+            keys = set()
+            keys.add(p.name)
+            if p.name.endswith(".mask.png"):
+                keys.add(p.name[:-len(".mask.png")])
+            keys.add(p.stem)
+            if p.stem.endswith(".mask"):
+                keys.add(p.stem[:-len(".mask")])
+            for k in keys:
+                index.setdefault(k, p)
+    if not index:
+        raise FileNotFoundError("no mask PNG files found under %s" % masks_dir)
+    return index
+
+
+def _resolve_mask(index, image_name):
+    name = str(image_name)
+    p = Path(name)
+    keys = [name, p.stem, name + ".png", p.stem + ".mask.png", p.stem + ".png"]
+    for k in keys:
+        if k in index:
+            return index[k]
+    # case-insensitive fallback
+    low = {k.lower(): v for k, v in index.items()}
+    for k in keys:
+        if k.lower() in low:
+            return low[k.lower()]
+    raise FileNotFoundError("no mask found for image %r" % image_name)
+
+
+def _read_mask_gray(path):
+    try:
+        import cv2
+        img = cv2.imread(str(path), cv2.IMREAD_GRAYSCALE)
+        if img is None:
+            raise ValueError("cv2 could not read %s" % path)
+        return img
+    except ImportError:
+        from PIL import Image
+        with Image.open(path) as im:
+            return np.asarray(im.convert("L"), dtype=np.uint8)
+
+
+def _mesh_arrays_from_any(obj):
+    """Return (V, F, existing_n_views). obj may be Trimesh, path, or array."""
+    existing = None
+    if isinstance(obj, (str, Path)):
+        from .hole_patch import load_ply_with_attributes
+        V, F, vattrs, _fattrs = load_ply_with_attributes(Path(obj))
+        if "n_views" in vattrs:
+            existing = np.asarray(vattrs["n_views"], dtype=np.uint8)
+        return V, F, existing
+    if hasattr(obj, "vertices") and hasattr(obj, "faces"):
+        V = np.asarray(obj.vertices, dtype=np.float64)
+        F = np.asarray(obj.faces, dtype=np.int64)
+        try:
+            attrs = getattr(obj, "vertex_attributes", {}) or {}
+            if "n_views" in attrs:
+                existing = np.asarray(attrs["n_views"], dtype=np.uint8)
+        except Exception:
+            pass
+        # raw ply metadata fallback
+        try:
+            raw = (getattr(obj, "metadata", {}) or {}).get("_ply_raw")
+            if existing is None and raw and "vertex" in raw:
+                data = raw["vertex"]["data"]
+                if getattr(data, "dtype", None) is not None and "n_views" in data.dtype.names:
+                    existing = np.asarray(data["n_views"], dtype=np.uint8)
+        except Exception:
+            pass
+        return V, F, existing
+    raise TypeError("compute_visibility requires a mesh, a path, or V/F arrays")
+
+
+def compute_visibility(
+    mesh_or_V=None,
+    F=None,
+    colmap_sparse=None,
+    masks_dir=None,
+    colmap_mm_per_unit=None,
+    mm_per_unit=1.0,
+    visibility_max_incidence_deg=70.0,
+    visibility_max_views=0,
+    min_observed_views=3,
+    *,
+    mesh=None,
+    V=None,
+    ply_path=None,
+    sidecar_mm_per_unit=None,
+    existing_n_views=None,
+    vertex_normals=None,
+    **kwargs,
+):
+    """Compute per-vertex unoccluded in-mask view counts and out-of-mask fraction.
+
+    Reuses existing vertex_attributes['n_views'] when present.  Otherwise, when
+    colmap_sparse and masks_dir are supplied, loads cameras/poses (TXT or BIN),
+    scales the mesh explicitly into the COLMAP frame (mm_per_unit /
+    colmap_mm_per_unit) and ray-tests occlusion against the supplied masks.
+
+    Returns a dict with n_views (uint8, saturated at 255), out_of_mask_frac (float64),
+    source ('existing', 'colmap' or 'none') and bookkeeping fields.
+    """
+    existing = existing_n_views
+    src_obj = mesh if mesh is not None else (ply_path if ply_path is not None else mesh_or_V)
+    if src_obj is None and V is None:
+        raise ValueError("compute_visibility needs a mesh, V/F arrays, or a PLY path")
+    if hasattr(src_obj, "vertices") or isinstance(src_obj, (str, Path)):
+        Vv, Ff, ex = _mesh_arrays_from_any(src_obj)
+        if V is not None:
+            Vv = np.asarray(V, dtype=np.float64)
+        if F is not None:
+            Ff = np.asarray(F, dtype=np.int64)
+        if existing is None:
+            existing = ex
+    else:
+        Vv = np.asarray(src_obj if V is None else V, dtype=np.float64).reshape((-1, 3))
+        if F is None:
+            raise ValueError("compute_visibility needs faces F with vertices")
+        Ff = np.asarray(F, dtype=np.int64).reshape((-1, 3))
+
+    if existing is not None:
+        nv = np.asarray(existing).ravel().astype(np.int64)
+        if len(nv) != len(Vv):
+            raise ValueError("existing n_views count %d != vertex count %d" % (len(nv), len(Vv)))
+        nv = np.clip(nv, 0, 255).astype(np.uint8)
+        return {
+            "n_views": nv,
+            "out_of_mask_frac": np.zeros(len(Vv), dtype=np.float64),
+            "has_out_of_mask": False,
+            "source": "existing",
+            "median_n_views": float(np.median(nv)) if len(nv) else 0.0,
+            "n_views_used": int(len(nv)),
+        }
+
+    if not colmap_sparse or not masks_dir:
+        return {
+            "n_views": None,
+            "out_of_mask_frac": None,
+            "has_out_of_mask": False,
+            "source": "none",
+            "median_n_views": None,
+        }
+
+    # Explicit frame conversion: mesh units -> mm -> COLMAP units.
+    if colmap_mm_per_unit is None:
+        if sidecar_mm_per_unit is not None:
+            colmap_mm_per_unit = float(sidecar_mm_per_unit)
+            colmap_source = "sidecar"
+        else:
+            colmap_mm_per_unit = float(mm_per_unit)
+            colmap_source = "same-as-mm-per-unit"
+    else:
+        colmap_mm_per_unit = float(colmap_mm_per_unit)
+        colmap_source = "cli"
+    if not np.isfinite(colmap_mm_per_unit) or colmap_mm_per_unit <= 0:
+        raise ValueError("colmap mm_per_unit must be finite and positive")
+    if not np.isfinite(float(mm_per_unit)) or float(mm_per_unit) <= 0:
+        raise ValueError("mm_per_unit must be finite and positive")
+    scale_to_colmap = float(mm_per_unit) / float(colmap_mm_per_unit)
+    Vc = np.asarray(Vv, dtype=np.float64) * scale_to_colmap
+    Fc = np.asarray(Ff, dtype=np.int64)
+
+    model_dir, fmt, cams, images = load_colmap_model(colmap_sparse)
+    mask_idx = _mask_index(masks_dir)
+
+    images = sorted(images, key=lambda d: d["name"])
+    if visibility_max_views and int(visibility_max_views) > 0 and int(visibility_max_views) < len(images):
+        k = int(visibility_max_views)
+        sel = np.linspace(0, len(images) - 1, k).round().astype(int)
+        images = [images[int(i)] for i in sorted(set(sel))]
+
+    if vertex_normals is None:
+        normals = compute_vertex_normals(Vc, Fc)
+    else:
+        normals = np.asarray(vertex_normals, dtype=np.float64)
+    normals = normals / np.maximum(np.linalg.norm(normals, axis=1, keepdims=True), 1e-15)
+
+    n_v = len(Vc)
+    n_views = np.zeros(n_v, dtype=np.int64)
+    out_count = np.zeros(n_v, dtype=np.int64)
+    visible_geom = np.zeros(n_v, dtype=np.int64)
+
+    # Ray-mesh intersector for occlusion. Build lazily; uses triangles in COLMAP frame.
+    import trimesh
+    try:
+        ray_mesh = trimesh.Trimesh(vertices=Vc, faces=Fc, process=False)
+        intersector = trimesh.ray.ray_triangle.RayMeshIntersector(ray_mesh)
+    except Exception:
+        intersector = None
+
+    cos_inc = math.cos(math.radians(float(visibility_max_incidence_deg)))
+
+    masks_cache = {}
+    for img in images:
+        cam = cams.get(img["camera_id"])
+        if cam is None:
+            continue
+        mp = _resolve_mask(mask_idx, img["name"])
+        key = str(mp)
+        if key not in masks_cache:
+            masks_cache[key] = _read_mask_gray(mp)
+        mask = masks_cache[key]
+        H, W = int(cam["height"]), int(cam["width"])
+        if mask.shape[0] != H or mask.shape[1] != W:
+            raise ValueError(
+                "mask %s has shape %r but camera %d is %dx%d"
+                % (mp, mask.shape, cam["camera_id"], W, H)
+            )
+        R = img["R"]
+        C = img["C"]
+        pc = (Vc - C) @ R.T  # camera coordinates, z forward
+        z = pc[:, 2]
+        front = z > 1e-9
+        view = C[None, :] - Vc
+        vnorm = np.linalg.norm(view, axis=1, keepdims=True)
+        view_u = view / np.maximum(vnorm, 1e-15)
+        incid = np.einsum("ij,ij->i", normals, view_u)
+        cand = front & (incid >= cos_inc)
+        if not np.any(cand):
+            continue
+        K = cam["K"]
+        fx, fy = K[0, 0], K[1, 1]
+        cx, cy = K[0, 2], K[1, 2]
+        u = fx * (pc[:, 0] / np.where(front, z, 1.0)) + cx
+        v = fy * (pc[:, 1] / np.where(front, z, 1.0)) + cy
+        ui = np.rint(u).astype(np.int64)
+        vi = np.rint(v).astype(np.int64)
+        inb = cand & (ui >= 0) & (ui < W) & (vi >= 0) & (vi < H)
+        idxs = np.nonzero(inb)[0]
+        if len(idxs) == 0:
+            continue
+        # Occlusion ray test: from camera to vertex, visible if nothing blocks before vertex.
+        visible = np.ones(len(idxs), dtype=bool)
+        if intersector is not None:
+            origins = np.repeat(C[None, :], len(idxs), axis=0)
+            dirs = Vc[idxs] - C[None, :]
+            dist = np.linalg.norm(dirs, axis=1)
+            dirs = dirs / np.maximum(dist[:, None], 1e-15)
+            try:
+                res = intersector.intersects_location(origins, dirs, multiple_hits=False)
+            except TypeError:
+                res = intersector.intersects_location(origins, dirs)
+            except Exception:
+                res = None
+            if res is not None:
+                locs = np.asarray(res[0], dtype=np.float64)
+                if locs.ndim == 2 and len(locs):
+                    # intersects_location with multiple_hits=False returns locations
+                    # and the ray indices of those hits.
+                    idx_ray = np.asarray(res[1], dtype=np.int64) if len(res) > 1 else np.arange(len(locs))
+                    # If multiple hits per ray were returned, choose nearest.
+                    t_hit = np.einsum("ij,ij->i", locs - C[None, :], dirs[idx_ray])
+                    eps = 1e-4 * np.maximum(dist, 1.0) + 1e-6
+                    occluded = np.zeros(len(idxs), dtype=bool)
+                    for r_i, th in zip(idx_ray, t_hit):
+                        if 0 <= r_i < len(idxs) and th < dist[r_i] - eps[r_i]:
+                            occluded[r_i] = True
+                    visible = ~occluded
+        # Apply mask lookup.
+        vis_idx = idxs[visible]
+        if len(vis_idx):
+            in_mask_vals = mask[vi[vis_idx], ui[vis_idx]] > 127
+            visible_geom[vis_idx] += 1
+            in_count = in_mask_vals.astype(np.int64)
+            n_views[vis_idx] += in_count
+            out_count[vis_idx] += (1 - in_count)
+
+    median_n = float(np.median(n_views)) if n_v else 0.0
+    if float(min_observed_views) > 0 and median_n < float(min_observed_views):
+        raise RuntimeError(
+            "visibility sanity floor failed: median n_views %.3f < min_observed_views %s "
+            "(%d images, %d cameras, model %s)"
+            % (median_n, min_observed_views, len(images), len(cams), model_dir)
+        )
+    frac = np.zeros(n_v, dtype=np.float64)
+    nz = visible_geom > 0
+    frac[nz] = out_count[nz] / np.maximum(visible_geom[nz], 1)
+    n_views_u8 = np.clip(n_views, 0, 255).astype(np.uint8)
+    return {
+        "n_views": n_views_u8,
+        "out_of_mask_frac": frac,
+        "has_out_of_mask": True,
+        "source": "colmap",
+        "median_n_views": median_n,
+        "n_views_used": int(len(n_views_u8)),
+        "colmap_mm_per_unit": float(colmap_mm_per_unit),
+        "colmap_mm_per_unit_source": colmap_source,
+        "scale_to_colmap": float(scale_to_colmap),
+        "model_dir": str(model_dir),
+        "model_format": fmt,
+        "n_images": len(images),
+    }
+
+
+# --------------------------------------------------------------------------------------
+# Stub detection
+# --------------------------------------------------------------------------------------
+
+def _reference_frame_for_region(V, normals, tree, region_set, vertex_normals):
+    """Fit an outer reference surface (quadric in the seed-average-normal frame)."""
+    seed_idx = sorted(region_set)
+    center = V[seed_idx].mean(axis=0)
+    avg_n = normals[seed_idx].mean(axis=0)
+    if np.linalg.norm(avg_n) < 1e-9:
+        avg_n = np.array([0.0, 0.0, 1.0])
+    e1, e2, n = _frame_from_normal(avg_n)
+    # Annulus points around the seed region: vertices 6-12 mm from its centroid.
+    nbrs = tree.query_ball_point(center, 12.0)
+    if len(nbrs) < 12:
+        nbrs = tree.query_ball_point(center, 20.0)
+    sel = np.asarray(nbrs, dtype=np.int64)
+    if len(sel):
+        d = np.linalg.norm(V[sel] - center, axis=1)
+        ann = sel[d >= 4.0]
+        if len(ann) >= 6:
+            sel = ann
+    if len(sel) < 6:
+        return None
+    P = V[sel] - center
+    u = P @ e1
+    v = P @ e2
+    w = P @ n
+    coef, rms, ninl, ntot = _robust_quadric_fit(u, v, w, threshold=0.35)
+    if coef is None:
+        return None
+    return {"origin": center, "e1": e1, "e2": e2, "n": n, "coef": coef,
+            "rms": rms, "inlier_frac": float(ninl) / max(1, ntot), "n_points": ntot}
+
+
+def _height_above_reference(V, ref):
+    P = V - ref["origin"]
+    u = P @ ref["e1"]
+    v = P @ ref["e2"]
+    w = P @ ref["n"]
+    pred = _quadric_predict(ref["coef"], u, v)
+    return w - pred
+
+
+def _region_face_positions(F, region_set):
+    region_set = set(int(v) for v in region_set)
+    out = []
+    for fi, tri in enumerate(F):
+        if int(tri[0]) in region_set or int(tri[1]) in region_set or int(tri[2]) in region_set:
+            out.append(fi)
+    return out
+
+
+def _grow_region(V, ref, seed, adj, max_growth_vertices, collar_mm=0.5):
+    """Expand outward by collar_mm / mesh adjacency while height above ref >= 0.3 mm."""
+    h = _height_above_reference(V, ref)
+    region = set(int(v) for v in seed)
+    limit = max(int(max_growth_vertices), len(region) + 1)
+    # Collar expansion: include every vertex within stub_collar_mm of the current
+    # region whose height still stands >= 0.3 mm above the outer reference.
+    if float(collar_mm) > 0.0 and region:
+        tree = cKDTree(V)
+        seeds_now = sorted(region)
+        for v in seeds_now:
+            for w in tree.query_ball_point(V[v], float(collar_mm)):
+                w = int(w)
+                if w not in region and h[w] >= 0.3:
+                    region.add(w)
+        if len(region) > limit:
+            region = set(sorted(region)[:limit])
+    q = deque(sorted(region))
+    while q:
+        v = q.popleft()
+        for w in adj[v]:
+            if w not in region and h[w] >= 0.3:
+                region.add(w)
+                if len(region) > limit:
+                    return region, h
+                q.append(w)
+    return region, h
+
+
+def _concave_collar_components(V, F, fold_angles, concave_dihedral_deg, max_perimeter, max_area_frac):
+    F = np.asarray(F, dtype=np.int64)
+    nf = len(F)
+    fn = _face_normals(V, F)
+    cent = V[F].mean(axis=1)
+    areas = face_areas(V, F)
+    total_area = float(areas.sum()) if len(areas) else 0.0
+    edge_faces = defaultdict(list)
+    for fi, tri in enumerate(F):
+        a, b, c = int(tri[0]), int(tri[1]), int(tri[2])
+        for u, v in ((a, b), (b, c), (c, a)):
+            key = (u, v) if u < v else (v, u)
+            edge_faces[key].append(fi)
+    collar_keys = set()
+    for key, fl in edge_faces.items():
+        if len(fl) != 2:
+            continue
+        f1, f2 = fl
+        d = float(np.dot(fn[f1], fn[f2]))
+        ang = math.degrees(math.acos(max(-1.0, min(1.0, d))))
+        if ang < float(concave_dihedral_deg):
+            continue
+        # Concave when the neighbouring face centre lies on the outward side of face 1's plane.
+        dot = float(np.dot(fn[f1], cent[f2] - cent[f1]))
+        if dot > 0.0:
+            collar_keys.add(key)
+    if not collar_keys:
+        return []
+    comps = connected_components_faces(np.ones(nf, dtype=bool), F, adj_edges_blocked=collar_keys)
+    # Build mapping from face index to component for boundary analysis.
+    if len(comps) <= 1:
+        return []
+    # The largest component is the sherd body; smaller components touching a collar edge
+    # are candidate stubs.
+    comp_info = []
+    for comp in comps:
+        area = float(areas[comp].sum()) if comp else 0.0
+        comp_set = set(comp)
+        collar_len = 0.0
+        for key in collar_keys:
+            fl = edge_faces.get(key, [])
+            if any(f in comp_set for f in fl) and any(f not in comp_set for f in fl):
+                u, v = key
+                collar_len += float(np.linalg.norm(V[u] - V[v]))
+        comp_info.append((comp, area, collar_len))
+    # Do not treat the largest area component as a stub.
+    max_area_comp = max(range(len(comp_info)), key=lambda k: comp_info[k][1]) if comp_info else -1
+    seeds = []
+    for k, (comp, area, collar_len) in enumerate(comp_info):
+        if k == max_area_comp:
+            continue
+        if area <= 0:
+            continue
+        if total_area > 0 and area / total_area > float(max_area_frac) * 1.5:
+            continue
+        if collar_len > float(max_perimeter):
+            continue
+        verts = set()
+        for fi in comp:
+            verts.update(int(x) for x in F[fi])
+        if verts:
+            seeds.append({"seed": "concave-collar", "vertices": verts, "collar_len_mm": collar_len})
+    return seeds
+
+
+def detect_stubs(
+    V,
+    F,
+    *,
+    vertex_normals=None,
+    vertex_fold_deg=None,
+    n_views=None,
+    out_of_mask_frac=None,
+    has_out_of_mask=None,
+    mm_per_unit=1.0,
+    visibility_out_of_mask_frac=0.5,
+    stub_concave_dihedral_deg=25.0,
+    stub_min_height_mm=1.5,
+    stub_min_vertices=15,
+    stub_max_area_frac=0.15,
+    stub_collar_mm=0.5,
+    large_span_mm=8.0,
+    max_hole_perimeter_mm=150.0,
+    min_observed_views=3,
+    **kwargs,
+):
+    """Detect protruding clamp stubs (visibility + geometry seeds) and return excised faces."""
+    annulus_cache = kwargs.get("annulus_cache") if isinstance(kwargs, dict) else None
+    V = np.asarray(V, dtype=np.float64).reshape((-1, 3))
+    F = np.asarray(F, dtype=np.int64).reshape((-1, 3))
+    nv, nf = len(V), len(F)
+    result = {
+        "face_mask": np.zeros(nf, dtype=bool),
+        "vertices_mask": np.zeros(nv, dtype=bool),
+        "stubs": [],
+    }
+    if nf == 0 or nv == 0:
+        return result
+    normals = np.asarray(vertex_normals, dtype=np.float64) if vertex_normals is not None else compute_vertex_normals(V, F)
+    if vertex_fold_deg is None:
+        fold = compute_vertex_fold_deg(V, F)
+    else:
+        fold = np.asarray(vertex_fold_deg, dtype=np.float64)
+    adj = vertex_adjacency_arrays(V, F)
+    areas = face_areas(V, F)
+    total_area = float(areas.sum()) if len(areas) else 0.0
+    tree = cKDTree(V)
+    if nv > 4000:
+        _rng = np.random.default_rng(20261219)
+        _ridx = np.sort(_rng.choice(nv, size=3000, replace=False))
+        _ref_V = V[_ridx]
+        _ref_normals = normals[_ridx]
+        _ref_tree = cKDTree(_ref_V)
+    else:
+        _ref_V = V
+        _ref_normals = normals
+        _ref_tree = tree
+    seeds = []
+
+    # 1. Visibility seeds.
+    if out_of_mask_frac is not None and bool(has_out_of_mask if has_out_of_mask is not None else True):
+        om = np.asarray(out_of_mask_frac, dtype=np.float64)
+        if len(om) == nv:
+            cand = set(int(i) for i in np.nonzero(om >= float(visibility_out_of_mask_frac))[0])
+            for comp in connected_components_vertices(cand, adj):
+                seeds.append({"seed": "visibility", "vertices": set(comp), "visibility_seeded": True})
+
+    # 2. Concave-collar seeds.
+    seeds.extend(
+        _concave_collar_components(
+            V, F, fold, stub_concave_dihedral_deg, max_hole_perimeter_mm, stub_max_area_frac
+        )
+    )
+
+    # 3. Smooth-base protrusions on non-fold vertices (referenced vertices only,
+    # away from sharp folds and open-hole boundaries where the annulus is truncated).
+    referenced = np.zeros(nv, dtype=bool)
+    if nf:
+        referenced[np.unique(F.ravel())] = True
+    _e_cnt = defaultdict(int)
+    for _tri in F:
+        _a, _b, _c = (int(_tri[0]), int(_tri[1]), int(_tri[2]))
+        for _u, _v in ((_a, _b), (_b, _c), (_c, _a)):
+            _e_cnt[(_u, _v) if _u < _v else (_v, _u)] += 1
+    _bverts = set()
+    for (_u, _v), _cnt in _e_cnt.items():
+        if _cnt == 1:
+            _bverts.add(_u); _bverts.add(_v)
+    if _bverts:
+        d_b, _ = cKDTree(V[np.asarray(sorted(_bverts), dtype=np.int64)]).query(V, k=1)
+        near_boundary_s = d_b <= 12.0
+    else:
+        near_boundary_s = np.zeros(nv, dtype=bool)
+    nonfold = [int(i) for i in range(nv)
+               if fold[i] <= 35.0 and referenced[i] and not near_boundary_s[i]]
+    radius_rows = {}
+    pre_candidates = []
+    if nonfold:
+        # Non-robust annulus heights for all non-fold vertices is the cheap screen.
+        for i in nonfold:
+            if annulus_cache is not None and int(i) in annulus_cache:
+                r = annulus_cache[int(i)]
+            else:
+                r = annulus_quadric_for_vertex(V, normals, tree, i, 6.0, 12.0, robust=False,
+                                               ref_tree=_ref_tree, ref_V=_ref_V, ref_normals=_ref_normals)
+                if annulus_cache is not None:
+                    annulus_cache[int(i)] = r
+            if r is not None:
+                radius_rows[i] = r
+        screen_thr = max(0.25, 0.25 * float(stub_min_height_mm))
+        pre_candidates = [i for i in nonfold if i in radius_rows and radius_rows[i][0] >= screen_thr]
+    robust_hits = {}
+    for i in pre_candidates:
+        r = annulus_quadric_for_vertex(V, normals, tree, i, 6.0, 12.0, robust=True)
+        if r is None:
+            continue
+        h, coef, e1, e2, n, inl_frac, rms, npts = r
+        if inl_frac < 0.85 or rms > 0.09:
+            continue
+        if h >= float(stub_min_height_mm):
+            robust_hits[i] = h
+    for comp in connected_components_vertices(set(robust_hits.keys()), adj):
+        seeds.append({"seed": "smooth-base", "vertices": set(comp), "visibility_seeded": False})
+
+    # Expand and verify candidates.
+    accepted = []
+    max_growth = max(int(stub_min_vertices) * 20, 8000)
+    for sd in seeds:
+        seed_vertices = set(sd["vertices"])
+        if not seed_vertices:
+            continue
+        ref = _reference_frame_for_region(V, normals, tree, seed_vertices, normals)
+        # A fallback plane reference if the local quadric was not usable.
+        if ref is None:
+            center = V[sorted(seed_vertices)].mean(axis=0)
+            avg_n = normals[sorted(seed_vertices)].mean(axis=0)
+            e1, e2, n = _frame_from_normal(avg_n)
+            ref = {"origin": center, "e1": e1, "e2": e2, "n": n,
+                   "coef": np.array([0, 0, 0, 0, 0, 0.0]),
+                   "rms": 0.0, "inlier_frac": 1.0, "n_points": 0}
+        region, heights_all = _grow_region(
+            V, ref, seed_vertices, adj, max_growth, collar_mm=float(stub_collar_mm)
+        )
+        if len(region) < int(stub_min_vertices):
+            continue
+        # Shape check for geometric seeds: a broad low hump is a closed-over patch,
+        # not a protruding stub.  Use the smaller lateral span of the candidate region
+        # in the reference tangent plane so a tall ridge is not rejected by its length.
+        if not bool(sd.get("visibility_seeded", False)):
+            v_reg = np.asarray(sorted(region), dtype=np.int64)
+            pts = V[v_reg] - V[v_reg].mean(axis=0)
+            e1, e2, _n = _frame_from_normal(ref["n"])
+            p1 = pts @ e1
+            p2 = pts @ e2
+            span_min = min(float(p1.max() - p1.min()), float(p2.max() - p2.min()))
+            lateral_radius = max(0.5 * span_min, 1e-6)
+            h_reg = heights_all[v_reg]
+            worst_h = float(np.max(h_reg))
+            if worst_h / lateral_radius < 0.9:
+                continue
+        face_indices = _region_face_positions(F, region)
+        if not face_indices:
+            continue
+        removed_area = float(areas[face_indices].sum())
+        area_frac = removed_area / total_area if total_area > 0 else 1.0
+        if area_frac > float(stub_max_area_frac):
+            continue
+        v_arr = np.fromiter(region, dtype=np.int64)
+        worst_height = float(np.max(heights_all[v_arr]))
+        visibility_seeded = bool(sd.get("visibility_seeded", False))
+        if not visibility_seeded and worst_height < float(stub_min_height_mm):
+            continue
+        # Check overlap with accepted stubs.
+        overlap = False
+        for acc in accepted:
+            inter = len(region & acc["vertices"])
+            if inter > 0.35 * min(len(region), len(acc["vertices"])):
+                overlap = True
+                # Prefer visibility-less geometry seed if it has a larger height; otherwise skip.
+                break
+        if overlap:
+            continue
+        protrusion = float(worst_height)
+        center = V[v_arr].mean(axis=0)
+        rec = {
+            "id": len(accepted),
+            "seed": sd["seed"],
+            "visibility_seeded": visibility_seeded,
+            "vertices": region,
+            "face_indices": face_indices,
+            "n_vertices_removed": int(len(region)),
+            "n_faces_removed": int(len(face_indices)),
+            "removed_area_mm2": float(removed_area),
+            "protrusion_extent_mm": float(protrusion),
+            "worst_height_removed_mm": float(worst_height),
+            "large": bool(protrusion > float(large_span_mm)),
+            "center_mm": [float(x) for x in center],
+            "area_frac": float(area_frac),
+        }
+        accepted.append(rec)
+        result["vertices_mask"][v_arr] = True
+        result["face_mask"][face_indices] = True
+    # Assign stable ids and store.
+    for k, rec in enumerate(accepted):
+        rec["id"] = k
+    result["stubs"] = accepted
+    return result
+
+
+# --------------------------------------------------------------------------------------
+# Closed-over clamp patches
+# --------------------------------------------------------------------------------------
+
+def detect_closed_patches(
+    V,
+    F,
+    *,
+    vertex_normals=None,
+    vertex_fold_deg=None,
+    n_views=None,
+    stub_face_mask=None,
+    min_observed_views=3,
+    closed_patch_min_vertices=10,
+    closed_patch_max_area_frac=0.20,
+    closed_patch_min_dev_mm=0.5,
+    closed_patch_rms_mult=3.5,
+    closed_patch_min_rms_mm=0.5,
+    smoothness_radius_mm=3.0,
+    stub_min_height_mm=1.5,
+    large_span_mm=8.0,
+    **kwargs,
+):
+    """Detect closed-over clamp patches (visibility-driven, or geometry fallback)."""
+    annulus_cache = kwargs.get("annulus_cache") if isinstance(kwargs, dict) else None
+    V = np.asarray(V, dtype=np.float64).reshape((-1, 3))
+    F = np.asarray(F, dtype=np.int64).reshape((-1, 3))
+    nv, nf = len(V), len(F)
+    stub_mask = np.zeros(nf, dtype=bool) if stub_face_mask is None else np.asarray(stub_face_mask, dtype=bool)
+    result = {
+        "face_mask": np.zeros(nf, dtype=bool),
+        "vertices_mask": np.zeros(nv, dtype=bool),
+        "patches": [],
+        "mode": "visibility" if n_views is not None else "geometry",
+    }
+    if nf == 0 or nv == 0:
+        return result
+    normals = np.asarray(vertex_normals, dtype=np.float64) if vertex_normals is not None else compute_vertex_normals(V, F)
+    fold = compute_vertex_fold_deg(V, F) if vertex_fold_deg is None else np.asarray(vertex_fold_deg, dtype=np.float64)
+    adj = vertex_adjacency_arrays(V, F)
+    areas = face_areas(V, F)
+    total_area = float(areas.sum()) if len(areas) else 0.0
+    tree = cKDTree(V)
+    if nv > 4000:
+        _rng = np.random.default_rng(20261219)
+        _ridx = np.sort(_rng.choice(nv, size=3000, replace=False))
+        _ref_V = V[_ridx]
+        _ref_normals = normals[_ridx]
+        _ref_tree = cKDTree(_ref_V)
+    else:
+        _ref_V = V
+        _ref_normals = normals
+        _ref_tree = tree
+
+    # Vertices touching at least one non-stub face.
+    vertex_has_nonstub = np.zeros(nv, dtype=bool)
+    keep_faces = np.nonzero(~stub_mask)[0]
+    if len(keep_faces):
+        vertices_in_keep = np.unique(F[keep_faces].ravel())
+        vertex_has_nonstub[vertices_in_keep] = True
+    # Adjacency using only non-stub faces.
+    if np.any(stub_mask):
+        adj_keep = [set() for _ in range(nv)]
+        for fi in keep_faces:
+            a, b, c = (int(x) for x in F[fi])
+            adj_keep[a].update((b, c)); adj_keep[b].update((a, c)); adj_keep[c].update((a, b))
+    else:
+        adj_keep = adj
+
+    accepted = []
+    if n_views is not None:
+        nv_arr = np.asarray(n_views).ravel()
+        low = (nv_arr < int(min_observed_views)) & vertex_has_nonstub
+        low_set = set(int(i) for i in np.nonzero(low)[0])
+        for comp in connected_components_vertices(low_set, adj_keep):
+            if len(comp) < int(closed_patch_min_vertices):
+                continue
+            comp_set = set(comp)
+            face_idx = [int(fi) for fi in keep_faces if any(int(x) in comp_set for x in F[fi])]
+            if not face_idx:
+                continue
+            area = float(areas[face_idx].sum())
+            area_frac = area / total_area if total_area > 0 else 1.0
+            if area_frac > float(closed_patch_max_area_frac):
+                continue
+            center = V[np.asarray(comp, dtype=np.int64)].mean(axis=0)
+            ext = float(np.max(np.linalg.norm(V[np.asarray(comp, dtype=np.int64)] - center, axis=1)))
+            rec = {
+                "id": len(accepted),
+                "seed": "visibility",
+                "vertices": comp_set,
+                "face_indices": face_idx,
+                "n_vertices_removed": int(len(comp_set)),
+                "n_faces_removed": int(len(face_idx)),
+                "removed_area_mm2": area,
+                "center_mm": [float(x) for x in center],
+                "worst_deviation_mm": 0.0,
+                "protrusion_extent_mm": float(ext),
+                "large": bool(ext > float(large_span_mm)),
+                "area_frac": float(area_frac),
+            }
+            accepted.append(rec)
+        result["patches"] = accepted
+        for rec in accepted:
+            result["face_mask"][rec["face_indices"]] = True
+            result["vertices_mask"][np.fromiter(rec["vertices"], dtype=np.int64)] = True
+        return result
+
+    # Geometry-only fallback.
+    # Non-fold vertices (fold <= 35 deg).  Mixed-neighbourhood false positives near
+    # sharp break edges are avoided by both the normal-compatibility filter inside the
+    # local fits and excluding vertices within smoothness_radius of a folded vertex.
+    # A closed-over patch has no boundary loop, so vertices whose 6-12 mm annulus is
+    # truncated by an open hole/outline are not reliable geometry-fallback samples.
+    fold_vertices = np.nonzero(fold > 35.0)[0]
+    if len(fold_vertices):
+        fold_tree = cKDTree(V[fold_vertices])
+        d_fold, _ = fold_tree.query(V, k=1)
+        near_fold = d_fold <= float(smoothness_radius_mm)
+    else:
+        near_fold = np.zeros(nv, dtype=bool)
+    edge_cnt_map = defaultdict(int)
+    for tri_b in F:
+        a_b, b_b, c_b = int(tri_b[0]), int(tri_b[1]), int(tri_b[2])
+        for u_b, v_b in ((a_b, b_b), (b_b, c_b), (c_b, a_b)):
+            key_b = (u_b, v_b) if u_b < v_b else (v_b, u_b)
+            edge_cnt_map[key_b] += 1
+    boundary_verts = set()
+    for (u_b, v_b), cnt_b in edge_cnt_map.items():
+        if cnt_b == 1:
+            boundary_verts.add(u_b)
+            boundary_verts.add(v_b)
+    near_boundary = np.zeros(nv, dtype=bool)
+    if boundary_verts:
+        b_idx = np.asarray(sorted(boundary_verts), dtype=np.int64)
+        btree = cKDTree(V[b_idx])
+        d_b, _ = btree.query(V, k=1)
+        near_boundary = d_b <= 12.0
+    referenced_c = np.zeros(nv, dtype=bool)
+    if nf:
+        referenced_c[np.unique(F.ravel())] = True
+    nonfold = [int(i) for i in range(nv)
+               if fold[i] <= 35.0 and referenced_c[i] and vertex_has_nonstub[i]
+               and not near_boundary[i] and not near_fold[i]]
+
+    dev_flags = set()
+    rms_flags = set()
+    if nonfold:
+        # Local 3 mm plane-fit RMS for every non-fold vertex.
+        rms_vals = local_plane_rms(
+            V, tree, nonfold, radius=float(smoothness_radius_mm), normals=normals,
+            min_dot=0.85,
+        )
+        if rms_vals:
+            med_rms = float(np.median(list(rms_vals.values())))
+        else:
+            med_rms = 0.0
+        rms_thr = max(float(closed_patch_rms_mult) * med_rms, float(closed_patch_min_rms_mm))
+        for i, rv in rms_vals.items():
+            if rv >= rms_thr:
+                rms_flags.add(i)
+        # Local deviation from the robust 6-12 mm annulus quadric.
+        screen_thr = max(0.25, 0.5 * float(closed_patch_min_dev_mm))
+        pre = []
+        for i in nonfold:
+            if annulus_cache is not None and int(i) in annulus_cache:
+                r = annulus_cache[int(i)]
+            else:
+                r = annulus_quadric_for_vertex(V, normals, tree, i, 6.0, 12.0, robust=False,
+                                               ref_tree=_ref_tree, ref_V=_ref_V, ref_normals=_ref_normals)
+                if annulus_cache is not None:
+                    annulus_cache[int(i)] = r
+            if r is None:
+                continue
+            if abs(r[0]) >= screen_thr:
+                pre.append((i, r[0]))
+        for i, h_nr in pre:
+            r = annulus_quadric_for_vertex(V, normals, tree, i, 6.0, 12.0, robust=True)
+            if r is None:
+                continue
+            h, coef, e1, e2, n, inl_frac, rms, npts = r
+            if inl_frac < 0.85:
+                continue
+            if abs(h) >= float(closed_patch_min_dev_mm):
+                dev_flags.add(i)
+    flagged = set(dev_flags) | set(rms_flags)
+    for comp in connected_components_vertices(flagged, adj_keep):
+        if len(comp) < int(closed_patch_min_vertices):
+            continue
+        comp_set = set(comp)
+        # Verify area before/after 1-ring expansion.
+        expanded = set(comp_set)
+        for v in comp_set:
+            expanded.update(adj_keep[v])
+        # Ensure expansion stays on non-stub faces.
+        expanded = {v for v in expanded if vertex_has_nonstub[v]}
+        face_idx = [int(fi) for fi in keep_faces if any(int(x) in expanded for x in F[fi])]
+        if not face_idx:
+            continue
+        area = float(areas[face_idx].sum())
+        area_frac = area / total_area if total_area > 0 else 1.0
+        if area_frac > float(closed_patch_max_area_frac):
+            continue
+        arr = np.asarray(sorted(expanded), dtype=np.int64)
+        center = V[arr].mean(axis=0)
+        ext = float(np.max(np.linalg.norm(V[arr] - center, axis=1)))
+        rec = {
+            "id": len(accepted),
+            "seed": "geometry",
+            "vertices": expanded,
+            "face_indices": face_idx,
+            "n_vertices_removed": int(len(expanded)),
+            "n_faces_removed": int(len(face_idx)),
+            "removed_area_mm2": area,
+            "center_mm": [float(x) for x in center],
+            "worst_deviation_mm": float(closed_patch_min_dev_mm),
+            "protrusion_extent_mm": float(ext),
+            "large": bool(ext > float(large_span_mm)),
+            "area_frac": float(area_frac),
+        }
+        accepted.append(rec)
+    for k, rec in enumerate(accepted):
+        rec["id"] = k
+    result["patches"] = accepted
+    for rec in accepted:
+        result["face_mask"][rec["face_indices"]] = True
+        result["vertices_mask"][np.fromiter(rec["vertices"], dtype=np.int64)] = True
+    return result

@@ -6,9 +6,11 @@
 
 **Blocked by:** None (tickets 01 and 05 resolved)
 
-**Status:** ready-for-agent
+**Status:** in-progress
+**Working in:** chat on Thinkbook16 (2026-12-19)
+**Branch:** 03-patch-step, in /c/PR/worktrees/pottery-photogrammetry/03
+**Worker:** opencode-go/deepseek-v4.1-flash
 
-**Worker:** unassigned
 
 **Budget:** large 8
 
@@ -260,3 +262,31 @@ Synthetic meshes, mm-per-unit 1:
 ## Comments
 
 - 2026-12-19: Conservator confirmed hybrid visibility+geometry detection (pipeline camera+`masks_measure`, standalone geometric fallback) and dropping unreferenced vertices from excised stubs/patches/rim trims (surviving vertices byte-identical in relative order; 1:1 indices when zero faces removed). Added `defect_detect.py`, limits, Steps 2a–2d, Steps 9–10 updates, CLI flags, and six synthetic tests. Waiting only on ticket 05's CGAL route.
+
+- 2026-12-19 worker report (no commit/push/SSH/Slurm):
+  - Files created: `pipeline/lib/cgal_fill.py`, `pipeline/lib/defect_detect.py`,
+    `pipeline/lib/hole_patch.py`, `pipeline/bin/patch_clamp_holes.py`,
+    `pipeline/tests/test_hole_patch.py`.
+  - Files changed: `pipeline/config/pipeline_config.yaml` (`patch_clamp_holes:` with
+    `enabled: false`, `mm_per_unit: null` and all 22 limits),
+    `pipeline/bin/pipeline_main.sh` (Stage 3b after Stage 3, enabled-only, dense sparse +
+    openmvs masks when present, null mm_per_unit and exit-3 failures fail the stage).
+  - Verification:
+    `python -m unittest discover -s C:/PR/worktrees/pottery-photogrammetry/03/pipeline/tests -p test_hole_patch.py -v`
+    -> `Ran 19 tests in 103.135s` / `OK` (exit 0).
+    `bash -n pipeline/bin/pipeline_main.sh` -> exit 0.
+    `yaml.safe_load(pipeline/config/pipeline_config.yaml)` parsed `patch_clamp_holes`
+    with 24 keys (`enabled: false`, `mm_per_unit: None`).
+    `git status --short -- pipeline/bin/split_sherds.py pipeline/lib/mesh_splitter.py pipeline/requirements.txt`
+    -> empty; protected files unchanged. `git status --short -- pipeline/` shows only the
+    two modified allowed files above and the five new files under `pipeline/`.
+  - Added `test_cli_exit_3_on_non_manifold_rim` (non-manifold edge fixture) as well as
+    the inconsistent-winding failure test; detection uses full-geometry robust
+    verification fits, `stub_collar_mm` expansion, and the configured 1.5 mm
+    smooth-base height floor.
+  - Note: on local trimesh 4.6.13 extra PLY properties are exposed through
+    `mesh.metadata["_ply_raw"]` (not `vertex_attributes`); our loader reads that raw
+    structure and the suite verifies `origin`/`inferred_edge`/`n_views` as `uint8` with
+    exact counts after re-load.
+
+**End state:** ready

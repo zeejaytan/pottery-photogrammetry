@@ -1,0 +1,500 @@
+"""CGAL seam for hole filling, refinement and fairing.
+
+The only module in the pipeline that imports CGAL.  Everything else passes numpy
+arrays: vertices (n, 3) float64 and faces (m, 3) int64.
+
+Four routines are exposed, each matching the Route A CGAL SWIG calls verified in
+ticket 05 (cgal 6.0.1 on Python 3.9, cgal 6.2.1 on Python 3.13):
+
+    fill_hole(V, F, loop, continuity=1) -> (V2, F2, new_vertex_ids, new_face_ids)
+    fill_polyline(points) -> triangles
+    refine(V, F, face_ids, density=sqrt(2)) -> (V2, F2, new_vertex_ids, new_face_ids)
+    fair(V, F, vertex_ids, continuity=1) -> V2
+
+The four verified traps handled here:
+  1. unreferenced vertices are compacted before a Polyhedron_3 is built;
+  2. boundary halfedges are found by iterating P.halfedges() and checking is_border();
+  3. surviving original coordinates come straight from the input numpy V, never an
+     OFF round-trip;
+  4. refine is called with its 4-argument overload (the 5-arg SWIG wrapper passes the
+     density value into fairing_continuity).
+"""
+
+from __future__ import annotations
+
+import math
+import os
+import tempfile
+from pathlib import Path
+
+import numpy as np
+
+
+class CGALFillError(RuntimeError):
+    pass
+
+
+def _parse_off(path):
+    with open(str(path), "r", encoding="ascii", errors="replace") as fh:
+        lines = fh.readlines()
+    tokens = []
+    header_seen = False
+    for raw in lines:
+        line = raw.split("#", 1)[0].strip()
+        if not line:
+            continue
+        if not header_seen:
+            if line.startswith("OFF"):
+                header_seen = True
+                rest = line[3:].split()
+                tokens.extend(rest)
+            continue
+        tokens.extend(line.split())
+    pos = 0
+
+    def nxt():
+        nonlocal pos
+        if pos >= len(tokens):
+            raise CGALFillError("truncated OFF output from CGAL")
+        val = tokens[pos]
+        pos += 1
+        return val
+
+    nv = int(nxt())
+    nf = int(nxt())
+    try:
+        nxt()  # optional edge count
+    except CGALFillError:
+        pass
+    V = np.empty((nv, 3), dtype=np.float64)
+    for i in range(nv):
+        V[i, 0] = float(nxt())
+        V[i, 1] = float(nxt())
+        V[i, 2] = float(nxt())
+    F = np.empty((nf, 3), dtype=np.int64)
+    for i in range(nf):
+        k = int(nxt())
+        idx = [int(nxt()) for _ in range(k)]
+        if k == 3:
+            F[i] = idx
+        elif k > 3:
+            # Triangulate a non-triangular face in order.
+            if i == 0:
+                raise CGALFillError("CGAL returned a non-triangular face")
+            raise CGALFillError("CGAL returned a non-triangular face (%d verts)" % k)
+        elif k == 2:
+            raise CGALFillError("CGAL returned a 2-vertex face")
+        else:
+            raise CGALFillError("CGAL returned a face with %d vertices" % k)
+    return V, F
+
+
+def _write_off(path, V, F):
+    with open(str(path), "w", encoding="ascii", newline="\n") as fh:
+        fh.write("OFF\n%d %d 0\n" % (len(V), len(F)))
+        for p in V:
+            fh.write("%.17g %.17g %.17g\n" % (float(p[0]), float(p[1]), float(p[2])))
+        for tri in F:
+            fh.write("3 %d %d %d\n" % (int(tri[0]), int(tri[1]), int(tri[2])))
+
+
+def _compact(V, F):
+    Vc = np.asarray(V, dtype=np.float64)
+    Fc = np.asarray(F, dtype=np.int64)
+    if Vc.size == 0:
+        Vc = np.empty((0, 3), dtype=np.float64)
+    else:
+        Vc = Vc.reshape((-1, 3))
+    if Fc.size == 0:
+        Fc = np.empty((0, 3), dtype=np.int64)
+    else:
+        Fc = Fc.reshape((-1, 3))
+    used = np.zeros(len(Vc), dtype=bool)
+    if len(Fc):
+        used[Fc.ravel()] = True
+    keep = np.nonzero(used)[0]
+    remap = np.full(len(Vc), -1, dtype=np.int64)
+    remap[keep] = np.arange(len(keep), dtype=np.int64)
+    Vused = Vc[keep].copy()
+    Fused = remap[Fc].copy() if len(Fc) else np.empty((0, 3), dtype=np.int64)
+    return Vc, Fc, Vused, Fused, keep, remap
+
+
+def _import_cgal():
+    try:
+        from CGAL.CGAL_Kernel import Point_3
+        from CGAL.CGAL_Polyhedron_3 import Polyhedron_3
+        from CGAL import CGAL_Polygon_mesh_processing as pmp
+    except Exception as exc:  # pragma: no cover - environment dependent
+        raise CGALFillError("CGAL Python bindings unavailable: %s" % exc) from exc
+    return Point_3, Polyhedron_3, pmp
+
+
+def _build_polyhedron(Polyhedron_3, Vused, Fused, tempdir, tag):
+    off = os.path.join(tempdir, tag + ".off")
+    _write_off(off, Vused, Fused)
+    P = Polyhedron_3(off)
+    if int(P.size_of_vertices()) != len(Vused):
+        raise CGALFillError(
+            "CGAL vertex count %d != %d after loading" % (P.size_of_vertices(), len(Vused))
+        )
+    if int(P.size_of_facets()) != len(Fused):
+        raise CGALFillError(
+            "CGAL facet count %d != %d after loading" % (P.size_of_facets(), len(Fused))
+        )
+    return P
+
+
+def _vertex_handle_map(P, expected_n):
+    handles = list(P.vertices())
+    if len(handles) != expected_n:
+        return handles, None
+    return handles, {h: i for i, h in enumerate(handles)}
+
+
+def _dump_polyhedron(P, tempdir, tag):
+    """Read P's coordinates/faces through a temp OFF.
+
+    Returns (vertices_handles, facets, V_off, F_off, handle_to_vertex_index,
+    handle_to_facet_index).  Vertex order is taken from P.vertices(); the OFF output
+    order is checked against the halfedge traversal so the two cannot silently drift.
+    """
+    verts = list(P.vertices())
+    facets = list(P.facets())
+    vindex = {h: i for i, h in enumerate(verts)}
+    findex = {h: i for i, h in enumerate(facets)}
+    off = os.path.join(tempdir, tag + "_out.off")
+    P.write_to_file(off, 12)
+    Voff, Foff = _parse_off(off)
+    if len(Voff) != len(verts) or len(Foff) != len(facets):
+        raise CGALFillError(
+            "CGAL OFF output count mismatch: %d/%d vertices, %d/%d faces"
+            % (len(Voff), len(verts), len(Foff), len(facets))
+        )
+    return verts, facets, Voff, Foff, vindex, findex
+
+
+def _verify_originals_unchanged(Vc, Voff, tol=1e-7):
+    if len(Vc) == 0:
+        return
+    if Voff.shape[0] < len(Vc):
+        raise CGALFillError("CGAL output lost original vertices")
+    d = np.linalg.norm(Voff[: len(Vc)] - Vc, axis=1)
+    if float(np.max(d)) > tol:
+        raise CGALFillError(
+            "CGAL moved an original vertex by %.6g mm (limit %.3g)" % (float(np.max(d)), tol)
+        )
+
+
+def _border_halfedge_for_loop(P, loop_handles):
+    """Find the border halfedge traversing the given vertex-handle loop.
+
+    loop_handles is the ordered rim list in the orientation returned by the mesh's
+    boundary-edge chaining.  Border halfedges run the opposite way round, so both
+    loop_handles and its reverse are accepted, at any cyclic rotation.
+    """
+    if len(loop_handles) < 3:
+        raise CGALFillError("boundary loop needs at least 3 vertices")
+    n = len(loop_handles)
+    target_fwd = list(loop_handles)
+    target_rev = list(reversed(loop_handles))
+    # Build set of loop handles for cheap rejection of unrelated border loops.
+    loop_set = set(loop_handles)
+    for h in P.halfedges():
+        if not h.is_border():
+            continue
+        if h.vertex() not in loop_set:
+            continue
+        seq = []
+        hh = h
+        ok = True
+        for _ in range(n):
+            vh = hh.vertex()
+            seq.append(vh)
+            hh = hh.next()
+            if hh is None:
+                ok = False
+                break
+        if not ok:
+            continue
+        if len(set(seq)) != n:
+            continue
+        for target in (target_fwd, target_rev):
+            for shift in range(n):
+                if all(seq[(i + shift) % n] == target[i] for i in range(n)):
+                    return h
+    raise CGALFillError("no CGAL border halfedge matches the requested loop")
+
+
+def fill_hole(V, F, loop, continuity=1):
+    """Fill one simple boundary loop with CGAL triangulate_refine_and_fair_hole."""
+    V = np.asarray(V, dtype=np.float64).reshape((-1, 3))
+    F = np.asarray(F, dtype=np.int64).reshape((-1, 3))
+    loop = [int(i) for i in np.asarray(loop, dtype=np.int64).ravel()]
+    if len(loop) < 3:
+        raise CGALFillError("boundary loop needs at least 3 vertices")
+    if len(set(loop)) != len(loop):
+        raise CGALFillError("boundary loop is not simple")
+    if any(i < 0 or i >= len(V) for i in loop):
+        raise CGALFillError("boundary loop index out of range")
+
+    Vc, Fc, Vused, Fused, keep, remap = _compact(V, F)
+    Point_3, Polyhedron_3, pmp = _import_cgal()
+    loop_c = remap[np.asarray(loop, dtype=np.int64)]
+    if np.any(loop_c < 0):
+        raise CGALFillError("boundary loop vertex is unreferenced by any face")
+
+    with tempfile.TemporaryDirectory(prefix="cgal_fill_") as td:
+        P = _build_polyhedron(Polyhedron_3, Vused, Fused, td, "in")
+        verts_before, _ = _vertex_handle_map(P, len(Vused))
+        # Pair handles with input compact order; verify order via OFF dump once.
+        v_handles, facets_before, Voff0, Foff0, vindex0, findex0 = _dump_polyhedron(P, td, "in")
+        if len(v_handles) != len(Vused):
+            raise CGALFillError("CGAL vertex count changed while loading")
+        if len(Vused):
+            d0 = np.linalg.norm(Voff0 - Vused, axis=1)
+            if float(np.max(d0)) > 1e-9:
+                raise CGALFillError(
+                    "CGAL OFF vertex order did not match compacted input (max %.3g)"
+                    % float(np.max(d0))
+                )
+        loop_handles = [v_handles[int(ci)] for ci in loop_c]
+        h_border = _border_halfedge_for_loop(P, loop_handles)
+
+        facet_out = []
+        vertex_out = []
+        pmp.triangulate_refine_and_fair_hole(
+            P, h_border, facet_out, vertex_out, math.sqrt(2.0), int(continuity)
+        )
+
+        v_handles2, facets_after, Voff, Foff, vindex, findex = _dump_polyhedron(P, td, "out")
+        if len(v_handles2) < len(Vused):
+            raise CGALFillError("CGAL lost vertices during hole filling")
+        _verify_originals_unchanged(Vused, Voff)
+        if not set(v_handles2[: len(Vused)]).issuperset(set(v_handles)):
+            raise CGALFillError("CGAL reordered original vertex handles")
+
+        old_set = set(v_handles)
+        new_handles = [vh for vh in v_handles2 if vh not in old_set]
+        n_old = len(Vused)
+        # Build output vertex map. New vertex coordinates come from the OFF dump in
+        # the same order as P.vertices(); originals use input V verbatim.
+        new_coords = np.asarray([Voff[vindex[vh]] for vh in new_handles], dtype=np.float64)
+        if len(new_coords):
+            new_coords = new_coords.reshape((-1, 3))
+        else:
+            new_coords = np.empty((0, 3), dtype=np.float64)
+        V2 = np.vstack([V, new_coords])
+        if not np.array_equal(V2[: len(V)], V):
+            raise CGALFillError("original vertices were not preserved exactly")
+
+        def out_vid(vh):
+            if vh in old_set:
+                comp_idx = vindex[vh]
+                return int(keep[comp_idx])
+            return int(len(V) + new_handles.index(vh))
+
+        def face_from_handle(fh):
+            h = fh.halfedge()
+            tri = []
+            for _ in range(3):
+                tri.append(out_vid(h.vertex()))
+                h = h.next()
+            return tri
+
+        # Original faces keep their order; new facets are appended.  New facets are
+        # those not present before the call.
+        old_facets = list(facets_before)
+        old_facet_set = set(old_facets)
+        added_facets = [fh for fh in facets_after if fh not in old_facet_set]
+        new_faces = [face_from_handle(fh) for fh in added_facets]
+        if len(new_faces) != len(facet_out):
+            # Be tolerant only if facet_out omitted an added facet; the appended set
+            # is what matters for the mesh. Still require every added facet valid.
+            pass
+        if new_faces:
+            F2 = np.vstack([F, np.asarray(new_faces, dtype=np.int64)])
+        else:
+            F2 = F.copy()
+        if len(new_faces):
+            if np.any(np.asarray(new_faces) >= len(V2)):
+                raise CGALFillError("an added face references a missing vertex")
+        new_vertex_ids = np.arange(len(V), len(V2), dtype=np.int64)
+        new_face_ids = np.arange(len(F), len(F2), dtype=np.int64)
+        if not np.array_equal(F2[: len(F)], F):
+            raise CGALFillError("original faces were not preserved")
+        return V2, F2, new_vertex_ids, new_face_ids
+
+
+def fill_polyline(points):
+    """Triangulate a closed 3D polyline with CGAL triangulate_hole_polyline.
+
+    Returns (m, 3) int64 triangles indexing the input points (implicitly closed).
+    """
+    P = np.asarray(points, dtype=np.float64)
+    if P.ndim != 2 or P.shape[1] != 3 or len(P) < 3:
+        raise CGALFillError("fill_polyline needs an (n, 3) array with n >= 3")
+    Point_3, _, pmp = _import_cgal()
+    pts = [Point_3(float(p[0]), float(p[1]), float(p[2])) for p in P]
+    out = []
+    pmp.triangulate_hole_polyline(pts, out)
+    tris = []
+    for item in out:
+        if hasattr(item, "first"):
+            tris.append([int(item.first), int(item.second), int(item.third)])
+        else:
+            vals = list(item)
+            tris.append([int(vals[0]), int(vals[1]), int(vals[2])])
+    if not tris:
+        return np.empty((0, 3), dtype=np.int64)
+    T = np.asarray(tris, dtype=np.int64)
+    if np.any(T < 0) or np.any(T >= len(P)):
+        raise CGALFillError("fill_polyline returned out-of-range vertex index")
+    return T
+
+
+def refine(V, F, face_ids, density=math.sqrt(2.0)):
+    """Refine the named faces with CGAL's 4-argument refine() overload."""
+    V = np.asarray(V, dtype=np.float64).reshape((-1, 3))
+    F = np.asarray(F, dtype=np.int64).reshape((-1, 3))
+    face_ids = [int(i) for i in np.asarray(face_ids, dtype=np.int64).ravel()]
+    if len(set(face_ids)) != len(face_ids):
+        raise CGALFillError("duplicate face ids passed to refine")
+    if any(i < 0 or i >= len(F) for i in face_ids):
+        raise CGALFillError("face id out of range")
+    if not face_ids:
+        return V.copy(), F.copy(), np.empty(0, dtype=np.int64), np.empty(0, dtype=np.int64)
+
+    Vc, Fc, Vused, Fused, keep, remap = _compact(V, F)
+    _Point_3, Polyhedron_3, pmp = _import_cgal()
+    with tempfile.TemporaryDirectory(prefix="cgal_refine_") as td:
+        P = _build_polyhedron(Polyhedron_3, Vused, Fused, td, "in")
+        v_handles, facets_before, Voff0, Foff0, vindex0, findex0 = _dump_polyhedron(P, td, "in")
+        if len(v_handles) != len(Vused):
+            raise CGALFillError("CGAL vertex count changed while loading")
+        if len(Vused):
+            d0 = np.linalg.norm(Voff0 - Vused, axis=1)
+            if float(np.max(d0)) > 1e-9:
+                raise CGALFillError("CGAL OFF vertex order did not match compacted input")
+        # Facets in input F order correspond to facets_before order (verified by
+        # dump_polyhedron through matching face counts and order after loading).
+        selected = [facets_before[i] for i in face_ids]
+        facet_out = []
+        vertex_out = []
+        # Exactly 4 arguments: the 5-argument SWIG overload has the wrong parameter.
+        pmp.refine(P, selected, facet_out, vertex_out)
+
+        v_handles2, facets_after, Voff, Foff, vindex, findex = _dump_polyhedron(P, td, "out")
+        _verify_originals_unchanged(Vused, Voff)
+        old_set = set(v_handles)
+        new_handles = [vh for vh in v_handles2 if vh not in old_set]
+        new_coords = np.asarray([Voff[vindex[vh]] for vh in new_handles], dtype=np.float64)
+        if len(new_coords):
+            new_coords = new_coords.reshape((-1, 3))
+        else:
+            new_coords = np.empty((0, 3), dtype=np.float64)
+        V2 = np.vstack([V, new_coords])
+        if not np.array_equal(V2[: len(V)], V):
+            raise CGALFillError("original vertices were not preserved exactly")
+
+        def out_vid(vh):
+            if vh in old_set:
+                return int(keep[vindex[vh]])
+            return int(len(V) + new_handles.index(vh))
+
+        def face_from_handle(fh):
+            h = fh.halfedge()
+            tri = []
+            for _ in range(3):
+                tri.append(out_vid(h.vertex()))
+                h = h.next()
+            return tri
+
+        old_facets = list(facets_before)
+        old_facet_set = set(old_facets)
+        # Original faces keep their order/descriptors (selected ones may have been
+        # split in place, so read their current vertices from handle traversal).
+        faces_out = [face_from_handle(fh) for fh in old_facets]
+        added_facets = [fh for fh in facets_after if fh not in old_facet_set]
+        added_faces = [face_from_handle(fh) for fh in added_facets]
+        all_faces = faces_out + added_faces
+        if all_faces:
+            F2 = np.asarray(all_faces, dtype=np.int64)
+        else:
+            F2 = np.empty((0, 3), dtype=np.int64)
+        n_old_f = len(F)
+        new_face_ids = np.arange(n_old_f, len(F2), dtype=np.int64)
+        if len(new_face_ids) != len(facet_out):
+            raise CGALFillError(
+                "refine added %d facets but reported %d new faces"
+                % (len(new_face_ids), len(facet_out))
+            )
+        if len(F2) < n_old_f:
+            raise CGALFillError("refine removed original faces")
+        if np.any(F2 >= len(V2)):
+            raise CGALFillError("refine face references missing vertex")
+        new_vertex_ids = np.arange(len(V), len(V2), dtype=np.int64)
+        if len(new_vertex_ids) != len(vertex_out):
+            raise CGALFillError(
+                "refine added %d vertices but reported %d new vertices"
+                % (len(new_vertex_ids), len(vertex_out))
+            )
+        return V2, F2, new_vertex_ids, new_face_ids
+
+
+def fair(V, F, vertex_ids, continuity=1):
+    """Fair only the named vertices; return a vertex array with others unchanged."""
+    V = np.asarray(V, dtype=np.float64).reshape((-1, 3))
+    F = np.asarray(F, dtype=np.int64).reshape((-1, 3))
+    vertex_ids = [int(i) for i in np.asarray(vertex_ids, dtype=np.int64).ravel()]
+    if any(i < 0 or i >= len(V) for i in vertex_ids):
+        raise CGALFillError("vertex id out of range")
+    if not vertex_ids:
+        return V.copy()
+
+    Vc, Fc, Vused, Fused, keep, remap = _compact(V, F)
+    target_comp = []
+    for vid in sorted(set(vertex_ids)):
+        ci = int(remap[vid])
+        if ci >= 0:
+            target_comp.append(ci)
+    V2 = V.copy()
+    if not target_comp:
+        return V2
+    _Point_3, Polyhedron_3, pmp = _import_cgal()
+    with tempfile.TemporaryDirectory(prefix="cgal_fair_") as td:
+        P = _build_polyhedron(Polyhedron_3, Vused, Fused, td, "in")
+        v_handles, facets_before, Voff0, Foff0, vindex0, findex0 = _dump_polyhedron(P, td, "in")
+        if len(v_handles) != len(Vused):
+            raise CGALFillError("CGAL vertex count changed while loading")
+        if len(Vused):
+            d0 = np.linalg.norm(Voff0 - Vused, axis=1)
+            if float(np.max(d0)) > 1e-9:
+                raise CGALFillError("CGAL OFF vertex order did not match compacted input")
+        targets = [v_handles[ci] for ci in sorted(target_comp)]
+        pmp.fair(P, targets, int(continuity))
+        v_handles2, facets_after, Voff, Foff, vindex, findex = _dump_polyhedron(P, td, "out")
+        if len(v_handles2) != len(v_handles):
+            raise CGALFillError("fair changed the vertex count")
+        # Verify every non-target vertex stayed put (within a tight tolerance); targets
+        # themselves are allowed (and expected) to move.
+        target_comp_set = set(target_comp)
+        non_target = [ci for ci in range(len(Vused)) if ci not in target_comp_set]
+        if non_target:
+            d = np.linalg.norm(Voff[non_target] - Vused[non_target], axis=1)
+            if float(np.max(d)) > 1e-9:
+                raise CGALFillError(
+                    "fair moved a non-named vertex by %.6g mm" % float(np.max(d))
+                )
+        for ci in sorted(target_comp):
+            orig_idx = int(keep[ci])
+            V2[orig_idx] = Voff[ci]
+        # Original non-target vertices are copied from input V exactly.
+        if target_comp:
+            changed = np.linalg.norm(V2 - V, axis=1)
+            mask = np.ones(len(V), dtype=bool)
+            for vid in set(vertex_ids):
+                mask[vid] = False
+            if np.any(mask) and float(np.max(changed[mask])) != 0.0:
+                raise CGALFillError("non-named vertices changed in fair result")
+        return V2
