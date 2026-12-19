@@ -6,9 +6,11 @@
 
 **Blocked by:** None
 
-**Status:** ready-for-agent
+**Status:** in-progress
+**Working in:** chat on Thinkbook16 (2026-12-20)
+**Branch:** 31-fix-real-mesh-repair-faults, in /c/PR/worktrees/pottery-photogrammetry/31
+**Worker:** opencode-go/deepseek-v4.1-flash
 
-**Worker:** unassigned
 
 **Budget:** medium 5
 
