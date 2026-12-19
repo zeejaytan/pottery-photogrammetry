@@ -4,12 +4,9 @@
 
 **Answers:** U23
 
-**Blocked by:** 05 (which route reaches CGAL on Spartan, and whether the three part-by-part
-calls exist)
+**Blocked by:** None (tickets 01 and 05 resolved)
 
-**Status:** needs-info — stub and closed-patch detector/repair design settled (conservator,
-2026-12-19); waiting only on ticket 05's CGAL route before writing the hidden check and
-setting `ready-for-agent`
+**Status:** ready-for-agent
 
 **Worker:** unassigned
 
@@ -18,8 +15,7 @@ setting `ready-for-agent`
 **Hand-over:** DeepSeek — hidden check written by the lead after tickets 01 and 05, kept
 outside the worktree (never shown to the worker)
 
-**CGAL route:** _to be filled in from ticket 05 (the `cgal` Python bindings at
-6.0.1.post202410241521 in the pipeline venv, or a small C++ program on conda-forge `cgal-cpp`)_
+**CGAL route:** Route A — `cgal` SWIG Python bindings (`cgal==6.0.1.post202410241521` on Spartan Python 3.9, verified in ticket 05 job `37275215`; laptop Python 3.13 uses `cgal>=6.2.1` with the same API). Four verified traps for `cgal_fill.py`: (1) compact unreferenced vertices before building `Polyhedron_3` (unconnected vertices crash `Polyhedron_incremental_builder_3`); (2) iterate `P.halfedges()` with `h.is_border()` (never unnormalized `P.border_halfedges()`); (3) keep surviving original vertex coords directly from input numpy `V` rather than OFF round-trip (`~7.6e-11` mm drift); (4) call 4-arg `refine(P, flist, outf, outv)` (5-arg wrapper bug in `cgal-swig-bindings` passes `fairing_continuity`; 4-arg uses CGAL default `sqrt(2)`).
 
 ## Files
 
@@ -251,9 +247,7 @@ Synthetic meshes, mm-per-unit 1:
 
 ## Must not change
 
-`pipeline/bin/split_sherds.py`, `pipeline/lib/mesh_splitter.py`, every other stage's behaviour;
-with `enabled: false` the pipeline's outputs stay byte-identical. `requirements.txt` changes only
-in its own commit, as above.
+`pipeline/bin/split_sherds.py`, `pipeline/lib/mesh_splitter.py`, `pipeline/requirements.txt` (the lead adds `cgal==6.0.1.post202410241521` in its own commit and runs `scripts/experiments/env_parity.slurm` after review), and every other stage's behaviour; with `enabled: false` the pipeline's outputs stay byte-identical.
 
 ## Acceptance
 
