@@ -37,10 +37,12 @@ environment:
   - GCC/11.3.0
   - OpenMPI/4.1.4
   - ICU/71.1
-  # COLMAP is the upgraded binary under tools/sfm (no Lmod version pin; run_colmap detects
-  # the major version from `colmap -h` and chooses the matching option namespaces).
-  colmap_executable: /data/gpfs/projects/punim2657/tools/sfm/bin/colmap
-  openmvs_bin_dir: /data/gpfs/projects/punim2657/Photogrammetry/openmvs/install/bin/OpenMVS
+  - CUDA/12.8.0                    # libcudart for the COLMAP 4.2.1 build (tools/sfm-4.2.1)
+  # COLMAP is the upgraded binary under tools/sfm-4.2.1 (no Lmod version pin; run_colmap
+  # detects the major version from `colmap -h` and chooses the matching option namespaces).
+  colmap_executable: /data/gpfs/projects/punim2657/tools/sfm-4.2.1/bin/colmap
+  # OpenMVS rebuilt against COLMAP 4.2.1 so InterfaceCOLMAP reads its workspace.
+  openmvs_bin_dir: /data/gpfs/projects/punim2657/tools/openmvs-2.4.0-colmap4.2.1/bin/OpenMVS
 scale:
   reference_dir: pipeline/config/reference   # turntable-board-<date>-<tree>.json files from MILo
   measure_base:
