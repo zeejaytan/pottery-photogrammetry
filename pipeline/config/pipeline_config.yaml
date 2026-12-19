@@ -228,6 +228,31 @@ maskbuild:
     # Frame validation thresholds
     bbox_tolerance: 0.1             # 10% bbox shrinkage OK
     distance_tolerance: 0.05        # 5% distance error OK
+patch_clamp_holes:
+  enabled: false                  # clamp-hole / stub / closed-patch repair (ticket 03; off until ticket 04 signs off)
+  mm_per_unit: null               # millimetres per split-mesh coordinate unit; required when enabled
+  group_spread_deg: 45.0          # normal group accepted when all members lie within this of mean
+  surface_split_deg: 60.0         # two groups are separate surfaces if means differ by more than this
+  max_hole_perimeter_mm: 150.0    # longer loop is an open-sheet outline, not filled
+  large_span_mm: 8.0              # larger holes/stubs get the large flag (repaired anyway)
+  max_bulge_mm: 0.1               # max outward offset of any patched vertex above a fitted surface
+  rim_trim_mm: 0.0                # width trimmed round each rim before filling
+  edge_entry_tol_mm: 0.5          # max gap between quadric intersection and scanned edge at entry
+  min_observed_views: 3           # min unoccluded in-mask views within visibility_max_incidence_deg
+  visibility_max_incidence_deg: 70.0
+  visibility_out_of_mask_frac: 0.5
+  visibility_max_views: 0         # 0 = all views; positive N subsamples evenly
+  stub_concave_dihedral_deg: 25.0
+  stub_min_height_mm: 1.5
+  stub_min_vertices: 15
+  stub_max_area_frac: 0.15
+  stub_collar_mm: 0.5
+  closed_patch_min_vertices: 10
+  closed_patch_max_area_frac: 0.20
+  closed_patch_min_dev_mm: 0.5
+  closed_patch_rms_mult: 3.5
+  closed_patch_min_rms_mm: 0.5
+  smoothness_radius_mm: 3.0
 slurm:
   account: punim2657
   partition: gpu-a100

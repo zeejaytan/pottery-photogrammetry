@@ -151,6 +151,8 @@ PY
 
 DATA_ROOT="$(get_python_value 'str(ctx.data_root)')"
 COLMAP_MESH_ENABLED="$(get_python_value "str(ctx.config.get('colmap_mesh', {}).get('enabled', False)).lower()")"
+PATCH_CLAMP_HOLES_ENABLED="$(get_python_value "str(ctx.config.get('patch_clamp_holes', {}).get('enabled', False)).lower()")"
+PATCH_MM_PER_UNIT="$(get_python_value "ctx.config.get('patch_clamp_holes', {}).get('mm_per_unit')")"
 LOG_DIR="$(get_python_value "str(resolve_path(ctx.config, 'paths.log_dir'))")"
 mkdir -p "${LOG_DIR}"
 
@@ -355,6 +357,33 @@ else
   if [[ "${RESUME}" -eq 1 ]]; then
     record_stage_completion "split"
   fi
+fi
+
+if [[ "${PATCH_CLAMP_HOLES_ENABLED}" == "true" ]]; then
+  echo "=== Stage 3b: Patch clamp holes ==="
+  if [[ -z "${PATCH_MM_PER_UNIT}" || "${PATCH_MM_PER_UNIT}" == "None" || "${PATCH_MM_PER_UNIT}" == "null" ]]; then
+    echo "ERROR: patch_clamp_holes.enabled is true but patch_clamp_holes.mm_per_unit is null; set the millimetres-per-unit before enabling the stage" >&2
+    exit 1
+  fi
+  PATCH_ARGS=(--in-dir "${WORK_DIR}" --out-dir "${WORK_DIR}/patched" --mm-per-unit "${PATCH_MM_PER_UNIT}" --config "${CONFIG_PATH}")
+  if [[ -d "${WORK_DIR}/dense/sparse" ]]; then
+    PATCH_ARGS+=(--colmap-sparse "${WORK_DIR}/dense/sparse")
+  fi
+  if [[ -d "${WORK_DIR}/dense/masks/openmvs" ]]; then
+    PATCH_ARGS+=(--masks-dir "${WORK_DIR}/dense/masks/openmvs")
+  fi
+  set +e
+  "${PYTHON_BIN}" "${PIPELINE_DIR}/bin/patch_clamp_holes.py" "${PATCH_ARGS[@]}"
+  PATCH_RC=$?
+  set -e
+  if [[ "${PATCH_RC}" -eq 3 ]]; then
+    echo "ERROR: patch clamp holes stage reported failed defects (exit code 3)" >&2
+    exit 3
+  elif [[ "${PATCH_RC}" -ne 0 ]]; then
+    echo "ERROR: patch clamp holes stage failed (exit code ${PATCH_RC})" >&2
+    exit "${PATCH_RC}"
+  fi
+  record_stage_completion "patch_clamp_holes"
 fi
 
 echo "=== Pipeline completed for ${TREE_PATH} (exit code ${EXIT_CODE}) ==="

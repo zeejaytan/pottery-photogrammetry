@@ -1,0 +1,647 @@
+"""Unittest suite for the clamp-hole/stub/closed-patch repair step (ticket 03).
+
+Run with:
+    python -m unittest discover -s pipeline/tests -p test_hole_patch.py -v
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import math
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+import cv2
+import numpy as np
+import trimesh
+from scipy.spatial.transform import Rotation as Rot
+
+ROOT = Path(__file__).resolve().parents[2]
+PIPELINE = ROOT / "pipeline"
+if str(PIPELINE) not in sys.path:
+    sys.path.insert(0, str(PIPELINE))
+
+from lib import defect_detect as dd  # noqa: E402
+from lib import hole_patch as hp  # noqa: E402
+
+CLI = PIPELINE / "bin" / "patch_clamp_holes.py"
+
+
+def sphere(subdiv=5, radius=40.0):
+    m = trimesh.creation.icosphere(subdivisions=subdiv)
+    V = np.asarray(m.vertices, dtype=np.float64) * radius
+    F = np.asarray(m.faces, dtype=np.int64)
+    return V, F
+
+
+def write_ply(path, V, F, vertex_attributes=None, face_attributes=None):
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    m = trimesh.Trimesh(vertices=np.asarray(V, dtype=np.float64),
+                        faces=np.asarray(F, dtype=np.int64), process=False)
+    if vertex_attributes:
+        m.vertex_attributes = {k: np.asarray(v) for k, v in vertex_attributes.items()}
+    if face_attributes:
+        m.face_attributes = {k: np.asarray(v) for k, v in face_attributes.items()}
+    m.export(str(path), file_type="ply")
+
+
+def run_cli(args, check=False):
+    cmd = [sys.executable, str(CLI)] + list(args)
+    proc = subprocess.run(cmd, capture_output=True, text=True, cwd=str(ROOT))
+    if check and proc.returncode != 0:
+        raise AssertionError("CLI failed (%d): %s\n%s" % (proc.returncode, proc.stdout, proc.stderr))
+    return proc
+
+
+def box_surface(L=60.0, W=40.0, H=8.0, step=1.0):
+    verts = {}
+    V = []
+    F = []
+
+    def vid(x, y, z):
+        key = (round(x, 6), round(y, 6), round(z, 6))
+        if key not in verts:
+            verts[key] = len(V)
+            V.append([x, y, z])
+        return verts[key]
+
+    def grid(origin, u, v, nu, nv, outward):
+        o = np.array(origin, float)
+        u = np.array(u, float)
+        v = np.array(v, float)
+        for i in range(nu):
+            for j in range(nv):
+                p00 = o + u * i / nu + v * j / nv
+                p10 = o + u * (i + 1) / nu + v * j / nv
+                p11 = o + u * (i + 1) / nu + v * (j + 1) / nv
+                p01 = o + u * i / nu + v * (j + 1) / nv
+                a, b, c, d = vid(*p00), vid(*p10), vid(*p11), vid(*p01)
+                if np.dot(np.cross(u / nu, v / nv), outward) > 0:
+                    F.extend([[a, b, c], [a, c, d]])
+                else:
+                    F.extend([[a, c, b], [a, d, c]])
+
+    x0, x1 = -L / 2, L / 2
+    y0, y1 = -W / 2, W / 2
+    z0, z1 = -H / 2, H / 2
+    grid((x0, y0, z1), (L, 0, 0), (0, W, 0), int(round(L / step)), int(round(W / step)), (0, 0, 1))
+    grid((x0, y0, z0), (L, 0, 0), (0, W, 0), int(round(L / step)), int(round(W / step)), (0, 0, -1))
+    grid((x0, y0, z0), (L, 0, 0), (0, 0, H), int(round(L / step)), int(round(H / step)), (0, -1, 0))
+    grid((x0, y1, z0), (L, 0, 0), (0, 0, H), int(round(L / step)), int(round(H / step)), (0, 1, 0))
+    grid((x0, y0, z0), (0, W, 0), (0, 0, H), int(round(W / step)), int(round(H / step)), (-1, 0, 0))
+    grid((x1, y0, z0), (0, W, 0), (0, 0, H), int(round(W / step)), int(round(H / step)), (1, 0, 0))
+    return np.asarray(V, float), np.asarray(F, np.int64)
+
+
+def rounded_slab(rfun, step=0.5):
+    """Extruded 40 x 8 slab with the long top-front edge rounded by rfun(x)."""
+    L, W, H = 60.0, 40.0, 8.0
+    nx = int(round(L / step))
+    xs = np.linspace(-L / 2, L / 2, nx + 1)
+    y0, y1, z0, z1 = -W / 2, W / 2, -H / 2, H / 2
+    n_top = int(round(40.0 / step))
+    n_arc = 12
+    n_side = int(round(8.0 / step))
+    n_bot = int(round(40.0 / step))
+    n_right = int(round(8.0 / step))
+    sections = []
+    for x in xs:
+        rr = float(rfun(x))
+        pts = []
+        for k in range(n_top):
+            pts.append((y1 + (y0 + rr - y1) * k / n_top, z1))
+        for k in range(n_arc):
+            ang = math.pi / 2 + (math.pi / 2) * k / n_arc
+            pts.append((y0 + rr + rr * math.cos(ang), z1 - rr + rr * math.sin(ang)))
+        for k in range(n_side):
+            pts.append((y0, z1 - rr + (z0 - (z1 - rr)) * k / n_side))
+        for k in range(n_bot):
+            pts.append((y0 + (y1 - y0) * k / n_bot, z0))
+        for k in range(n_right):
+            pts.append((y1, z0 + (z1 - z0) * k / n_right))
+        sections.append(np.array([(x, a, b) for a, b in pts], float))
+    nper = len(sections[0])
+    V = np.vstack(sections)
+    F = []
+    for i in range(nx):
+        for j in range(nper):
+            a = i * nper + j
+            b = i * nper + (j + 1) % nper
+            c = (i + 1) * nper + j
+            d = (i + 1) * nper + (j + 1) % nper
+            F.extend([[a, b, c], [b, d, c]])
+    for side in (-1, 1):
+        sec = sections[0] if side < 0 else sections[-1]
+        ctr = sec.mean(axis=0)
+        ci = len(V)
+        V = np.vstack([V, ctr.reshape(1, 3)])
+        base = 0 if side < 0 else nx * nper
+        for j in range(nper):
+            a = base + j
+            b = base + (j + 1) % nper
+            F.append([ci, a, b] if side > 0 else [ci, b, a])
+    F = np.asarray(F, np.int64)
+    m = trimesh.Trimesh(vertices=V, faces=F, process=False)
+    if m.volume < 0:
+        F = F[:, [0, 2, 1]]
+    return V, F
+
+
+def cut_faces_near(V, F, center, radius):
+    cent = V[F].mean(axis=1)
+    keep = np.linalg.norm(cent - np.asarray(center, float), axis=1) > float(radius)
+    return F[keep]
+
+
+def box_surface_distance(pts, L=60.0, W=40.0, H=8.0):
+    P = np.asarray(pts, float)
+    dx = np.maximum(np.abs(P[:, 0]) - L / 2, 0.0)
+    dy = np.maximum(np.abs(P[:, 1]) - W / 2, 0.0)
+    dz = np.maximum(np.abs(P[:, 2]) - H / 2, 0.0)
+    outside = np.sqrt(dx * dx + dy * dy + dz * dz)
+    inside = np.minimum.reduce([
+        L / 2 - np.abs(P[:, 0]), W / 2 - np.abs(P[:, 1]), H / 2 - np.abs(P[:, 2])
+    ])
+    return np.where(outside > 0, outside, np.abs(inside))
+
+
+def rounded_slab_surface_distance(pts, rfun):
+    P = np.asarray(pts, float)
+    out = []
+    for p in P:
+        x, y, z = float(p[0]), float(p[1]), float(p[2])
+        rr = float(rfun(x))
+        poly = []
+        for k in range(201):
+            poly.append((20.0 + (-20.0 + rr - 20.0) * k / 200.0, 4.0))
+        for k in range(121):
+            ang = math.pi / 2 + (math.pi / 2) * k / 120.0
+            poly.append((-20.0 + rr + rr * math.cos(ang), 4.0 - rr + rr * math.sin(ang)))
+        for k in range(201):
+            poly.append((-20.0, 4.0 - rr + (-4.0 - (4.0 - rr)) * k / 200.0))
+        for k in range(201):
+            poly.append((-20.0 + 40.0 * k / 200.0, -4.0))
+        for k in range(201):
+            poly.append((20.0, -4.0 + 8.0 * k / 200.0))
+        A = np.asarray(poly)
+        # dense samples approximate polyline distance; refine with segment projection
+        segA = A[:-1]
+        segB = A[1:]
+        AB = segB - segA
+        L2 = np.maximum((AB * AB).sum(axis=1), 1e-15)
+        t = np.clip(((np.array([y, z]) - segA) * AB).sum(axis=1) / L2, 0.0, 1.0)
+        proj = segA + t[:, None] * AB
+        out.append(float(np.sqrt(((proj - np.array([y, z])) ** 2).sum(axis=1)).min()))
+    return np.asarray(out, float)
+
+
+def make_sphere_stub_cap(V, xy_radius=4.5, dz=12.0):
+    V2 = V.copy()
+    cap = (np.linalg.norm(V2[:, :2], axis=1) <= xy_radius) & (V2[:, 2] > 30.0)
+    V2[cap, 2] += dz
+    return V2, cap
+
+
+def write_cameras_and_masks(root, V, n_cams=4, elevation_deg=2.0, mask_radius_mm=3.0,
+                            mask_center=(0.0, 0.0, 40.0), res=192, f=260.0, dist=120.0):
+    root = Path(root)
+    sp = root / "sparse" / "0"
+    sp.mkdir(parents=True, exist_ok=True)
+    md = root / "masks"
+    md.mkdir(parents=True, exist_ok=True)
+    W = H = int(res)
+    cx = cy = W / 2.0
+    (sp / "cameras.txt").write_text(
+        "# Camera list\n1 PINHOLE %d %d %.6f %.6f %.6f %.6f\n" % (W, H, f, f, cx, cy)
+    )
+    lines = ["# Image list"]
+    obs = np.asarray(mask_center, float)
+    for k in range(n_cams):
+        phi = k * 2 * math.pi / n_cams
+        elev = math.radians(elevation_deg)
+        dirv = np.array([math.sin(elev) * math.cos(phi),
+                         math.sin(elev) * math.sin(phi),
+                         math.cos(elev)])
+        C = dirv * dist
+        zc = -dirv
+        up = np.array([0.0, 0.0, 1.0])
+        if abs(float(np.dot(up, zc))) > 0.9:
+            up = np.array([0.0, 1.0, 0.0])
+        xc = np.cross(up, zc)
+        xc = xc / np.linalg.norm(xc)
+        yc = np.cross(zc, xc)
+        R = np.stack([xc, yc, zc], axis=0)
+        if np.linalg.det(R) < 0:
+            yc = -yc
+            R = np.stack([xc, yc, zc], axis=0)
+        t = -R @ C
+        q = Rot.from_matrix(R).as_quat()
+        qw, qx, qy, qz = q[3], q[0], q[1], q[2]
+        name = "img%d.JPG" % k
+        lines.append("%d %.12f %.12f %.12f %.12f %.12f %.12f %.12f 1 %s" %
+                     (k + 1, qw, qx, qy, qz, t[0], t[1], t[2], name))
+        lines.append("")
+        mask = np.full((H, W), 255, np.uint8)
+        p = R @ (obs - C)
+        u = f * p[0] / p[2] + cx
+        v = f * p[1] / p[2] + cy
+        rpix = int(round(f * mask_radius_mm / p[2]))
+        yy, xx = np.ogrid[:H, :W]
+        mask[(xx - u) ** 2 + (yy - v) ** 2 <= rpix ** 2] = 0
+        cv2.imwrite(str(md / (name.replace(".JPG", ".mask.png"))), mask)
+    (sp / "images.txt").write_text("\n".join(lines) + "\n")
+    return root / "sparse", md
+
+
+class HolePatchTests(unittest.TestCase):
+    maxDiff = None
+
+    def _run_single(self, V, F, out_dir, extra=None, input_attrs=None, name="sherd_001.ply"):
+        in_dir = Path(out_dir) / "in"
+        in_dir.mkdir(parents=True, exist_ok=True)
+        ply = in_dir / name
+        write_ply(ply, V, F, vertex_attributes=input_attrs)
+        args = ["--in-dir", str(in_dir), "--out-dir", str(Path(out_dir) / "out"),
+                "--mm-per-unit", "1.0"]
+        if extra:
+            args += extra
+        proc = run_cli(args)
+        stem = Path(name).stem
+        out_ply = Path(out_dir) / "out" / (stem + "_patched.ply")
+        out_json = Path(out_dir) / "out" / (stem + "_patched.json")
+        return proc, ply, out_ply, out_json
+
+    # ------------------------------------------------------------------ face holes
+    def test_face_hole(self):
+        V, F = sphere(5, 40.0)
+        F = cut_faces_near(V, F, (0, 0, 40.0), 2.0)
+        with tempfile.TemporaryDirectory() as td:
+            proc, ply, out_ply, out_json = self._run_single(V, F, td)
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            rec = json.loads(out_json.read_text())
+            self.assertEqual(len(rec["defects"]), 1)
+            d = rec["defects"][0]
+            self.assertEqual(d["outcome"], "repaired")
+            self.assertEqual(d["surface_kind"], "face")
+            self.assertEqual(d["kind"], "hole")
+            Vo, Fo, va, fa = hp.load_ply_with_attributes(out_ply)
+            Vin, Fin, _, _ = hp.load_ply_with_attributes(ply)
+            self.assertTrue(np.array_equal(Vo[:len(Vin)], Vin))
+            self.assertEqual(hp.find_boundary_loops(Fo), [])
+            new_idx = np.nonzero(va["origin"] == 1)[0]
+            if len(new_idx):
+                rad = np.linalg.norm(Vo[new_idx], axis=1) - 40.0
+                self.assertLessEqual(float(rad.max()), 0.1 + 1e-6)
+
+    def test_large_face_hole(self):
+        V, F = sphere(5, 40.0)
+        F = cut_faces_near(V, F, (0, 0, 40.0), 10.0)
+        with tempfile.TemporaryDirectory() as td:
+            proc, ply, out_ply, out_json = self._run_single(V, F, td)
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            rec = json.loads(out_json.read_text())
+            d = rec["defects"][0]
+            self.assertEqual(d["outcome"], "repaired")
+            self.assertEqual(d["surface_kind"], "face")
+            self.assertTrue(d["large"])
+            Vo, Fo, va, fa = hp.load_ply_with_attributes(out_ply)
+            Vin, _, _, _ = hp.load_ply_with_attributes(ply)
+            self.assertTrue(np.array_equal(Vo[:len(Vin)], Vin))
+            new_idx = np.nonzero(va["origin"] == 1)[0]
+            self.assertGreater(len(new_idx), 0)
+            rad = np.linalg.norm(Vo[new_idx], axis=1) - 40.0
+            self.assertLessEqual(float(rad.max()), 0.1 + 1e-6)
+            self.assertEqual(hp.find_boundary_loops(Fo), [])
+
+    # ------------------------------------------------------------------ edge holes
+    def test_sharp_edge_hole(self):
+        V, F = box_surface(60, 40, 8, 1.0)
+        F = cut_faces_near(V, F, (0, -20, 4), 6.0)
+        with tempfile.TemporaryDirectory() as td:
+            res = hp.repair_mesh(V, F, mm_per_unit=1.0, cfg={})
+            d = res["record"]["defects"][0]
+            self.assertEqual(d["outcome"], "repaired")
+            self.assertEqual(d["surface_kind"], "edge")
+            self.assertEqual(d["n_surfaces"], 2)
+            new_mask = res["vertex_attrs"]["origin"] == 1
+            new = res["V"][new_mask]
+            self.assertGreater(len(new), 0)
+            self.assertLessEqual(float(box_surface_distance(new).max()), 0.2 + 1e-6)
+
+    def test_worn_edge_hole(self):
+        V, F = rounded_slab(lambda x: 1.5, 0.5)
+        F = cut_faces_near(V, F, (0, -20, 4), 6.0)
+        with tempfile.TemporaryDirectory() as td:
+            res = hp.repair_mesh(V, F, mm_per_unit=1.0, cfg={})
+            d = [
+                x for x in res["record"]["defects"]
+                if x["kind"] == "hole"
+            ]
+            self.assertEqual(len(d), 1)
+            self.assertEqual(len(res["record"]["defects"]), 1)
+            d = d[0]
+            self.assertEqual(d["outcome"], "repaired")
+            self.assertEqual(d["surface_kind"], "edge")
+            new = res["V"][res["vertex_attrs"]["origin"] == 1]
+            self.assertGreater(len(new), 0)
+            ds = rounded_slab_surface_distance(new, lambda x: 1.5)
+            self.assertLessEqual(float(ds.max()), 0.2 + 1e-6)
+
+    def test_varying_wear_edge_hole(self):
+        rfun = lambda x: 0.5 + 1.5 * min(1.0, max(0.0, (x + 8.0) / 16.0))
+        V, F = rounded_slab(rfun, 0.5)
+        F = cut_faces_near(V, F, (0, -20, 4), 6.0)
+        with tempfile.TemporaryDirectory() as td:
+            res = hp.repair_mesh(V, F, mm_per_unit=1.0, cfg={})
+            self.assertEqual(len(res["record"]["defects"]), 1)
+            holes = [x for x in res["record"]["defects"] if x["kind"] == "hole"]
+            self.assertGreaterEqual(len(holes), 1)
+            d = holes[0]
+            self.assertEqual(d["outcome"], "repaired")
+            self.assertEqual(d["surface_kind"], "edge")
+            new = res["V"][res["vertex_attrs"]["origin"] == 1]
+            self.assertGreater(len(new), 0)
+            ds = rounded_slab_surface_distance(new, rfun)
+            self.assertLessEqual(float(ds.max()), 0.2 + 1e-6)
+
+    def test_through_wall_hole(self):
+        V, F = box_surface(60, 40, 8, 1.0)
+        F = cut_faces_near(V, F, (0, -20, 0), 7.5)
+        with tempfile.TemporaryDirectory() as td:
+            res = hp.repair_mesh(V, F, mm_per_unit=1.0, cfg={})
+            d = res["record"]["defects"][0]
+            self.assertEqual(d["outcome"], "repaired")
+            self.assertEqual(d["surface_kind"], "through-wall")
+            self.assertEqual(d["n_surfaces"], 3)
+            new = res["V"][res["vertex_attrs"]["origin"] == 1]
+            self.assertGreater(len(new), 0)
+            self.assertLessEqual(float(box_surface_distance(new).max()), 0.2 + 1e-6)
+
+    def test_open_sheet_outline(self):
+        V, F = sphere(4, 40.0)
+        cent = V[F].mean(axis=1)
+        F = F[cent[:, 2] > 0.0]
+        res = hp.repair_mesh(V, F, mm_per_unit=1.0, cfg={})
+        d = res["record"]["defects"][0]
+        self.assertEqual(d["outcome"], "outline")
+        self.assertFalse(d["failed"])
+        self.assertEqual(int((res["vertex_attrs"]["origin"] == 1).sum()), 0)
+        self.assertTrue(np.array_equal(res["V"], V))
+        self.assertTrue(np.array_equal(res["F"], F))
+
+    # ------------------------------------------------------------------ attributes / IO
+    def test_origin_and_inferred_edge_reload_and_input_unchanged(self):
+        V, F = box_surface(60, 40, 8, 1.0)
+        F = cut_faces_near(V, F, (0, -20, 4), 6.0)
+        with tempfile.TemporaryDirectory() as td:
+            in_dir = Path(td) / "in"
+            in_dir.mkdir()
+            ply = in_dir / "sherd_001.ply"
+            write_ply(ply, V, F)
+            before = hashlib.sha256(ply.read_bytes()).hexdigest()
+            out_dir = Path(td) / "out"
+            proc = run_cli(["--in-dir", str(in_dir), "--out-dir", str(out_dir),
+                            "--mm-per-unit", "1.0"])
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            self.assertEqual(hashlib.sha256(ply.read_bytes()).hexdigest(), before)
+            out_ply = out_dir / "sherd_001_patched.ply"
+            Vo, Fo, va, fa = hp.load_ply_with_attributes(out_ply)
+            self.assertIn("origin", va)
+            self.assertIn("inferred_edge", va)
+            self.assertIn("origin", fa)
+            self.assertEqual(va["origin"].dtype, np.uint8)
+            self.assertEqual(va["inferred_edge"].dtype, np.uint8)
+            self.assertEqual(fa["origin"].dtype, np.uint8)
+            self.assertEqual(len(va["origin"]), len(Vo))
+            self.assertEqual(len(va["inferred_edge"]), len(Vo))
+            self.assertEqual(len(fa["origin"]), len(Fo))
+            self.assertEqual(int(va["origin"].sum()), int((va["origin"] == 1).sum()))
+            self.assertGreater(int(va["inferred_edge"].sum()), 0)
+            # Trimesh reload sees counts and raw header properties
+            loaded = trimesh.load(str(out_ply), process=False)
+            self.assertEqual(len(loaded.vertices), len(Vo))
+            self.assertEqual(len(loaded.faces), len(Fo))
+            raw = loaded.metadata["_ply_raw"]
+            self.assertIn("origin", raw["vertex"]["data"].dtype.names)
+            self.assertIn("inferred_edge", raw["vertex"]["data"].dtype.names)
+            self.assertIn("origin", raw["face"]["data"].dtype.names)
+
+    # ------------------------------------------------------------------ stubs
+    def test_face_stub(self):
+        V, F = sphere(5, 40.0)
+        Vs, cap = make_sphere_stub_cap(V, 4.5, 12.0)
+        with tempfile.TemporaryDirectory() as td:
+            res = hp.repair_mesh(Vs, F, mm_per_unit=1.0, cfg={})
+            self.assertEqual(len(res["record"]["defects"]), 1)
+            d = res["record"]["defects"][0]
+            self.assertEqual(d["kind"], "stub")
+            self.assertEqual(d["outcome"], "repaired")
+            self.assertTrue(d["large"])
+            self.assertGreater(d["n_faces_removed"], 0)
+            self.assertGreater(d["removed_area_mm2"], 0.0)
+            self.assertGreaterEqual(d["worst_height_removed_mm"], 1.5)
+            self.assertGreater(d["protrusion_extent_mm"], 8.0)
+            used = set(int(x) for x in res["F"].ravel())
+            self.assertEqual(len(used), len(res["V"]))
+            new = res["V"][res["vertex_attrs"]["origin"] == 1]
+            self.assertGreater(len(new), 0)
+            rad_new = np.linalg.norm(new, axis=1) - 40.0
+            self.assertLessEqual(float(rad_new.max()), 0.1 + 1e-6)
+            rad_all = np.linalg.norm(res["V"], axis=1)
+            self.assertLessEqual(float(rad_all.max()), 40.1 + 1e-6)
+
+    def test_edge_stub(self):
+        V, F = box_surface(60, 40, 8, 1.0)
+        edge = np.array([0.0, -20.0, 4.0])
+        cap = np.linalg.norm(V - edge, axis=1) <= 3.0
+        bis = np.array([0.0, -1.0, 1.0]) / math.sqrt(2.0)
+        Vs = V.copy()
+        Vs[cap] += 8.0 * bis
+        with tempfile.TemporaryDirectory() as td:
+            res = hp.repair_mesh(Vs, F, mm_per_unit=1.0, cfg={})
+            defects = res["record"]["defects"]
+            self.assertGreaterEqual(len(defects), 1)
+            stub_defs = [d for d in defects if d["kind"] == "stub"]
+            self.assertEqual(len(stub_defs), 1)
+            d = stub_defs[0]
+            self.assertEqual(d["outcome"], "repaired")
+            self.assertEqual(d["surface_kind"], "edge")
+            self.assertEqual(d["n_surfaces"], 2)
+            new = res["V"][res["vertex_attrs"]["origin"] == 1]
+            if len(new):
+                self.assertLessEqual(float(box_surface_distance(new).max()), 0.2 + 1e-6)
+
+    def test_clean_sharp_edge_non_regression(self):
+        V, F = box_surface(60, 40, 8, 1.0)
+        res = hp.repair_mesh(V, F, mm_per_unit=1.0, cfg={})
+        self.assertEqual(res["record"]["defects"], [])
+        self.assertFalse(res["failed"])
+        self.assertTrue(np.array_equal(res["V"], V))
+        self.assertTrue(np.array_equal(res["F"], F))
+        self.assertEqual(int((res["vertex_attrs"]["origin"] == 1).sum()), 0)
+        self.assertEqual(int((res["face_attrs"]["origin"] == 1).sum()), 0)
+
+    # ------------------------------------------------------------------ closed patches
+    def test_smooth_closed_patch_visibility_driven(self):
+        V, F = sphere(5, 40.0)
+        n_views = np.full(len(V), 8, dtype=np.uint8)
+        disk = (np.linalg.norm(V[:, :2], axis=1) <= 3.0) & (V[:, 2] > 30.0)
+        n_views[disk] = 0
+        with tempfile.TemporaryDirectory() as td:
+            proc, ply, out_ply, out_json = self._run_single(
+                V, F, td, input_attrs={"n_views": n_views}
+            )
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            rec = json.loads(out_json.read_text())
+            self.assertEqual(len(rec["defects"]), 1)
+            d = rec["defects"][0]
+            self.assertEqual(d["kind"], "closed-patch")
+            self.assertEqual(d["outcome"], "repaired")
+            self.assertLessEqual(d["bulge_after_mm"], 0.1 + 1e-6)
+            Vo, Fo, va, fa = hp.load_ply_with_attributes(out_ply)
+            self.assertIn("n_views", va)
+            new = Vo[va["origin"] == 1]
+            self.assertGreater(len(new), 0)
+            rad = np.linalg.norm(new, axis=1) - 40.0
+            self.assertLessEqual(float(rad.max()), 0.1 + 1e-6)
+
+    def test_bumpy_closed_patch_geometry_fallback(self):
+        V, F = sphere(5, 40.0)
+        xy = np.linalg.norm(V[:, :2], axis=1)
+        mask = (xy < 5.0) & (V[:, 2] > 30.0)
+        h = 2.0 * np.cos(np.clip(xy / 5.0, 0.0, 1.0) * math.pi / 2.0) ** 2
+        rad_dir = V / np.linalg.norm(V, axis=1, keepdims=True)
+        Vb = V.copy()
+        Vb[mask] = V[mask] + h[mask, None] * rad_dir[mask]
+        with tempfile.TemporaryDirectory() as td:
+            res = hp.repair_mesh(Vb, F, mm_per_unit=1.0, cfg={})
+            defects = res["record"]["defects"]
+            self.assertEqual(len(defects), 1)
+            d = defects[0]
+            self.assertEqual(d["kind"], "closed-patch")
+            self.assertEqual(d["outcome"], "repaired")
+            new = res["V"][res["vertex_attrs"]["origin"] == 1]
+            self.assertGreater(len(new), 0)
+            rad = np.linalg.norm(new, axis=1) - 40.0
+            self.assertLessEqual(float(rad.max()), 0.1 + 1e-6)
+
+    # ------------------------------------------------------------------ visibility
+    def test_visibility_occlusion(self):
+        V, F = sphere(4, 40.0)
+        with tempfile.TemporaryDirectory() as td:
+            sparse, masks = write_cameras_and_masks(
+                td, V, n_cams=8, elevation_deg=2.0, mask_radius_mm=3.0
+            )
+            res = dd.compute_visibility(
+                V=V, F=F, colmap_sparse=str(sparse), masks_dir=str(masks),
+                mm_per_unit=1.0, colmap_mm_per_unit=1.0,
+                visibility_max_incidence_deg=70.0, min_observed_views=0,
+            )
+            nv = res["n_views"]
+            self.assertIsNotNone(nv)
+            dxy = np.linalg.norm(V[:, :2], axis=1)
+            inside_disk = (dxy <= 1.5) & (V[:, 2] > 30.0)
+            back = V[:, 2] < -5.0
+            visible_cap = (V[:, 2] > 30.0) & (dxy > 4.0)
+            self.assertGreater(int(inside_disk.sum()), 0)
+            self.assertGreater(int(back.sum()), 0)
+            self.assertGreater(int(visible_cap.sum()), 0)
+            self.assertEqual(int(nv[inside_disk].max()), 0)
+            self.assertEqual(int(nv[back].max()), 0)
+            self.assertGreaterEqual(int(nv[visible_cap].min()), 3)
+
+    # ------------------------------------------------------------------ CLI guards
+    def test_cli_missing_mm_per_unit_refuses(self):
+        V, F = sphere(3, 40.0)
+        with tempfile.TemporaryDirectory() as td:
+            in_dir = Path(td) / "in"
+            in_dir.mkdir()
+            write_ply(in_dir / "sherd_001.ply", V, F)
+            out_dir = Path(td) / "out"
+            proc = run_cli(["--in-dir", str(in_dir), "--out-dir", str(out_dir)])
+            self.assertNotEqual(proc.returncode, 0)
+            self.assertFalse(out_dir.exists())
+            proc = run_cli(["--in-dir", str(in_dir), "--out-dir", str(out_dir),
+                            "--mm-per-unit", "0"])
+            self.assertNotEqual(proc.returncode, 0)
+            self.assertFalse(out_dir.exists())
+
+    def test_cli_out_dir_equal_in_dir_refuses(self):
+        V, F = sphere(3, 40.0)
+        with tempfile.TemporaryDirectory() as td:
+            in_dir = Path(td) / "in"
+            in_dir.mkdir()
+            write_ply(in_dir / "sherd_001.ply", V, F)
+            proc = run_cli(["--in-dir", str(in_dir), "--out-dir", str(in_dir),
+                            "--mm-per-unit", "1.0"])
+            self.assertNotEqual(proc.returncode, 0)
+            self.assertFalse((in_dir / "sherd_001_patched.ply").exists())
+
+    def test_cli_exit_3_on_failed_defect(self):
+        V, F = sphere(4, 40.0)
+        F = cut_faces_near(V, F, (0, 0, 40.0), 5.0)
+        # Make winding inconsistent on one face so the hole fails visibly.
+        F = F.copy()
+        F[0] = F[0][[0, 2, 1]]
+        with tempfile.TemporaryDirectory() as td:
+            proc, ply, out_ply, out_json = self._run_single(V, F, td)
+            self.assertEqual(proc.returncode, 3, proc.stdout + "\n" + proc.stderr)
+            self.assertIn("FAILED", proc.stdout)
+            rec = json.loads(out_json.read_text())
+            self.assertTrue(any(d["failed"] for d in rec["defects"]))
+            self.assertTrue(out_ply.exists())
+            # nothing added
+            Vo, Fo, va, fa = hp.load_ply_with_attributes(out_ply)
+            self.assertEqual(int((va["origin"] == 1).sum()), 0)
+            self.assertEqual(rec["defects"][0]["outcome"], "failed: inconsistent-winding")
+
+    def test_cli_exit_3_on_non_manifold_rim(self):
+        V, F = box_surface(60, 40, 8, 2.0)
+        F = cut_faces_near(V, F, (0, -20, 4), 6.0)
+        a, b, _c = [int(x) for x in F[0]]
+        V2 = np.vstack([V, V[a] + np.array([0.0, 0.0, 2.0])])
+        F2 = np.vstack([F, [[a, b, len(V2) - 1]]])
+        with tempfile.TemporaryDirectory() as td:
+            proc, ply, out_ply, out_json = self._run_single(V2, F2, td)
+            self.assertEqual(proc.returncode, 3, proc.stdout + "\n" + proc.stderr)
+            self.assertIn("FAILED", proc.stdout)
+            rec = json.loads(out_json.read_text())
+            self.assertTrue(any(d["failed"] for d in rec["defects"]))
+            self.assertTrue(out_ply.exists())
+
+    def test_scale_sidecar_carried(self):
+        V, F = sphere(3, 40.0)
+        with tempfile.TemporaryDirectory() as td:
+            in_dir = Path(td) / "in"
+            in_dir.mkdir()
+            ply = in_dir / "sherd_001.ply"
+            write_ply(ply, V, F)
+            side_in = in_dir / "sherd_001.scale.json"
+            side_in.write_text(json.dumps({
+                "units": "millimetres",
+                "source": "blue base plate",
+                "mm_per_unit": 1.0,
+                "measured": {},
+            }))
+            out_dir = Path(td) / "out"
+            proc = run_cli(["--in-dir", str(in_dir), "--out-dir", str(out_dir),
+                            "--mm-per-unit", "1.0"])
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            out_ply = out_dir / "sherd_001_patched.ply"
+            out_side = out_dir / "sherd_001_patched.scale.json"
+            self.assertTrue(out_ply.exists())
+            self.assertTrue(out_side.exists())
+            doc = json.loads(out_side.read_text())
+            self.assertEqual(doc.get("derived_from"), str(ply.resolve()))
+            self.assertEqual(doc.get("units"), "millimetres")
+
+
+if __name__ == "__main__":
+    unittest.main()
