@@ -8,9 +8,11 @@ in the matcher (`TwoViewGeometry.compute_relative_pose 1`). Ported from ticket 0
 
 **Blocked by:** None (can start immediately)
 
-**Status:** ready-for-agent — confirmed on Spartan 2026-12-19: pinned COLMAP 3.9 (commit ff8842e7) accepts both `--TwoViewGeometry.max_error` (default 4) and `--TwoViewGeometry.compute_relative_pose` (default 0); `colmap exhaustive_matcher -h` recorded in Comments
+**Status:** in-progress
+**Working in:** T3 Code / OpenCode Go (2026-12-19) (2026-12-19)
+**Branch:** 13-port-matching-epipolar, in /c/PR/worktrees/pottery-photogrammetry/13
+**Worker:** opencode-go/deepseek-v4.1-flash
 
-**Worker:** unassigned
 
 **Budget:** small 3
 
