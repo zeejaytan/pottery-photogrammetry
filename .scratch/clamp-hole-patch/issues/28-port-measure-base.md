@@ -10,7 +10,7 @@ isolation is not used. Ported from ticket 02 row 27.
 
 **Blocked by:** None (can start immediately)
 
-**Status:** ready-for-agent
+**Status:** resolved
 
 **Worker:** unassigned
 
@@ -62,3 +62,7 @@ scale to any mesh here; do not add board logic (tickets 23, 25).
   failing numbers printed and no accepted measurement file.
 - [ ] Rejected measurement leaves exit status 0 when driven like the Slurm job (best effort),
   with the reason visible.
+
+## Comments
+
+- 2026-12-19, opencode-go/deepseek-v4.1-flash: ported measure_base.py and its look_at_cloud.read_ply helper; CLI help ok, py_compile passes. measurement.env keys match lib/manual_scale.read_measurement_file. Full run needs the sam3 env on Spartan (not run here).
