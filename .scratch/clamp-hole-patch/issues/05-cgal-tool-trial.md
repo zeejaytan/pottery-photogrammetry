@@ -8,9 +8,11 @@ before ticket 03 is rewritten around it (`../spec.md`, "Method and tool"). No pi
 
 **Blocked by:** None (can start immediately)
 
-**Status:** ready-for-agent
+**Status:** in-progress
+**Working in:** chat on Thinkbook16 (2026-12-19)
+**Branch:** 05-cgal-tool-trial, in /c/PR/worktrees/pottery-photogrammetry/05
+**Worker:** opencode-go/deepseek-v4.1-flash
 
-**Worker:** unassigned
 
 **Budget:** small 3
 
