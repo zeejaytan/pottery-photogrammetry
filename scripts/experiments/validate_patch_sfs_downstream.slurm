@@ -76,7 +76,7 @@ if [[ ! -f "$SIF" ]]; then
     echo "ERROR: Apptainer image not found: $SIF" >&2
     exit 1
 fi
-APPTAINER="${APPTAINER:-apptainer}"
+APPTAINER="${APPTAINER:-/apps/easybuild-2022/easybuild/software/Compiler/GCCcore/11.3.0/Apptainer/1.3.3/bin/apptainer}"
 
 # Build the two headless binaries directly from the root CMakeLists.txt inside the SIF.
 echo "=== Building MeshPreprocessingHeadless and EdgeLineExtractionHeadless ==="
@@ -187,9 +187,9 @@ for PIECE in "${PIECES[@]}"; do
             fi
             AXIS_FILE="$STAGE/Dataset/Axes/${PIECE}_Axis.xyz"
             echo "--- $PIECE $VARIANT build $BUILD: mesh+edgeline ---"
-            "$APPTAINER" exec --bind "/data:/data,$SRC:$SRC,$RUN_DIR:$RUN_DIR" --pwd "$STAGE" "$SIF" \
+            "$APPTAINER" exec --bind "/data:/data,$SRC:$SRC" --pwd "$STAGE" "$SIF" \
                 bash -lc "export POT_NAME='$POT'; export SFS_AXIS_FILE='$AXIS_FILE'; unset NURBS_OUTPUT_BASE; \
-                '$MESH_BIN' && export POT_NAME='$POT'; '$EDGE_BIN'" \
+                '$MESH_BIN' && '$EDGE_BIN'" \
                 > "$PIECE_OUT/logs/${VARIANT}_b${BUILD}_run.log" 2>&1
             OUTDIR="$PIECE_OUT/$VARIANT/b${BUILD}"
             mkdir -p "$OUTDIR"
