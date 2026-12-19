@@ -11,7 +11,7 @@ reading guide. Reported only; never applied to any mesh. Ported from ticket 02 r
 **Blocked by:** 23 (board scale/reference), 25 (board-scaled meshes with sidecars),
 28 (plate measurement JSON)
 
-**Status:** ready-for-agent
+**Status:** resolved
 
 **Worker:** unassigned
 
@@ -53,3 +53,7 @@ Do not change the applied scale factor, sidecars, meshes, or `measure_base.py` o
 - [ ] With a synthetic board sidecar and plate measurement the printed table has the board
   value, absolute and rim-free readings and their percentages, matching independent arithmetic.
 - [ ] `long_units <= short_units` gives `n/a`; missing files give the skip message and exit 0.
+
+## Comments
+
+- 2026-12-19, opencode-go/deepseek-v4.1-flash: added board_plate_crosscheck.py and hooked it into scale_from_board.py; synthetic measurement test printed absolute/rim-free %, n/a for long<=short, and exit 0.

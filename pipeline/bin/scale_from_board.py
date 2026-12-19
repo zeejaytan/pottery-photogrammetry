@@ -77,6 +77,17 @@ def main() -> int:
         print("  NOTHING SCALED. Either there are no meshes yet, or scale_mesh.py refused.")
     else:
         print(f"  {scaled} mesh(es) written in millimetres with header and .scale.json provenance.")
+    # Rim-independent cross-check against the blue base plate; reported, never applied.
+    bm = work_dir / "base_measurement.json"
+    sides = sorted(dense.glob("*_mm.scale.json"))
+    print("\n=== cross-check against the blue base plate (rim-independent) ===")
+    if bm.is_file() and sides:
+        subprocess.run([
+            sys.executable, str(Path(__file__).parent / "board_plate_crosscheck.py"),
+            "--base-measurement", str(bm), "--scale-sidecar", str(sides[0]),
+        ])
+    else:
+        print("  no plate measurement to compare against -- rim-independent check skipped.")
     # A refusal is a valid result and the chain continues unscaled (MILo scale_from_board.slurm:163-165).
     return 0
 
