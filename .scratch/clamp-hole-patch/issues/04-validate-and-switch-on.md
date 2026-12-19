@@ -7,16 +7,15 @@ contact sheet the conservator signs off.
 
 **Answers:** U23
 
-**Blocked by:** 03
+**Blocked by:** None (tickets 01, 03, 05 resolved)
 
-**Status:** needs-info — waits on ticket 03
+**Status:** ready-for-agent
 
 **Worker:** unassigned
 
 **Budget:** medium 5
 
-**Hand-over:** Sonnet — runs existing tools and reports numbers and pictures; any code it
-turns out to need goes back as a DeepSeek ticket
+**Hand-over:** DeepSeek V4.1 Flash on OpenCode Go (`dsh-opencode-go/deepseek-v4.1-flash`) — builds the validation scripts, Slurm batch files, contact-sheet renderer and unit tests under `scripts/experiments/`; lead verifies via hidden acceptance check, runs the Spartan jobs, checks results, and only switches on `pipeline_config.yaml` after conservator sign-off
 
 **Needs-eye:** `pottery-photogrammetry/artifacts/clamp-hole-patch/04/contact_sheet/` — one
 before/after close-up per hole, patched surface in a different colour and the inferred edge
@@ -93,6 +92,82 @@ edge, with the inferred edge drawn. Staged as a visual-qa pair only if the conse
 - Whatever the outcome: update U23's boxes and "Where it stands"
   (`C:/PR/intent/U23-does-patching-clamp-holes-stop-false-break-edges.md`) with the date, and
   rebuild the board.
+
+## Worker deliverables (code & Slurm scaffolding, `scripts/experiments/` only)
+
+This dispatch builds the offline-testable validation suite, Slurm batch scripts, contact-sheet renderer, and `unittest` tests under `scripts/experiments/`. All Python scripts must be Python 3.9+ compatible and use only stdlib + `numpy`, `scipy`, `trimesh`, `yaml`, `cv2` (`opencv-python-headless`), and `pipeline.lib` / `pipeline.bin`. **Do not import `PIL`/`Pillow`** (`$REMOTE_ROOT/envs/pipeline` has `opencv-python-headless`, not Pillow).
+
+1. **`scripts/experiments/validate_patch_known_answer.py`**
+   - CLI flags:
+     - `--raw-mesh <ply>` (default `/data/gpfs/projects/punim2657/Rabati2025/17062025/A03/work_colmap_openmvs/dense_fixed/scene_refined_mesh.ply`)
+     - `--scale-json <json>` (default beside `--raw-mesh`: `scene_refined_mm.scale.json`)
+     - `--mm-per-unit <float>` (overrides scale json; required finite positive if `--scale-json` is not used)
+     - `--sherd-dir <dir>` (alternative to `--raw-mesh`: load `*.ply` directly, scaled by `--mm-per-unit`, defaulting to `1.0` when `--sherd-dir` is used)
+     - `--stubs-csv <csv>` (optional Ticket 01 `clamp_stubs_a03.csv` for exclusion zones)
+     - `--out-dir <dir>` (required)
+     - `--config <yaml>` (optional pipeline config YAML)
+     - `--max-sherds <int>` (default `0` = all)
+     - `--seed <int>` (default `42`)
+   - Sherd extraction for `--raw-mesh`: load with `trimesh.load(..., process=False)`, split into connected components (`only_watertight=False`), scale vertices by `mm_per_unit`, keep watertight components (0 boundary loops, excluding the open base plate and avoiding `split_sherds.py`'s `break_long_edge_bridges` artifacts from Ticket 01) with `>= 2000` vertices, sorted by descending vertex count as `sherd_01..sherd_N`.
+   - Real-defect exclusion: exclude any candidate site within `10.0 mm` of existing boundary loops, `--stubs-csv` clusters (if provided), or `defect_detect.detect_stubs` / `detect_closed_patches` detections on the sherd.
+   - Known-answer test cases per sherd (each patched through `pipeline.bin.patch_clamp_holes.main([...])` on an isolated single-sherd input dir with `--mm-per-unit 1`, never modifying inputs; save `cases/<case_id>/{before.ply,after.ply,removed.ply,record.json,meta.json}`):
+     - `hole_face`: up to 5 places on clean face (`vertex_fold_deg <= 35 deg` within radius + 5 mm), spanning at least 3 distinct diameters (`[4, 8, 12, 16, 20]` mm, small/medium/large).
+     - `hole_edge`: up to 5 places straddling connected fold-vertex runs (`vertex_fold_deg` from `scripts/experiments/render_fold.py`, selecting both sharp `> 65 deg` and worn `45–65 deg` runs when available), removing faces on both sides so 1 simple loop touches 2 surfaces; diameters spanning at least 3 sizes (`[6, 10, 14, 18, 22]` mm, clipped safely to sherd size).
+     - `hole_through_wall`: up to 3 notches through the wall at well-photographed break edges (where opposite face is within `<= 15 mm`), removing inner + break + outer faces to form 1 loop touching 3 surfaces; 3 distinct sizes (`[10, 15, 22]` mm).
+     - `synthetic_stub` (Spec Decision 10): up to 2 places on clean face, grafting a manifold protruding clamp-like boss/frustum with concave collar (heights `6 mm` and `16 mm`, base diameter `8–12 mm`), saving original clean faces under the footprint as `removed.ply`.
+     - `synthetic_closed_patch` (Spec Decision 10): up to 2 places on clean face — one geometric hump (`+2.5 mm` Gaussian bump, diameter `10 mm`, no `n_views`) and one smooth unobserved patch (`0.0 mm` deviation, diameter `10 mm`, `vertex_attributes["n_views"] = 0` inside disk and `20` outside), saving original undeformed faces as `removed.ply`.
+   - Exact metrics per case (all in mm):
+     - Reload `after.ply` via `hole_patch.load_ply_with_attributes` and verify `origin` and `inferred_edge` attributes exist.
+     - For every patched vertex (`origin == 1`): closest point `q` on `removed.ply` (`trimesh.proximity.closest_point`), outward unit normal `n` of that removed face, `signed_dist = dot(p - q, n)` (positive = outward bulge, negative = inward dip).
+     - Compute `median_abs_dev_mm`, `p95_outward_mm` (`np.percentile(signed_dist, 95)`), `max_outward_mm`, `deepest_dip_mm` (`min(signed_dist)`), `scan_noise_mm` (vertex-weighted pooled RMS of `surfaces[j]["rms_mm"]` from Ticket 03's JSON record for that defect; also store `surface_rms_list_mm` in `meta.json`), `repaired_smoothness_rms_mm`, `surrounding_face_rms_mm`.
+     - For `hole_edge` and `hole_through_wall`: extract real edge vertices from `removed.ply` (fold vertices from original mesh inside the cut), compute Euclidean distance from each `inferred_edge == 1` vertex to nearest real edge vertex/segment -> `edge_dist_median_mm`, `edge_dist_max_mm`, `n_inferred_edge_verts`; and `edge_shape_median_mm` = median `signed_dist` over `origin == 1` vertices within `3.0 mm` of the real edge (positive = sharper, negative = rounder).
+     - Pass gate per case: `outcome == "repaired"`, `not failed`, `p95_outward_mm <= scan_noise_mm`; and for `hole_edge` / `hole_through_wall` also `n_inferred_edge_verts > 0`, `edge_dist_median_mm <= 0.5`, and `abs(edge_shape_median_mm) <= scan_noise_mm`. Also record `smoothness_ok` (`repaired_smoothness_rms_mm <= max(surrounding_face_rms_mm, scan_noise_mm)`).
+   - Outputs:
+     - `<out-dir>/test1_results.csv` with columns: `case_id, sherd, kind, size_bucket, target_diameter_mm, measured_span_mm, outcome, failed, n_surfaces, n_patched_verts, median_abs_dev_mm, p95_outward_mm, max_outward_mm, deepest_dip_mm, scan_noise_mm, n_inferred_edge_verts, edge_dist_median_mm, edge_dist_max_mm, edge_shape_median_mm, repaired_smoothness_rms_mm, surrounding_face_rms_mm, smoothness_ok, large, passed`.
+     - `<out-dir>/test1_summary.json` (pass/total grouped by `(kind, size_bucket)` — NO averaging across kinds or sizes — plus per-case metadata).
+
+2. **`scripts/experiments/validate_patch_sfs_downstream.py`**
+   - Subcommand `prepare`:
+     - Copies `<piece>_Mesh_DS.obj` (or `_Mesh.obj`) from read-only corpus into `--work-dir` (never modifies corpus), converts to PLY, checks bbox max extent is in `[20.0, 400.0]` mm (refuses non-mm units cleanly with non-zero exit).
+     - Runs `patch_clamp_holes.py --mm-per-unit 1` and writes `<piece>_gap_report.json` (gap sizes, kinds, outcomes).
+     - If ANY defect `failed` (CLI exit 3) or 0 defects found/repaired, writes the report and exits `3` immediately (fail-stop: never works around a Ticket 03 fault).
+     - Otherwise exports patched OBJ (`patched_corpus/Mesh/<Pot>/<Piece>_Mesh.obj`), constructs patched PCD (`patched_corpus/Point/<Pot>/<Piece>_Point.pcd`) keeping ALL original corpus cloud points (excluding points within `0.2 mm` of any removed faces if faces were removed) bit-for-bit plus deterministically area-sampling the `origin == 1` patched faces at the original cloud's areal density (`N_orig / area_orig`, with outward face normals, writing standard PCL `x y z normal_x normal_y normal_z` PCD), copies `<Piece>_Axis.xyz` into `patched_corpus/Axes/`, and records point counts and corpus MD5s.
+   - Subcommand `evaluate`:
+     - Loads 3 original `Breakline_0.pcd` builds, 3 patched `Breakline_0.pcd` builds, optional author `Breakline_0.pcd`, original mesh, patched PLY (`origin`, `inferred_edge`), and gap report.
+     - Computes original 3-build run-to-run spread (pairwise symmetric Hausdorff & median distance in mm) and patched 3-build spread.
+     - Computes false edgeline segment along the gap (Bl0 points within `2.0 mm` of the gap rim / patch interior, excluding any inferred-edge zone where the gap touches a real break): point count and polyline length for each of the 6 builds.
+     - Computes new segment at patch rim (Bl0 points in patched builds within `2.0 mm` of the patch boundary `origin == 0` adjacent to `origin == 1`, away from real break edges, and farther than `max(2.0, orig_spread_mm)` from all original Bl0 builds).
+     - If the gap touches a real break (`n_inferred_edge > 0`): separately reports the Bl0 segment along the inferred edge (length in mm and median/p95 distance to authors' Bl0, NEVER mixed into the edgeline score).
+     - Pass verdict: false gap segment present in all 3 original builds and absent in all 3 patched builds, AND 0 new rim segments in all 3 patched builds.
+     - Renders Bl0 over the mesh (original vs patched) at a view directly facing the gap using `cv2` z-buffer rasterizer (`<out-dir>/<piece>_bl0_compare.png`).
+
+3. **`scripts/experiments/render_patch_contact_sheet.py`**
+   - Reads case directories from `--test1-dir`, optional `--test2-dir`, optional `--real-a03-plain-dir`, and optional `--real-a03-carved-dir`, and writes into `--out-dir`:
+     - Per-defect high-res before/after PNGs, paged multi-panel contact sheet PNGs (`sheet_01_large.png`, etc., each `< 8 MB`), `manifest.csv`, and `index.json`.
+     - Ordering: `large == True` defects FIRST (sorted by descending span/protrusion), then remaining defects.
+     - Visual encoding (orthographic z-buffer triangle rasterizer via `cv2`): scanned faces (`origin == 0`) neutral shaded grey, patched faces (`origin == 1`) distinct warm orange/amber (`RGB ~(235, 130, 35)`), inferred edge (`inferred_edge == 1`) bright cyan/yellow drawn on top with z-bias, 5 mm scale bar, legible label (`case_id | kind | span mm | outcome | LARGE`).
+     - Views: `face` defects get 1 Before/After pair (facing the hole/defect along mean normal); `edge` and `through-wall` defects get **2** Before/After pairs (facing the hole, AND looking along the rebuilt edge with the inferred edge drawn).
+
+4. **`scripts/experiments/validate_patch_a03.slurm`**
+   - `#SBATCH --account=punim2657`, `--partition=sapphire,cascade`, `--time=04:00:00`, `--mem=64G`, `--cpus-per-task=8`, `--job-name=patch_val_a03`.
+   - Conventions matching `hole_census.slurm` / `cgal_fill_trial.slurm`: absolute existing `RUN_DIR` (`$1` or env), tees log to `$RUN_DIR/logs/`, unpacks `$SOURCE_COMMIT` via `git archive` from `${CANONICAL:-$PROJECT_ROOT}`, uses `$PROJECT_ROOT/envs/pipeline/bin/python`.
+   - Runs: (a) Test 1 known-answer suite on A03 plain raw mesh (`validate_patch_known_answer.py`); (b) real A03 plain 10 watertight sherds repaired with `patch_clamp_holes.py --mm-per-unit 1 --colmap-sparse "$A03_SPARSE" --masks-dir "$A03_MASKS" --colmap-mm-per-unit "$MM_PER_UNIT" --visibility-max-views "${VISIBILITY_MAX_VIEWS:-36}"` (allow exit 3 to be recorded without skipping contact sheet rendering, while preserving non-zero exit status if any failed); (c) real A03 carved sherds if `A03_CARVED_DIR` is set and exists; (d) `render_patch_contact_sheet.py` writing `$RUN_DIR/out/contact_sheet/`.
+
+5. **`scripts/experiments/validate_patch_sfs_downstream.slurm`**
+   - `#SBATCH --account=punim2657`, `--partition=sapphire,cascade`, `--time=02:00:00`, `--mem=32G`, `--cpus-per-task=8`, `--job-name=patch_val_sfs`.
+   - Accepts `RUN_DIR` (`$1` or env), unpacks pottery-photogrammetry `$SOURCE_COMMIT`, sources `/data/gpfs/projects/punim2657/agent/pr-workspace/scripts/run_from_commit.sh /data/gpfs/projects/punim2657/sfs_preprocessing "$SFS_COMMIT" "$RUN_DIR"` to unpack SfS++ on node-local disk `$SRC`, builds `MeshPreprocessingHeadless` and `EdgeLineExtractionHeadless` from root `CMakeLists.txt` inside `/data/gpfs/projects/punim2657/sfs_preprocessing/pcl_191_nurbs.sif` (NEVER `build.sh --target nurbs` — Ticket 282!).
+   - Records corpus input MD5s before and after (asserts corpus unchanged).
+   - Runs `validate_patch_sfs_downstream.py prepare` on `Pot_C_Piece_01` and `Pot_J_Piece_01`; if exit 3 (`failed` defect), stops cleanly and exits 3 (no workaround).
+   - Stages 3 original builds via `$SRC/scripts/stage_piece.sh` (default corpus) and 3 patched builds via `SFS_CORPUS="$RUN_DIR/work/patched_corpus" "$SRC/scripts/stage_piece.sh"`, runs `MeshPreprocessingHeadless` (with `POT_NAME` and `SFS_AXIS_FILE`) and `EdgeLineExtractionHeadless` (with `POT_NAME`) for all 6 builds per piece, saves Breaklines/Surfaces/logs into `$RUN_DIR/out/test2/`, runs `validate_patch_sfs_downstream.py evaluate`, and deletes stage trees writing `$RUN_DIR/out/GEOMETRY_DELETED.txt`.
+
+6. **`scripts/experiments/test_validate_patch.py`** (`unittest` suite, offline, no Spartan/Apptainer/Pillow)
+   - Tests Test 1 known-answer cuts (face, sharp/worn edge, through-wall, synthetic stub, synthetic closed patch) and exact signed-distance / edge-distance / edge-shape / pass-gate logic.
+   - Tests Test 2 `prepare` (mm bbox check rejects metre-scale OBJ, fail-stop on `failed` mesh, bit-for-bit original cloud preservation + patch sampling in patched PCD) and `evaluate` (3x original spread, pass when gap Bl0 gone in all 3 patched builds, fail if gap Bl0 remains in 1 build or new rim segment appears).
+   - Tests Test 3 `render_patch_contact_sheet.py` (PNG outputs > 10 KB, `large` first ordering, 1 view for `face` / 2 views for `edge` & `through-wall`, distinct colour on `origin == 1` faces, `manifest.csv` & `index.json`).
+
+## Must not change
+
+`pipeline/` (including `pipeline/config/pipeline_config.yaml`, `patch_clamp_holes.enabled` MUST stay `false`), `Rabati2025/`, `sfs_main/original_samples/`, `intent/U23-*.md`. The worker does NOT run SSH, Slurm, commit, or push.
 
 ## Acceptance
 
