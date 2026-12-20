@@ -6,9 +6,9 @@
 
 **Blocked by:** None (Ticket 32 merged)
 
-**Status:** ready-for-agent
-**Working in:** none
-**Branch:** none
+**Status:** in-progress
+**Working in:** chat on Thinkbook16 (2026-12-20)
+**Branch:** 33-fix-cgal-vertex-link-crash, in /c/PR/worktrees/pottery-photogrammetry/33
 **Worker:** DeepSeek
 
 **Budget:** medium 5
