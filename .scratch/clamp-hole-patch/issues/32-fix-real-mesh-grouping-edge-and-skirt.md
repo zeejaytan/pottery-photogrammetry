@@ -6,9 +6,11 @@
 
 **Blocked by:** None (Ticket 31 merged)
 
-**Status:** ready-for-agent
+**Status:** in-progress
+**Working in:** chat on Thinkbook16 (2026-12-20)
+**Branch:** 32-fix-real-mesh-grouping-edge-and-skirt, in /c/PR/worktrees/pottery-photogrammetry/32
+**Worker:** opencode-go/deepseek-v4.1-flash
 
-**Worker:** unassigned
 
 **Budget:** medium 5
 
