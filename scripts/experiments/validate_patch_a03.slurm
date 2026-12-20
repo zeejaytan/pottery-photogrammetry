@@ -44,8 +44,16 @@ SHEET_PY="$CODE_ROOT/scripts/experiments/render_patch_contact_sheet.py"
 PATCH_CLI="$CODE_ROOT/pipeline/bin/patch_clamp_holes.py"
 
 DATA_DIR="${A03_DATA_DIR:-/data/gpfs/projects/punim2657/Rabati2025/17062025/A03/work_colmap_openmvs}"
-PLAIN_MESH="${A03_PLAIN_MESH:-$DATA_DIR/dense_fixed/scene_refined_mesh.ply}"
-SCALE_JSON="${A03_SCALE_JSON:-$(dirname "$PLAIN_MESH")/scene_refined_mm.scale.json}"
+PLAIN_MESH="${A03_PLAIN_MESH:-$DATA_DIR/dense_eroded/scene_refined_mesh.ply}"
+if [[ -z "${A03_SCALE_JSON:-}" ]]; then
+    if [[ -f "$(dirname "$PLAIN_MESH")/scene_refined_mm.scale.json" ]]; then
+        SCALE_JSON="$(dirname "$PLAIN_MESH")/scene_refined_mm.scale.json"
+    else
+        SCALE_JSON="$DATA_DIR/dense_fixed/scene_refined_mm.scale.json"
+    fi
+else
+    SCALE_JSON="$A03_SCALE_JSON"
+fi
 A03_SPARSE="${A03_SPARSE:-$(dirname "$PLAIN_MESH")/sparse}"
 A03_MASKS="${A03_MASKS:-$(dirname "$PLAIN_MESH")/masks/openmvs}"
 STUBS_CSV="${A03_STUBS_CSV:-}"
