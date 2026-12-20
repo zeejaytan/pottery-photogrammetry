@@ -408,8 +408,11 @@ def group_surfaces(V, normals, ring_vertices, group_spread_deg=45.0, surface_spl
         raise RuntimeError("too few ring vertices for surface grouping")
     N = _unit_normals(normals[ring_vertices])
     n_members = len(ring_vertices)
+    spread_limit = float(group_spread_deg) - 1e-6
     chosen = None
     chosen_labels = None
+    # Pass 1 (strict): every ring normal must lie inside group_spread_deg of its
+    # cluster mean.  Clean synthetic meshes keep the exact historical behaviour.
     for k in (1, 2, 3):
         if k > n_members:
             continue
@@ -425,10 +428,51 @@ def group_surfaces(V, normals, ring_vertices, group_spread_deg=45.0, surface_spl
             angs = np.degrees(np.arccos(np.clip(mem @ mean_n, -1.0, 1.0)))
             # Strictly inside the limit: a perfectly sharp 90-degree edge sits exactly
             # 45 degrees from a bisector mean and must remain two surfaces.
-            if float(np.max(angs)) >= float(group_spread_deg) - 1e-6:
+            if float(np.max(angs)) >= spread_limit:
                 ok = False
                 break
         if ok:
+            chosen = (labels, centers, k)
+            break
+    if chosen is None:
+        # Pass 2 (robust): tolerate a small fraction of noisy rim normals.  Each
+        # non-empty cluster needs enough members, its 90th-percentile angular spread
+        # must stay inside the limit, and at least 90% of ring normals overall must
+        # lie within the limit of their assigned cluster mean.
+        min_cluster = max(3, int(0.05 * n_members))
+        for k in (1, 2, 3):
+            if k > n_members:
+                continue
+            labels, centers = _kmeans_unit(N, k, seed=12345 + k)
+            ok = True
+            cluster_means = []
+            for j in range(k):
+                mem = N[labels == j]
+                if len(mem) == 0:
+                    cluster_means.append(None)
+                    continue
+                if len(mem) < min_cluster:
+                    ok = False
+                    break
+                mean = mem.mean(axis=0)
+                mean_n = mean / max(float(np.linalg.norm(mean)), 1e-15)
+                cluster_means.append(mean_n)
+                angs = np.degrees(np.arccos(np.clip(mem @ mean_n, -1.0, 1.0)))
+                if float(np.percentile(angs, 90)) >= spread_limit:
+                    ok = False
+                    break
+            if not ok:
+                continue
+            inlier_count = 0
+            for i in range(n_members):
+                mean_n = cluster_means[int(labels[i])]
+                if mean_n is None:
+                    continue
+                ang = math.degrees(math.acos(max(-1.0, min(1.0, float(N[i] @ mean_n)))))
+                if ang <= float(group_spread_deg):
+                    inlier_count += 1
+            if float(inlier_count) / float(max(1, n_members)) < 0.90:
+                continue
             chosen = (labels, centers, k)
             break
     if chosen is None:
@@ -464,9 +508,19 @@ def group_surfaces(V, normals, ring_vertices, group_spread_deg=45.0, surface_spl
     vertex_labels = np.argmax(N @ final_normals.T, axis=1)
     surfaces = []
     for j, g in enumerate(merged):
-        mem_ring = [ring_vertices[i] for i, lab in enumerate(vertex_labels) if int(lab) == j]
-        pts = V[np.asarray(mem_ring, dtype=np.int64)]
         member_idx = [i for i, lab in enumerate(vertex_labels) if int(lab) == j]
+        if member_idx:
+            angs_g = np.degrees(np.arccos(np.clip(
+                N[np.asarray(member_idx, dtype=np.int64)] @ g["normal"], -1.0, 1.0
+            )))
+            inlier_idx = [
+                i for i, ang in zip(member_idx, angs_g)
+                if float(ang) <= float(group_spread_deg)
+            ]
+            if len(inlier_idx) >= 6:
+                member_idx = inlier_idx
+        mem_ring = [ring_vertices[i] for i in member_idx]
+        pts = V[np.asarray(mem_ring, dtype=np.int64)]
         member_normals = N[np.asarray(member_idx, dtype=np.int64)] if member_idx else None
         surf = fit_quadric_surface(pts, g["normal"], point_normals=member_normals)
         surf["id"] = j
@@ -797,6 +851,131 @@ def local_plane_rms_median(Vmm, sample_indices, radius=3.0):
 # --------------------------------------------------------------------------------------
 # Defect repair core
 # --------------------------------------------------------------------------------------
+
+def _smooth_rim_edge_labels(labels, min_run_frac=0.05):
+    """Remove short cyclic label runs from rim-edge surface labels.
+
+    A cyclic label sequence is already clean when it has transitions and every
+    unordered adjacent pair has exactly two transitions.  Otherwise the shortest
+    runs below `min_run_frac` of the rim length are absorbed into a neighbouring
+    run (the common neighbour when both sides agree, else the longer neighbour).
+    If a pair still has more than two transitions afterwards, the shortest run
+    whose absorption reduces the transition count while preserving every present
+    surface label is merged, up to `k` iterations.
+    """
+    labels = [int(x) for x in labels]
+    k = len(labels)
+    if k == 0:
+        return []
+    min_run = max(2, int(round(float(min_run_frac) * k)))
+
+    def transitions_of(labs):
+        n = len(labs)
+        trs = []
+        for i in range(n):
+            a = labs[(i - 1) % n]
+            b = labs[i]
+            if a != b:
+                trs.append((i, a, b))
+        return trs
+
+    def pair_transitions(labs):
+        pairs = {}
+        for i, a, b in transitions_of(labs):
+            key = (min(a, b), max(a, b))
+            pairs.setdefault(key, []).append((i, a, b))
+        return pairs
+
+    def is_clean(labs):
+        trs = transitions_of(labs)
+        if not trs:
+            return False
+        return all(len(v) == 2 for v in pair_transitions(labs).values())
+
+    if is_clean(labels):
+        return list(labels)
+
+    def cyclic_runs(labs):
+        n = len(labs)
+        if n == 0:
+            return []
+        runs = [[labs[0], [0]]]
+        for i in range(1, n):
+            if labs[i] == runs[-1][0]:
+                runs[-1][1].append(i)
+            else:
+                runs.append([labs[i], [i]])
+        if len(runs) > 1 and runs[-1][0] == runs[0][0]:
+            runs[0][1] = runs[-1][1] + runs[0][1]
+            runs.pop()
+        return runs
+
+    def absorb(labs, run_pos):
+        runs = cyclic_runs(labs)
+        if len(runs) <= 1:
+            return list(labs)
+        r = runs[run_pos]
+        m = len(runs)
+        left = runs[(run_pos - 1) % m]
+        right = runs[(run_pos + 1) % m]
+        if left[0] == right[0]:
+            target = left[0]
+        elif len(left[1]) > len(right[1]):
+            target = left[0]
+        elif len(right[1]) > len(left[1]):
+            target = right[0]
+        else:
+            target = left[0]
+        out = list(labs)
+        for idx in r[1]:
+            out[idx] = target
+        return out
+
+    # Stage 1: absorb short runs while the sequence is not yet clean.
+    for _ in range(k):
+        if len(set(labels)) <= 1 or is_clean(labels):
+            break
+        runs = cyclic_runs(labels)
+        short = [
+            (len(r[1]), pos) for pos, r in enumerate(runs)
+            if len(r[1]) < min_run
+        ]
+        if not short:
+            break
+        short.sort(key=lambda item: (item[0], item[1]))
+        labels = absorb(labels, short[0][1])
+
+    # Stage 2: if any pair still has > 2 transitions, merge the shortest run whose
+    # removal lowers the transition count and keeps every present surface label.
+    for _ in range(k):
+        if len(set(labels)) <= 1:
+            break
+        pairs = pair_transitions(labels)
+        if not pairs or all(len(v) <= 2 for v in pairs.values()):
+            break
+        runs = cyclic_runs(labels)
+        present = set(labels)
+        current_ntrans = len(transitions_of(labels))
+        best = None
+        for pos, r in enumerate(runs):
+            run_label = r[0]
+            remaining_labels = set(runs[q][0] for q in range(len(runs)) if q != pos)
+            if run_label not in remaining_labels:
+                continue
+            cand = absorb(labels, pos)
+            cand_ntrans = len(transitions_of(cand))
+            if cand_ntrans >= current_ntrans:
+                continue
+            if not present.issubset(set(cand)):
+                continue
+            key = (len(r[1]), pos)
+            if best is None or key < best[0]:
+                best = (key, cand)
+        if best is None:
+            break
+        labels = best[1]
+    return list(labels)
+
 
 DEFAULTS = {
     "group_spread_deg": 45.0,
@@ -1193,6 +1372,39 @@ def repair_mesh(
         if loop_attempts > len(loops) + 20:
             break
         loop = pending_loops.pop(0)
+        # Stale/pinch loop guard: earlier defects may have filled or altered edges
+        # of a loop recorded before processing.  Verify every consecutive edge is
+        # still a single-incident boundary edge of the current Fw.
+        if len(loop) >= 2:
+            edge_cnt_fw = defaultdict(int)
+            for tri_chk in Fw:
+                a_chk, b_chk, c_chk = int(tri_chk[0]), int(tri_chk[1]), int(tri_chk[2])
+                for u_chk, v_chk in ((a_chk, b_chk), (b_chk, c_chk), (c_chk, a_chk)):
+                    key_chk = (u_chk, v_chk) if u_chk < v_chk else (v_chk, u_chk)
+                    edge_cnt_fw[key_chk] += 1
+            n_loop_chk = len(loop)
+            still_boundary = 0
+            for i_chk in range(n_loop_chk):
+                u_chk = int(loop[i_chk])
+                v_chk = int(loop[(i_chk + 1) % n_loop_chk])
+                key_chk = (u_chk, v_chk) if u_chk < v_chk else (v_chk, u_chk)
+                if edge_cnt_fw.get(key_chk, 0) == 1:
+                    still_boundary += 1
+            if still_boundary == 0:
+                # Already closed by an earlier defect: skip cleanly.
+                continue
+            if still_boundary < n_loop_chk:
+                old_set_chk = set(int(x) for x in loop)
+                best_loop_chk = None
+                best_share_chk = -1
+                for cand_chk in find_boundary_loops(Fw):
+                    share_chk = len(old_set_chk.intersection(int(x) for x in cand_chk))
+                    if share_chk > best_share_chk:
+                        best_share_chk = share_chk
+                        best_loop_chk = cand_chk
+                if best_loop_chk is None or best_share_chk <= 0:
+                    continue
+                loop = best_loop_chk
         if len(loop) < 3 or len(set(loop)) != len(loop):
             # Non-simple / unclosed loop
             center = Vw[np.asarray(loop[:max(1, len(loop))], dtype=np.int64)].mean(axis=0)
@@ -1350,32 +1562,14 @@ def repair_mesh(
             dip = 0.0
             method = "cgal-liepa"
 
-            if n_surfaces == 1:
-                # ---- Step 5: face hole ----
-                V2, F2, new_v, new_f = cg.fill_hole(Vd, Fd, loop, continuity=1)
-                # cgal_fill returns working vertices in same mm frame + new appended
-                if len(V2) > len(Vd):
-                    Vd = V2
-                # extend inferred array/set to len(Vd)
-                n_before_faces = len(Fd)
-                Fd = F2
-                # face_origin: existing faces keep origin; new faces appended origin 1
-                fo_new = np.ones(len(Fd) - len(face_origin_d), dtype=np.uint8)
-                if len(fo_new) > 0:
-                    face_origin_d = np.concatenate([face_origin_d, fo_new])
-                defect_new_vertices.update(int(x) for x in new_v)
-                defect_new_faces.update(int(x) for x in new_f)
-                # Step 8 bulge clamp against the single fitted surface
-                b_before, b_after, d_ip = _clamp_bulge(Vd, list(defect_new_vertices), surfaces, float(cfg["max_bulge_mm"]))
-                bulge_before, bulge_after, dip = b_before, b_after, d_ip
-                inferred_d = set(x for x in inferred_d if x < len(Vd))
-                defect_new_vertices_all = list(defect_new_vertices)
-            else:
-                # ---- Step 6/7: edge or through-wall hole ----
-                method = "cgal-liepa-split-edge"
+            use_face_fill = (n_surfaces == 1)
+            face_fill_surfaces = surfaces
+            k = len(loop)
+            rim_edge_labels = None
+            transitions = []
+            if n_surfaces > 1:
                 # Label each rim boundary edge by the adjacent kept face's surface
                 # normal (avoids bisector vertex normals on sharp break edges).
-                k = len(loop)
                 rim_edge_labels = []
                 edge_faces_cur = defaultdict(list)
                 for fi_e, tri_e in enumerate(Fd):
@@ -1422,14 +1616,47 @@ def repair_mesh(
                     else:
                         label = face_lab
                     rim_edge_labels.append(int(label))
-                transitions = []
+                rim_edge_labels = _smooth_rim_edge_labels(rim_edge_labels)
                 for i in range(k):
                     a = rim_edge_labels[(i - 1) % k]  # label of edge arriving at loop[i]
                     b = rim_edge_labels[i]            # label of edge leaving loop[i]
                     if a != b:
                         transitions.append((i, a, b))
                 if not transitions:
-                    raise RuntimeError("edge-entry-unclear")
+                    # Only one surface touches the actual rim (the second surface
+                    # touched ring 2 only): fall back to Step 5 face fill on the
+                    # single dominant rim surface.
+                    counts_lab = {}
+                    for lab in rim_edge_labels:
+                        counts_lab[lab] = counts_lab.get(lab, 0) + 1
+                    dominant_label = max(sorted(counts_lab.keys()), key=lambda lab: counts_lab[lab])
+                    face_fill_surfaces = [surfaces[dominant_label]]
+                    surface_kind = "face"
+                    use_face_fill = True
+
+            if use_face_fill:
+                # ---- Step 5: face hole ----
+                V2, F2, new_v, new_f = cg.fill_hole(Vd, Fd, loop, continuity=1)
+                # cgal_fill returns working vertices in same mm frame + new appended
+                if len(V2) > len(Vd):
+                    Vd = V2
+                # extend inferred array/set to len(Vd)
+                n_before_faces = len(Fd)
+                Fd = F2
+                # face_origin: existing faces keep origin; new faces appended origin 1
+                fo_new = np.ones(len(Fd) - len(face_origin_d), dtype=np.uint8)
+                if len(fo_new) > 0:
+                    face_origin_d = np.concatenate([face_origin_d, fo_new])
+                defect_new_vertices.update(int(x) for x in new_v)
+                defect_new_faces.update(int(x) for x in new_f)
+                # Step 8 bulge clamp against the single fitted surface
+                b_before, b_after, d_ip = _clamp_bulge(Vd, list(defect_new_vertices), face_fill_surfaces, float(cfg["max_bulge_mm"]))
+                bulge_before, bulge_after, dip = b_before, b_after, d_ip
+                inferred_d = set(x for x in inferred_d if x < len(Vd))
+                defect_new_vertices_all = list(defect_new_vertices)
+            else:
+                # ---- Step 6/7: edge or through-wall hole ----
+                method = "cgal-liepa-split-edge"
                 # Group transitions by unordered surface pair.
                 pairs = defaultdict(list)
                 for i, a, b in transitions:

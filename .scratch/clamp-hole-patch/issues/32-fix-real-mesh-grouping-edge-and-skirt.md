@@ -6,9 +6,11 @@
 
 **Blocked by:** None (Ticket 31 merged)
 
-**Status:** ready-for-agent
+**Status:** resolved
+**Working in:** chat on Thinkbook16 (2026-12-20)
+**Branch:** 32-fix-real-mesh-grouping-edge-and-skirt, in /c/PR/worktrees/pottery-photogrammetry/32
+**Worker:** opencode-go/deepseek-v4.1-flash
 
-**Worker:** unassigned
 
 **Budget:** medium 5
 
@@ -73,9 +75,81 @@ Keep all 23 existing tests passing and add:
 
 ## Acceptance
 
-- [ ] All 23 existing + 4 new tests pass (`python -m unittest discover -s pipeline/tests -v`).
-- [ ] Lead's hidden acceptance check passes (`accept.py` exit 0).
-- [ ] Branch merged into `main`, pushed, worktree closed cleanly.
+- [x] All 23 existing + 4 new tests pass (`python -m unittest discover -s pipeline/tests -v`).
+- [x] Lead's hidden acceptance check passes (`accept.py` exit 0).
+- [x] Branch merged into `main`, pushed, worktree closed cleanly.
 - [ ] Ticket 04 Spartan validation jobs re-run against the fixed code.
 
 ## Comments
+
+### Write-back (2026-12-20)
+
+Files modified (all inside `C:/PR/worktrees/pottery-photogrammetry/32`, branch `32-fix-real-mesh-grouping-edge-and-skirt`):
+- `pipeline/lib/hole_patch.py` — strict + robust `group_surfaces` pass, quadric outlier exclusion, `_smooth_rim_edge_labels` cyclic smoothing, Step 6 single-rim-surface face-fill fallback, stale/pinch boundary-loop guard at the top of the defect loop.
+- `pipeline/lib/cgal_fill.py` — `fill_hole` catches the pinch/figure-8 border-loop error, verifies loop edges are single-incident boundary edges in `Fused`, and falls back to `fill_polyline` + orientation/degenerate-drop/colliding-diagonal split + CGAL `refine` + `fair`, mapped back to caller vertex indices with original vertices/faces preserved.
+- `pipeline/lib/defect_detect.py` — geometry-only closed-patch fallback fits `_reference_frame_for_region` and expands across `adj_keep` within 4 mm on non-stub, fold <= 35.0 vertices with `abs(height_above_ref) >= 0.15 mm`, then applies the final 1-ring; area/perimeter guards kept.
+- `pipeline/tests/test_hole_patch.py` — 4 new offline regression tests added (23 existing kept).
+
+Constraints observed: no changes to `pipeline/config/pipeline_config.yaml` (`patch_clamp_holes.enabled` remains `false`), `pipeline/bin/split_sherds.py`, `pipeline/lib/mesh_splitter.py`, `pipeline/requirements.txt`, or `scripts/experiments/`; no new `PIL`/`Pillow` or `rtree` imports (pre-existing `except ImportError` PIL fallback in `defect_detect._read_mask_gray` untouched); Python 3.9+ syntax; no commit, push, SSH, or Slurm submission.
+
+Full test suite output (`python -m unittest discover -s pipeline/tests -v`, exit 0):
+
+```
+test_bumpy_closed_patch_geometry_fallback (test_hole_patch.HolePatchTests.test_bumpy_closed_patch_geometry_fallback) ... ok
+test_clean_sharp_edge_non_regression (test_hole_patch.HolePatchTests.test_clean_sharp_edge_non_regression) ... ok
+test_cli_exit_3_on_failed_defect (test_hole_patch.HolePatchTests.test_cli_exit_3_on_failed_defect) ... ok
+test_cli_exit_3_on_non_manifold_rim (test_hole_patch.HolePatchTests.test_cli_exit_3_on_non_manifold_rim) ... ok
+test_cli_missing_mm_per_unit_refuses (test_hole_patch.HolePatchTests.test_cli_missing_mm_per_unit_refuses) ... ok
+test_cli_out_dir_equal_in_dir_refuses (test_hole_patch.HolePatchTests.test_cli_out_dir_equal_in_dir_refuses) ... ok
+test_curved_thin_sherd_no_false_stubs_and_fills_gap (test_hole_patch.HolePatchTests.test_curved_thin_sherd_no_false_stubs_and_fills_gap) ... ok
+test_curved_thin_sherd_real_stub_still_detected (test_hole_patch.HolePatchTests.test_curved_thin_sherd_real_stub_still_detected) ... ok
+test_edge_entry_smoothing_and_face_fallback (test_hole_patch.HolePatchTests.test_edge_entry_smoothing_and_face_fallback) ... ok
+test_edge_fill_colliding_interior_diagonal_and_cgal_precheck (test_hole_patch.HolePatchTests.test_edge_fill_colliding_interior_diagonal_and_cgal_precheck) ... ok
+test_edge_stub (test_hole_patch.HolePatchTests.test_edge_stub) ... ok
+test_face_hole (test_hole_patch.HolePatchTests.test_face_hole) ... ok
+test_face_stub (test_hole_patch.HolePatchTests.test_face_stub) ... ok
+test_finish_failed_rollback_no_index_error (test_hole_patch.HolePatchTests.test_finish_failed_rollback_no_index_error) ... ok
+test_geometry_closed_patch_hump_skirt_repaired (test_hole_patch.HolePatchTests.test_geometry_closed_patch_hump_skirt_repaired) ... ok
+test_group_surfaces_tolerates_noisy_rim_outliers (test_hole_patch.HolePatchTests.test_group_surfaces_tolerates_noisy_rim_outliers) ... ok
+test_large_face_hole (test_hole_patch.HolePatchTests.test_large_face_hole) ... ok
+test_open_sheet_outline (test_hole_patch.HolePatchTests.test_open_sheet_outline) ... ok
+test_origin_and_inferred_edge_reload_and_input_unchanged (test_hole_patch.HolePatchTests.test_origin_and_inferred_edge_reload_and_input_unchanged) ... ok
+test_pinch_vertex_bowtie_loops_repaired (test_hole_patch.HolePatchTests.test_pinch_vertex_bowtie_loops_repaired) ... ok
+test_scale_sidecar_carried (test_hole_patch.HolePatchTests.test_scale_sidecar_carried) ... ok
+test_sharp_edge_hole (test_hole_patch.HolePatchTests.test_sharp_edge_hole) ... ok
+test_smooth_closed_patch_visibility_driven (test_hole_patch.HolePatchTests.test_smooth_closed_patch_visibility_driven) ... ok
+test_through_wall_hole (test_hole_patch.HolePatchTests.test_through_wall_hole) ... ok
+test_varying_wear_edge_hole (test_hole_patch.HolePatchTests.test_varying_wear_edge_hole) ... ok
+test_visibility_occlusion (test_hole_patch.HolePatchTests.test_visibility_occlusion) ... ok
+test_worn_edge_hole (test_hole_patch.HolePatchTests.test_worn_edge_hole) ... ok
+
+----------------------------------------------------------------------
+Ran 27 tests in 134.520s
+
+OK
+```
+
+Caveats:
+- Spartan validation jobs (Ticket 04) were not re-run from this worker session (no SSH/Slurm allowed here).
+- The ring-2-only second-surface fallback regression uses a constructed radial annulus fixture; the pinch/bowtie regression uses a subdivided sphere with two wedges of faces removed around a shared vertex.
+- `cgal_fill.fill_hole` primary path is unchanged for ordinary loops; only the pinch/bowtie border-loop error enters the `fill_polyline` fallback.
+
+Compliance table:
+
+| requirement | met | evidence |
+| --- | --- | --- |
+| 1a. Strict pass first for k in (1,2,3), preserving clean synthetic behaviour (90-degree edge stays k=2) | yes | `hole_patch.py:404-437`; `test_group_surfaces_tolerates_noisy_rim_outliers`; `test_sharp_edge_hole` |
+| 1b. Robust pass with min cluster `max(3,int(0.05*n_members))`, 90th-pct < spread limit, >=90% inliers, smallest passing k, else surfaces-unclear | yes | `hole_patch.py:438-486` |
+| 1c. Quadric fit excludes ring vertices > group_spread_deg from final group normal when >=6 inliers remain | yes | `hole_patch.py:508-531` |
+| 2a. `_smooth_rim_edge_labels` cyclic helper with clean early return, short-run absorption rules, and stage-2 >2-transition merging preserving labels | yes | `hole_patch.py:855-968`; `test_edge_entry_smoothing_and_face_fallback` |
+| 2b. Step 6 calls smoothing; empty transitions falls back to Step 5 face fill with single dominant rim surface | yes | `hole_patch.py:1619-1635`, `hole_patch.py:1641-1668`; `test_edge_entry_smoothing_and_face_fallback` |
+| 3a. Hole-patch loop guard skips closed loops and re-matches partially altered loops by most shared vertices | yes | `hole_patch.py:1373-1406` |
+| 3b. CGAL fallback verifies Fused boundary edges, uses fill_polyline + orient + degenerate drop + colliding-diagonal split + refine + fair, maps back to caller indices preserving originals | yes | `cgal_fill.py:377-480`, `cgal_fill.py:481-491`; `test_pinch_vertex_bowtie_loops_repaired` |
+| 4. Geometry-only closed-patch skirt expansion via `_reference_frame_for_region`, 4 mm bound, non-stub/fold<=35, abs(height)>=0.15, final ring, existing area/perimeter guards | yes | `defect_detect.py:1539-1566`; `test_geometry_closed_patch_hump_skirt_repaired` |
+| 5. Four new offline regression tests added and all 27 tests pass | yes | `pipeline/tests/test_hole_patch.py:799,861,905,958`; full suite output above (Ran 27 tests in 134.520s, OK) |
+| 6. Allowed-files-only boundary, config enabled false, no forbidden edits/commit/push/SSH/Slurm, Python 3.9+ without new PIL/rtree imports | yes | `git status --short` shows only the 5 allowed files; config line 232 `enabled: false` |
+| 7. Report only; full test summary, caveats, compliance table, one End state line in Comments | yes | this section |
+
+**End state:** ready
+
+- 2026-12-20 lead verification: `verified: accept.py -> exit 0, ALL_CHECKS_PASSED (5/5), 27/27 pipeline/tests OK, H4 hump skirt p95=0.0191 mm.`

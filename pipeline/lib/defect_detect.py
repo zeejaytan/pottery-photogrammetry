@@ -1532,9 +1532,36 @@ def detect_closed_patches(
         if len(comp) < int(closed_patch_min_vertices):
             continue
         comp_set = set(comp)
-        # Verify area before/after 1-ring expansion.
         expanded = set(comp_set)
-        for v in comp_set:
+        # Fit a clean surrounding reference quadric from the clay outside the seed
+        # so the hump's skirt (where height is still >= 0.15 mm above the reference)
+        # can be included before the final 1-ring cut.
+        ref = _reference_frame_for_region(
+            V, normals, tree, comp_set, normals, adj=adj_keep, fold=fold
+        )
+        if ref is not None:
+            h_ref = _height_above_reference(V, ref)
+            comp_arr = np.asarray(sorted(comp_set), dtype=np.int64)
+            comp_tree = cKDTree(V[comp_arr])
+            d_comp, _ = comp_tree.query(V, k=1)
+            skirt_ok = (
+                vertex_has_nonstub
+                & (fold <= 35.0)
+                & (np.abs(h_ref) >= 0.15)
+                & (d_comp <= 4.0)
+            )
+            q_skirt = deque(sorted(comp_set))
+            while q_skirt:
+                v = q_skirt.popleft()
+                for w in adj_keep[v]:
+                    w = int(w)
+                    if w in expanded:
+                        continue
+                    if skirt_ok[w]:
+                        expanded.add(w)
+                        q_skirt.append(w)
+        # Apply one final ring on adj_keep so the cut lands on clean clay.
+        for v in list(expanded):
             expanded.update(adj_keep[v])
         # Ensure expansion stays on non-stub faces.
         expanded = {v for v in expanded if vertex_has_nonstub[v]}
