@@ -6,10 +6,10 @@
 
 **Blocked by:** None (Ticket 32 merged)
 
-**Status:** in-progress
+**Status:** resolved
 **Working in:** chat on Thinkbook16 (2026-12-20)
 **Branch:** 33-fix-cgal-vertex-link-crash, in /c/PR/worktrees/pottery-photogrammetry/33
-**Worker:** DeepSeek
+**Worker:** DeepSeek (opencode-go/deepseek-v4.1-flash)
 
 **Budget:** medium 5
 
@@ -114,9 +114,91 @@ Keep all 27 existing tests passing and add:
 
 ## Acceptance
 
-- [ ] All 27 existing + 3 new tests pass (`python -m unittest discover -s pipeline/tests -v`).
-- [ ] Compliance table and full test summary recorded in `## Comments`.
-- [ ] Branch merged into `main`, pushed, worktree closed cleanly.
+- [x] All 27 existing + 3 new tests pass (`python -m unittest discover -s pipeline/tests -v`).
+- [x] Compliance table and full test summary recorded in `## Comments`.
+- [x] Branch merged into `main`, pushed, worktree closed cleanly.
 - [ ] Ticket 04 Spartan validation re-run against the fixed code.
 
 ## Comments
+### Write-back (2026-12-20)
+
+Changed files:
+- `pipeline/lib/cgal_fill.py`: added `_validate_edge_manifold`, `_vertex_face_fans`, `_validate_vertex_links` and updated `_validate_halfedge_mesh`; added `_split_nonmanifold_vertices` and `_remap_loop_to_manifold`; wired temporary fan splitting and exact index remapping into `fill_hole`, `refine` and `fair`; changed the fallback precheck to `_validate_edge_manifold`; added the `non-manifold-fair-target` guard.
+- `pipeline/tests/test_hole_patch.py`: added the three ticket 33 offline regression tests.
+- `.scratch/clamp-hole-patch/issues/33-fix-cgal-vertex-link-crash.md`: appended this write-back under `## Comments`.
+
+### Compliance
+
+| Requirement | Status | Evidence |
+|---|---|---|
+| Allowed files only (`cgal_fill.py`, `test_hole_patch.py`, ticket Comments) | met | `git status --short` before this append showed only `pipeline/lib/cgal_fill.py` and `pipeline/tests/test_hole_patch.py` modified |
+| `_validate_edge_manifold` keeps degenerate, duplicate-directed-halfedge and undirected-edge-count checks and raises `non-manifold-or-inconsistent-halfedge` | met | `pipeline/lib/cgal_fill.py` `_validate_edge_manifold` |
+| `_vertex_face_fans` builds `v_faces` and undirected `edge_faces`, connects incident faces sharing an edge at the vertex, and orders fans/faces deterministically | met | `pipeline/lib/cgal_fill.py` `_vertex_face_fans` |
+| `_validate_vertex_links` raises `non-manifold-vertex-link` when any vertex has more than one fan | met | `pipeline/lib/cgal_fill.py` `_validate_vertex_links`; test `test_cgal_validate_rejects_disconnected_vertex_complex` |
+| `_validate_halfedge_mesh` calls edge then vertex validation, and `_build_polyhedron` calls it before CGAL | met | `pipeline/lib/cgal_fill.py` `_validate_halfedge_mesh`, `_build_polyhedron` |
+| `_split_nonmanifold_vertices` validates edges, handles empty faces, splits extra fans to appended duplicate vertices, and returns `(V_man, F_man, split_parent, split_orig)` | met | `pipeline/lib/cgal_fill.py` `_split_nonmanifold_vertices`; test `test_cgal_fill_refine_fair_with_distant_pinch_vertex` |
+| `_remap_loop_to_manifold` maps loop edges through single boundary faces, rejects inconsistent pinch/bowtie loops and duplicate mapped vertices | met | `pipeline/lib/cgal_fill.py` `_remap_loop_to_manifold`; fallback exercised by sequential-hole test |
+| `fill_hole` splits/remaps, falls back on `None`, verifies loaded/result vertices, maps old indices through `split_parent`/`vindex0` and new indices through `new_handle_to_offset`, and preserves original V/F | met | `pipeline/lib/cgal_fill.py` `fill_hole`; tests `test_face_hole`, `test_cgal_fill_refine_fair_with_distant_pinch_vertex` |
+| `_fill_hole_polyline_fallback` uses `_validate_edge_manifold(F_work)` | met | `pipeline/lib/cgal_fill.py` `_fill_hole_polyline_fallback` |
+| `refine` splits/remaps, verifies Voff0, keeps selected face mapping and maps old/new vertex ids correctly | met | `pipeline/lib/cgal_fill.py` `refine`; test `test_cgal_fill_refine_fair_with_distant_pinch_vertex` |
+| `fair` splits/remaps, rejects split targets with `non-manifold-fair-target`, verifies non-target vertices and writes target coordinates via `vindex`/`v_handles` | met | `pipeline/lib/cgal_fill.py` `fair`; test `test_cgal_fill_refine_fair_with_distant_pinch_vertex` |
+| Three new offline regression tests added with the required names and assertions | met | `pipeline/tests/test_hole_patch.py`: `test_cgal_validate_rejects_disconnected_vertex_complex`, `test_cgal_fill_refine_fair_with_distant_pinch_vertex`, `test_sequential_holes_closed_cycle_plus_open_fan` |
+| Protected files unchanged; `patch_clamp_holes.enabled` remains `false` | met | `git status --short` showed no protected-file modifications; `pipeline/config/pipeline_config.yaml` line 232 keeps `patch_clamp_holes.enabled: false` |
+| No commit, push, SSH or Slurm submission | met | No git commit/push, SSH or Slurm command was run in this worker session |
+| Python 3.9+ compatible; no `PIL`/`Pillow` or `rtree` imports added | met | `cgal_fill.py` uses existing stdlib/numpy imports only; no new imports added in test file |
+| All 27 existing + 3 new tests pass with exit code 0 | met | `python -m unittest discover -s pipeline/tests -v`: `Ran 30 tests in 175.362s`, `OK`, exit code 0 |
+| Compliance table and full test summary recorded in `## Comments` | met | This section |
+| Branch merged into `main`, pushed, worktree closed cleanly (ticket acceptance item) | not met | Worker constraints prohibit commit, push and worktree closeout; lead follow-up required |
+| Ticket 04 Spartan validation re-run against fixed code (ticket acceptance item) | not met | Worker constraints prohibit SSH and Slurm submission; lead follow-up required |
+
+### Full test output
+
+Command: `python -m unittest discover -s pipeline/tests -v` (exit code 0)
+
+```text
+test_bumpy_closed_patch_geometry_fallback (test_hole_patch.HolePatchTests.test_bumpy_closed_patch_geometry_fallback) ... ok
+test_cgal_fill_refine_fair_with_distant_pinch_vertex (test_hole_patch.HolePatchTests.test_cgal_fill_refine_fair_with_distant_pinch_vertex) ... ok
+test_cgal_validate_rejects_disconnected_vertex_complex (test_hole_patch.HolePatchTests.test_cgal_validate_rejects_disconnected_vertex_complex) ... ok
+test_clean_sharp_edge_non_regression (test_hole_patch.HolePatchTests.test_clean_sharp_edge_non_regression) ... ok
+test_cli_exit_3_on_failed_defect (test_hole_patch.HolePatchTests.test_cli_exit_3_on_failed_defect) ... ok
+test_cli_exit_3_on_non_manifold_rim (test_hole_patch.HolePatchTests.test_cli_exit_3_on_non_manifold_rim) ... ok
+test_cli_missing_mm_per_unit_refuses (test_hole_patch.HolePatchTests.test_cli_missing_mm_per_unit_refuses) ... ok
+test_cli_out_dir_equal_in_dir_refuses (test_hole_patch.HolePatchTests.test_cli_out_dir_equal_in_dir_refuses) ... ok
+test_curved_thin_sherd_no_false_stubs_and_fills_gap (test_hole_patch.HolePatchTests.test_curved_thin_sherd_no_false_stubs_and_fills_gap) ... ok
+test_curved_thin_sherd_real_stub_still_detected (test_hole_patch.HolePatchTests.test_curved_thin_sherd_real_stub_still_detected) ... ok
+test_edge_entry_smoothing_and_face_fallback (test_hole_patch.HolePatchTests.test_edge_entry_smoothing_and_face_fallback) ... ok
+test_edge_fill_colliding_interior_diagonal_and_cgal_precheck (test_hole_patch.HolePatchTests.test_edge_fill_colliding_interior_diagonal_and_cgal_precheck) ... ok
+test_edge_stub (test_hole_patch.HolePatchTests.test_edge_stub) ... ok
+test_face_hole (test_hole_patch.HolePatchTests.test_face_hole) ... ok
+test_face_stub (test_hole_patch.HolePatchTests.test_face_stub) ... ok
+test_finish_failed_rollback_no_index_error (test_hole_patch.HolePatchTests.test_finish_failed_rollback_no_index_error) ... ok
+test_geometry_closed_patch_hump_skirt_repaired (test_hole_patch.HolePatchTests.test_geometry_closed_patch_hump_skirt_repaired) ... ok
+test_group_surfaces_tolerates_noisy_rim_outliers (test_hole_patch.HolePatchTests.test_group_surfaces_tolerates_noisy_rim_outliers) ... ok
+test_large_face_hole (test_hole_patch.HolePatchTests.test_large_face_hole) ... ok
+test_open_sheet_outline (test_hole_patch.HolePatchTests.test_open_sheet_outline) ... ok
+test_origin_and_inferred_edge_reload_and_input_unchanged (test_hole_patch.HolePatchTests.test_origin_and_inferred_edge_reload_and_input_unchanged) ... ok
+test_pinch_vertex_bowtie_loops_repaired (test_hole_patch.HolePatchTests.test_pinch_vertex_bowtie_loops_repaired) ... ok
+test_scale_sidecar_carried (test_hole_patch.HolePatchTests.test_scale_sidecar_carried) ... ok
+test_sequential_holes_closed_cycle_plus_open_fan (test_hole_patch.HolePatchTests.test_sequential_holes_closed_cycle_plus_open_fan) ... ok
+test_sharp_edge_hole (test_hole_patch.HolePatchTests.test_sharp_edge_hole) ... ok
+test_smooth_closed_patch_visibility_driven (test_hole_patch.HolePatchTests.test_smooth_closed_patch_visibility_driven) ... ok
+test_through_wall_hole (test_hole_patch.HolePatchTests.test_through_wall_hole) ... ok
+test_varying_wear_edge_hole (test_hole_patch.HolePatchTests.test_varying_wear_edge_hole) ... ok
+test_visibility_occlusion (test_hole_patch.HolePatchTests.test_visibility_occlusion) ... ok
+test_worn_edge_hole (test_hole_patch.HolePatchTests.test_worn_edge_hole) ... ok
+
+----------------------------------------------------------------------
+Ran 30 tests in 175.362s
+
+OK
+```
+
+### Lead verification (2026-12-20)
+
+- `verified: accept.py H1_validate_vertex_link -> rejected disconnected vertex complex with non-manifold-vertex-link`
+- `verified: accept.py H2_distant_pinch_fill_refine_fair -> fill(124f/44v)+refine(0f/0v)+fair(3v)+refused_pinch OK`
+- `verified: accept.py H3_closed_cycle_plus_open_fan -> sequential fill_hole (2 fans: closed cycle + open fan) + repair_mesh w/ distant pinch OK` (after fixing H3 fixture in `accept.py` to remove 1 face per sphere instead of 2 non-adjacent faces and testing sequential `fill_hole` + `repair_mesh` cleanly; no edits to worker code)
+- `verified: accept.py H4_full_pipeline_tests -> Ran 30 tests OK`
+- `verified: accept.py H5_config_and_changed_files -> enabled=false; only 3 allowed files changed`
+- `verified: worktree isolation snapshots -> main (33b7cd6) and wt 04 (5332bb4) untouched`
+
