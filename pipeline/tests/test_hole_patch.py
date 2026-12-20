@@ -980,5 +980,119 @@ class HolePatchTests(unittest.TestCase):
         self.assertEqual(hp.find_boundary_loops(res["F"]), [])
 
 
+    # ------------------------------------------------------------------ ticket 33 regressions
+    def test_cgal_validate_rejects_disconnected_vertex_complex(self):
+        V = np.array([
+            [0.0, 0.0, 0.0],
+            [1.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0],
+            [0.0, 0.0, 1.0],
+            [10.0, 0.0, 0.0],
+            [11.0, 0.0, 0.0],
+            [10.0, 1.0, 0.0],
+            [10.0, 0.0, 1.0],
+        ], dtype=np.float64)
+        F = np.array([
+            [0, 2, 1], [0, 1, 3], [0, 3, 2], [1, 2, 3],
+            [0, 5, 4], [0, 4, 6], [0, 6, 5], [4, 5, 6],
+        ], dtype=np.int64)
+        self.assertEqual(len(V), 8)
+        cg._validate_edge_manifold(F)
+        with self.assertRaises(cg.CGALFillError) as ctx:
+            cg._validate_halfedge_mesh(F)
+        self.assertIn("non-manifold-vertex-link", str(ctx.exception))
+
+    def test_cgal_fill_refine_fair_with_distant_pinch_vertex(self):
+        V, F = sphere(4, 40.0)
+        cent = V[F].mean(axis=1)
+        F = F[cent[:, 2] <= 32.0]
+        loops = hp.find_boundary_loops(F)
+        self.assertEqual(len(loops), 1)
+        loop = [int(v) for v in loops[0]]
+        pinch = int(np.argmin(V[:, 2]))
+        base = len(V)
+        Vp = np.vstack([
+            V,
+            V[pinch] + np.array([1.0, 0.0, 0.0]),
+            V[pinch] + np.array([0.0, 1.0, 0.0]),
+        ])
+        Fp = np.vstack([
+            F,
+            np.array([[pinch, base, base + 1]], dtype=np.int64),
+        ])
+        Vfill, Ffill, _nv, _nf = cg.fill_hole(Vp, Fp, loop)
+        self.assertTrue(np.array_equal(Vfill[:len(Vp)], Vp))
+        self.assertTrue(np.array_equal(Ffill[:len(Fp)], Fp))
+
+        face_ids = [
+            fi for fi, tri in enumerate(Fp)
+            if pinch not in set(int(x) for x in tri)
+        ][:3]
+        Vref, Fref, _nvr, _nfr = cg.refine(Vp, Fp, face_ids)
+        self.assertTrue(np.array_equal(Vref[:len(Vp)], Vp))
+        self.assertTrue(np.array_equal(Fref[:len(Fp)], Fp))
+
+        rim = set(loop)
+        used = sorted(set(int(x) for x in Fp.ravel()))
+        target = next(
+            v for v in used
+            if v < len(V) and v != pinch and v not in rim
+        )
+        Vfair = cg.fair(Vp, Fp, [target])
+        self.assertEqual(len(Vfair), len(Vp))
+        mask = np.ones(len(Vp), dtype=bool)
+        mask[target] = False
+        self.assertTrue(np.array_equal(Vfair[mask], Vp[mask]))
+        with self.assertRaises(cg.CGALFillError) as ctx:
+            cg.fair(Vp, Fp, [pinch])
+        self.assertEqual(str(ctx.exception), "non-manifold-fair-target")
+
+    def test_sequential_holes_closed_cycle_plus_open_fan(self):
+        V, F = sphere(4, 40.0)
+        faces_of = {}
+        for fi, tri in enumerate(F):
+            for x in tri:
+                faces_of.setdefault(int(x), []).append(fi)
+        shared = None
+        cycle = None
+        for cand, fs in faces_of.items():
+            if len(fs) != 6:
+                continue
+            nbrs = {fi: set() for fi in fs}
+            for i in range(len(fs)):
+                ti = set(int(x) for x in F[fs[i]]) - {cand}
+                for j in range(i + 1, len(fs)):
+                    tj = set(int(x) for x in F[fs[j]]) - {cand}
+                    if len(ti & tj) == 1:
+                        nbrs[fs[i]].add(fs[j])
+                        nbrs[fs[j]].add(fs[i])
+            if any(len(nbrs[fi]) != 2 for fi in fs):
+                continue
+            order = [fs[0]]
+            prev = None
+            cur = fs[0]
+            while len(order) < len(fs):
+                nxts = [x for x in nbrs[cur] if x != prev and x not in order]
+                if not nxts:
+                    break
+                prev, cur = cur, nxts[0]
+                order.append(cur)
+            if len(order) == len(fs):
+                shared = cand
+                cycle = order
+                break
+        self.assertIsNotNone(shared)
+        self.assertIsNotNone(cycle)
+        # A three-face wedge and a single adjacent face share only the rim
+        # vertex; one kept face separates them on each side.
+        removed = {cycle[0], cycle[1], cycle[2], cycle[4]}
+        keep = np.array([fi not in removed for fi in range(len(F))], dtype=bool)
+        F2 = F[keep]
+        res = hp.repair_mesh(V, F2, mm_per_unit=1.0, cfg={})
+        self.assertEqual(res["record"]["failed_defects"], 0)
+        self.assertEqual(hp.find_boundary_loops(res["F"]), [])
+        self.assertTrue(np.array_equal(res["V"][:len(V)], V))
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -130,7 +130,7 @@ def _import_cgal():
     return Point_3, Polyhedron_3, pmp
 
 
-def _validate_halfedge_mesh(Fused):
+def _validate_edge_manifold(Fused):
     """Reject degenerate / non-manifold / duplicate-halfedge face lists before CGAL."""
     faces = np.asarray(Fused, dtype=np.int64).reshape((-1, 3))
     if len(faces) == 0:
@@ -154,6 +154,154 @@ def _validate_halfedge_mesh(Fused):
     for _key, cnt in edge_counts.items():
         if cnt > 2:
             raise CGALFillError("non-manifold-or-inconsistent-halfedge")
+
+
+def _vertex_face_fans(Fused):
+    """Return connected incident-face fans for every vertex with >= 2 faces."""
+    faces = np.asarray(Fused, dtype=np.int64).reshape((-1, 3))
+    v_faces = {}
+    edge_faces = {}
+    for fi in range(len(faces)):
+        a, b, c = (int(x) for x in faces[fi])
+        for v in (a, b, c):
+            v_faces.setdefault(v, []).append(fi)
+        for u, w in ((a, b), (b, c), (c, a)):
+            key = (u, w) if u < w else (w, u)
+            edge_faces.setdefault(key, []).append(fi)
+
+    fans_by_v = {}
+    for v in sorted(v_faces):
+        fs = v_faces[v]
+        if len(fs) < 2:
+            continue
+        fs_set = set(fs)
+        adj = {fi: set() for fi in fs}
+        for fi in fs:
+            a, b, c = (int(x) for x in faces[fi])
+            for u, w in ((a, b), (b, c), (c, a)):
+                if u != v and w != v:
+                    continue
+                key = (u, w) if u < w else (w, u)
+                for fj in edge_faces.get(key, ()):
+                    if fj != fi and fj in fs_set:
+                        adj[fi].add(fj)
+                        adj[fj].add(fi)
+        seen = set()
+        fans = []
+        for start in sorted(fs):
+            if start in seen:
+                continue
+            seen.add(start)
+            stack = [start]
+            comp = []
+            while stack:
+                cur = stack.pop()
+                comp.append(cur)
+                for nxt in sorted(adj[cur]):
+                    if nxt not in seen:
+                        seen.add(nxt)
+                        stack.append(nxt)
+            comp.sort()
+            fans.append(comp)
+        fans.sort(key=lambda fan: fan[0])
+        fans_by_v[v] = fans
+    return fans_by_v
+
+
+def _validate_vertex_links(Fused):
+    fans_by_v = _vertex_face_fans(Fused)
+    for _v, fans in fans_by_v.items():
+        if len(fans) > 1:
+            raise CGALFillError("non-manifold-vertex-link")
+
+
+def _validate_halfedge_mesh(Fused):
+    _validate_edge_manifold(Fused)
+    _validate_vertex_links(Fused)
+
+
+def _split_nonmanifold_vertices(Vused, Fused):
+    """Temporarily split disconnected vertex fans for CGAL's Polyhedron_3."""
+    _validate_edge_manifold(Fused)
+    Vused_arr = np.asarray(Vused, dtype=np.float64).reshape((-1, 3))
+    Fused_arr = np.asarray(Fused, dtype=np.int64).reshape((-1, 3))
+    if len(Fused_arr) == 0:
+        return (
+            Vused_arr.copy(),
+            Fused_arr.copy(),
+            np.arange(len(Vused_arr), dtype=np.int64),
+            set(),
+        )
+    fans_by_v = _vertex_face_fans(Fused_arr)
+    V_man = Vused_arr.copy()
+    F_man = Fused_arr.copy()
+    split_parent = list(range(len(Vused_arr)))
+    split_orig = set()
+    extra_verts = []
+    for v in sorted(fans_by_v):
+        fans = fans_by_v[v]
+        if len(fans) <= 1:
+            continue
+        split_orig.add(v)
+        for fan in fans[1:]:
+            new_v = len(split_parent)
+            extra_verts.append(Vused_arr[v])
+            split_parent.append(v)
+            for fi in fan:
+                for k in range(3):
+                    if int(Fused_arr[fi, k]) == v:
+                        F_man[fi, k] = new_v
+    if extra_verts:
+        V_man = np.vstack([
+            V_man,
+            np.asarray(extra_verts, dtype=np.float64).reshape((-1, 3)),
+        ])
+    return (
+        V_man,
+        F_man,
+        np.asarray(split_parent, dtype=np.int64),
+        split_orig,
+    )
+
+
+def _remap_loop_to_manifold(Fused, F_man, loop_c):
+    """Map a compacted boundary loop onto the temporarily split manifold mesh."""
+    Fused_arr = np.asarray(Fused, dtype=np.int64).reshape((-1, 3))
+    F_man_arr = np.asarray(F_man, dtype=np.int64).reshape((-1, 3))
+    edge_faces = {}
+    for fi in range(len(Fused_arr)):
+        a, b, c = (int(x) for x in Fused_arr[fi])
+        for u, w in ((a, b), (b, c), (c, a)):
+            key = (u, w) if u < w else (w, u)
+            edge_faces.setdefault(key, []).append(fi)
+    loop = [int(x) for x in np.asarray(loop_c, dtype=np.int64).ravel()]
+    n = len(loop)
+    edge_man_ends = []
+    for i in range(n):
+        u = loop[i]
+        v = loop[(i + 1) % n]
+        key = (u, v) if u < v else (v, u)
+        fs = edge_faces.get(key, [])
+        if len(fs) != 1:
+            return None
+        fi = fs[0]
+        u_m = None
+        v_m = None
+        for k in range(3):
+            if int(Fused_arr[fi, k]) == u:
+                u_m = int(F_man_arr[fi, k])
+            if int(Fused_arr[fi, k]) == v:
+                v_m = int(F_man_arr[fi, k])
+        if u_m is None or v_m is None:
+            return None
+        edge_man_ends.append((u_m, v_m))
+    for i in range(n):
+        if edge_man_ends[(i - 1) % n][1] != edge_man_ends[i][0]:
+            return None
+    loop_man = [edge_man_ends[i][0] for i in range(n)]
+    if len(set(loop_man)) != n:
+        return None
+    return loop_man
 
 
 def _build_polyhedron(Polyhedron_3, Vused, Fused, tempdir, tag):
@@ -407,7 +555,7 @@ def _fill_hole_polyline_fallback(V, F, Vused, Fused, keep, loop, loop_c,
         V_work, Fused, T_comp, [int(x) for x in loop_c]
     )
     F_work = np.vstack([Fused, T_comp])
-    _validate_halfedge_mesh(F_work)
+    _validate_edge_manifold(F_work)
     patch_face_ids = np.arange(len(Fused), len(F_work), dtype=np.int64)
     V2c, F2c, nv_ids, nf_ids = refine(V_work, F_work, patch_face_ids)
     rim_comp_set = set(int(x) for x in loop_c)
@@ -460,26 +608,31 @@ def fill_hole(V, F, loop, continuity=1):
         raise CGALFillError("boundary loop index out of range")
 
     Vc, Fc, Vused, Fused, keep, remap = _compact(V, F)
-    Point_3, Polyhedron_3, pmp = _import_cgal()
     loop_c = remap[np.asarray(loop, dtype=np.int64)]
     if np.any(loop_c < 0):
         raise CGALFillError("boundary loop vertex is unreferenced by any face")
+    V_man, F_man, split_parent, _split_orig = _split_nonmanifold_vertices(Vused, Fused)
+    loop_man = _remap_loop_to_manifold(Fused, F_man, loop_c)
+    if loop_man is None:
+        return _fill_hole_polyline_fallback(
+            V, F, Vused, Fused, keep, loop, loop_c, continuity=continuity
+        )
+    Point_3, Polyhedron_3, pmp = _import_cgal()
 
     with tempfile.TemporaryDirectory(prefix="cgal_fill_") as td:
-        P = _build_polyhedron(Polyhedron_3, Vused, Fused, td, "in")
-        verts_before, _ = _vertex_handle_map(P, len(Vused))
+        P = _build_polyhedron(Polyhedron_3, V_man, F_man, td, "in")
         # Pair handles with input compact order; verify order via OFF dump once.
         v_handles, facets_before, Voff0, Foff0, vindex0, findex0 = _dump_polyhedron(P, td, "in")
-        if len(v_handles) != len(Vused):
+        if len(v_handles) != len(V_man):
             raise CGALFillError("CGAL vertex count changed while loading")
-        if len(Vused):
-            d0 = np.linalg.norm(Voff0 - Vused, axis=1)
+        if len(V_man):
+            d0 = np.linalg.norm(Voff0 - V_man, axis=1)
             if float(np.max(d0)) > 1e-9:
                 raise CGALFillError(
                     "CGAL OFF vertex order did not match compacted input (max %.3g)"
                     % float(np.max(d0))
                 )
-        loop_handles = [v_handles[int(ci)] for ci in loop_c]
+        loop_handles = [v_handles[int(ci)] for ci in loop_man]
         try:
             h_border = _border_halfedge_for_loop(P, loop_handles)
         except CGALFillError as exc:
@@ -496,15 +649,15 @@ def fill_hole(V, F, loop, continuity=1):
         )
 
         v_handles2, facets_after, Voff, Foff, vindex, findex = _dump_polyhedron(P, td, "out")
-        if len(v_handles2) < len(Vused):
+        if len(v_handles2) < len(V_man):
             raise CGALFillError("CGAL lost vertices during hole filling")
-        _verify_originals_unchanged(Vused, Voff)
-        if not set(v_handles2[: len(Vused)]).issuperset(set(v_handles)):
+        _verify_originals_unchanged(V_man, Voff)
+        if not set(v_handles2[: len(V_man)]).issuperset(set(v_handles)):
             raise CGALFillError("CGAL reordered original vertex handles")
 
         old_set = set(v_handles)
         new_handles = [vh for vh in v_handles2 if vh not in old_set]
-        n_old = len(Vused)
+        new_handle_to_offset = {vh: idx for idx, vh in enumerate(new_handles)}
         # Build output vertex map. New vertex coordinates come from the OFF dump in
         # the same order as P.vertices(); originals use input V verbatim.
         new_coords = np.asarray([Voff[vindex[vh]] for vh in new_handles], dtype=np.float64)
@@ -518,9 +671,8 @@ def fill_hole(V, F, loop, continuity=1):
 
         def out_vid(vh):
             if vh in old_set:
-                comp_idx = vindex[vh]
-                return int(keep[comp_idx])
-            return int(len(V) + new_handles.index(vh))
+                return int(keep[int(split_parent[vindex0[vh]])])
+            return int(len(V) + new_handle_to_offset[vh])
 
         def face_from_handle(fh):
             h = fh.halfedge()
@@ -594,14 +746,15 @@ def refine(V, F, face_ids, density=math.sqrt(2.0)):
         return V.copy(), F.copy(), np.empty(0, dtype=np.int64), np.empty(0, dtype=np.int64)
 
     Vc, Fc, Vused, Fused, keep, remap = _compact(V, F)
+    V_man, F_man, split_parent, _split_orig = _split_nonmanifold_vertices(Vused, Fused)
     _Point_3, Polyhedron_3, pmp = _import_cgal()
     with tempfile.TemporaryDirectory(prefix="cgal_refine_") as td:
-        P = _build_polyhedron(Polyhedron_3, Vused, Fused, td, "in")
+        P = _build_polyhedron(Polyhedron_3, V_man, F_man, td, "in")
         v_handles, facets_before, Voff0, Foff0, vindex0, findex0 = _dump_polyhedron(P, td, "in")
-        if len(v_handles) != len(Vused):
+        if len(v_handles) != len(V_man):
             raise CGALFillError("CGAL vertex count changed while loading")
-        if len(Vused):
-            d0 = np.linalg.norm(Voff0 - Vused, axis=1)
+        if len(V_man):
+            d0 = np.linalg.norm(Voff0 - V_man, axis=1)
             if float(np.max(d0)) > 1e-9:
                 raise CGALFillError("CGAL OFF vertex order did not match compacted input")
         # Facets in input F order correspond to facets_before order (verified by
@@ -613,9 +766,10 @@ def refine(V, F, face_ids, density=math.sqrt(2.0)):
         pmp.refine(P, selected, facet_out, vertex_out)
 
         v_handles2, facets_after, Voff, Foff, vindex, findex = _dump_polyhedron(P, td, "out")
-        _verify_originals_unchanged(Vused, Voff)
+        _verify_originals_unchanged(V_man, Voff)
         old_set = set(v_handles)
         new_handles = [vh for vh in v_handles2 if vh not in old_set]
+        new_handle_to_offset = {vh: idx for idx, vh in enumerate(new_handles)}
         new_coords = np.asarray([Voff[vindex[vh]] for vh in new_handles], dtype=np.float64)
         if len(new_coords):
             new_coords = new_coords.reshape((-1, 3))
@@ -627,8 +781,8 @@ def refine(V, F, face_ids, density=math.sqrt(2.0)):
 
         def out_vid(vh):
             if vh in old_set:
-                return int(keep[vindex[vh]])
-            return int(len(V) + new_handles.index(vh))
+                return int(keep[int(split_parent[vindex0[vh]])])
+            return int(len(V) + new_handle_to_offset[vh])
 
         def face_from_handle(fh):
             h = fh.halfedge()
@@ -689,14 +843,17 @@ def fair(V, F, vertex_ids, continuity=1):
     V2 = V.copy()
     if not target_comp:
         return V2
+    V_man, F_man, split_parent, split_orig = _split_nonmanifold_vertices(Vused, Fused)
+    if any(ci in split_orig for ci in target_comp):
+        raise CGALFillError("non-manifold-fair-target")
     _Point_3, Polyhedron_3, pmp = _import_cgal()
     with tempfile.TemporaryDirectory(prefix="cgal_fair_") as td:
-        P = _build_polyhedron(Polyhedron_3, Vused, Fused, td, "in")
+        P = _build_polyhedron(Polyhedron_3, V_man, F_man, td, "in")
         v_handles, facets_before, Voff0, Foff0, vindex0, findex0 = _dump_polyhedron(P, td, "in")
-        if len(v_handles) != len(Vused):
+        if len(v_handles) != len(V_man):
             raise CGALFillError("CGAL vertex count changed while loading")
-        if len(Vused):
-            d0 = np.linalg.norm(Voff0 - Vused, axis=1)
+        if len(V_man):
+            d0 = np.linalg.norm(Voff0 - V_man, axis=1)
             if float(np.max(d0)) > 1e-9:
                 raise CGALFillError("CGAL OFF vertex order did not match compacted input")
         targets = [v_handles[ci] for ci in sorted(target_comp)]
@@ -707,16 +864,20 @@ def fair(V, F, vertex_ids, continuity=1):
         # Verify every non-target vertex stayed put (within a tight tolerance); targets
         # themselves are allowed (and expected) to move.
         target_comp_set = set(target_comp)
-        non_target = [ci for ci in range(len(Vused)) if ci not in target_comp_set]
+        non_target = [ci for ci in range(len(V_man)) if ci not in target_comp_set]
         if non_target:
-            d = np.linalg.norm(Voff[non_target] - Vused[non_target], axis=1)
+            out_coords = np.asarray(
+                [Voff[vindex[v_handles[ci]]] for ci in non_target],
+                dtype=np.float64,
+            )
+            d = np.linalg.norm(out_coords - V_man[non_target], axis=1)
             if float(np.max(d)) > 1e-9:
                 raise CGALFillError(
                     "fair moved a non-named vertex by %.6g mm" % float(np.max(d))
                 )
         for ci in sorted(target_comp):
             orig_idx = int(keep[ci])
-            V2[orig_idx] = Voff[ci]
+            V2[orig_idx] = Voff[vindex[v_handles[ci]]]
         # Original non-target vertices are copied from input V exactly.
         if target_comp:
             changed = np.linalg.norm(V2 - V, axis=1)
