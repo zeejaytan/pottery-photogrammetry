@@ -795,5 +795,190 @@ class HolePatchTests(unittest.TestCase):
             self.assertEqual(doc.get("units"), "millimetres")
 
 
+    # ------------------------------------------------------------------ ticket 32 regressions
+    def test_group_surfaces_tolerates_noisy_rim_outliers(self):
+        rng = np.random.default_rng(20261220)
+        # 1-surface curved hole: 120 points on a 40 mm sphere cap around +z.
+        n = 120
+        ang = rng.uniform(0.0, 0.42, size=n)
+        phi = rng.uniform(0.0, 2.0 * math.pi, size=n)
+        dirs = np.column_stack([
+            np.sin(ang) * np.cos(phi),
+            np.sin(ang) * np.sin(phi),
+            np.cos(ang),
+        ])
+        V = np.zeros((n, 3), dtype=np.float64)
+        V[:] = dirs * 40.0
+        normals = dirs.copy()
+        ring = list(range(n))
+        out_idx = rng.choice(n, size=6, replace=False)
+        out_dirs = []
+        while len(out_dirs) < 6:
+            d = rng.normal(size=3)
+            d = d / np.linalg.norm(d)
+            if math.degrees(math.acos(max(-1.0, min(1.0, float(d[2]))))) > 55.0:
+                out_dirs.append(d)
+        for idx, d in zip(out_idx, out_dirs):
+            normals[idx] = d
+        surfaces, _ = hp.group_surfaces(V, normals, ring)
+        self.assertEqual(len(surfaces), 1)
+
+        # 2-surface edge hole: two perpendicular flat sheets, 60 points each.
+        nA = 60
+        nB = 60
+        n2 = nA + nB
+        V2 = np.zeros((n2, 3), dtype=np.float64)
+        t = rng.uniform(-10.0, 10.0, size=nA)
+        s = rng.uniform(-10.0, 0.0, size=nA)
+        V2[:nA] = np.column_stack([s, t, np.zeros(nA)])
+        t2 = rng.uniform(-10.0, 10.0, size=nB)
+        s2 = rng.uniform(0.0, 10.0, size=nB)
+        V2[nA:] = np.column_stack([np.zeros(nB), t2, -s2])
+        N2 = np.zeros((n2, 3), dtype=np.float64)
+        N2[:nA] = np.array([0.0, 0.0, 1.0])
+        N2[nA:] = np.array([1.0, 0.0, 0.0])
+        ring2 = list(range(n2))
+        out2 = rng.choice(n2, size=6, replace=False)
+        out_dirs2 = []
+        while len(out_dirs2) < 6:
+            d = rng.normal(size=3)
+            d = d / np.linalg.norm(d)
+            if (math.degrees(math.acos(max(-1.0, min(1.0, float(d[2]))))) > 55.0
+                    and math.degrees(math.acos(max(-1.0, min(1.0, float(d[0]))))) > 55.0):
+                out_dirs2.append(d)
+        for idx, d in zip(out2, out_dirs2):
+            N2[idx] = d
+        surfaces2, _ = hp.group_surfaces(V2, N2, ring2)
+        self.assertEqual(len(surfaces2), 2)
+
+        # Sharp 90-degree edge with clean normals must remain two surfaces.
+        N3 = np.zeros((n2, 3), dtype=np.float64)
+        N3[:nA] = np.array([0.0, 0.0, 1.0])
+        N3[nA:] = np.array([1.0, 0.0, 0.0])
+        surfaces3, _ = hp.group_surfaces(V2, N3, ring2)
+        self.assertEqual(len(surfaces3), 2)
+
+    def test_edge_entry_smoothing_and_face_fallback(self):
+        # (a) cyclic smoothing collapses 1-edge flicker to two transitions.
+        smoothed = hp._smooth_rim_edge_labels([0, 0, 0, 0, 1, 0, 1, 1, 1, 1])
+        ntrans = sum(
+            1 for i in range(len(smoothed))
+            if smoothed[i] != smoothed[(i - 1) % len(smoothed)]
+        )
+        self.assertEqual(ntrans, 2)
+        self.assertEqual(set(smoothed), {0, 1})
+
+        # (b) Second surface touches ring 2 only: rim edges all belong to
+        # surface 0, so repair must fall back to a single-surface face fill.
+        n_theta = 24
+        radii = [2.0, 4.0, 4.5, 8.0, 20.0, 30.0]
+        slope = 1.2
+        Vp = []
+        for r in radii:
+            z = 0.0 if r <= 4.0 else slope * (r - 4.0)
+            for k in range(n_theta):
+                ang = 2.0 * math.pi * k / n_theta
+                Vp.append([r * math.cos(ang), r * math.sin(ang), z])
+        Vp = np.asarray(Vp, dtype=np.float64)
+        Fp = []
+        for j in range(len(radii) - 1):
+            for k in range(n_theta):
+                a = j * n_theta + k
+                b = j * n_theta + (k + 1) % n_theta
+                c = (j + 1) * n_theta + k
+                d = (j + 1) * n_theta + (k + 1) % n_theta
+                Fp.append([a, c, b])
+                Fp.append([b, c, d])
+        Fp = np.asarray(Fp, dtype=np.int64)
+        res = hp.repair_mesh(Vp, Fp, mm_per_unit=1.0, cfg={})
+        self.assertEqual(res["record"]["failed_defects"], 0)
+        repaired = [
+            d for d in res["record"]["defects"] if d["outcome"] == "repaired"
+        ]
+        self.assertEqual(len(repaired), 1)
+        self.assertEqual(repaired[0]["method"], "cgal-liepa")
+        self.assertEqual(repaired[0]["surface_kind"], "face")
+        loops = hp.find_boundary_loops(res["F"])
+        self.assertEqual(len(loops), 1)
+        self.assertTrue(all(int(v) >= 5 * n_theta for v in loops[0]))
+
+    def test_pinch_vertex_bowtie_loops_repaired(self):
+        V, F = sphere(4, 40.0)
+        F = np.asarray(F, dtype=np.int64)
+        faces_of = {}
+        for fi, tri in enumerate(F):
+            for x in tri:
+                faces_of.setdefault(int(x), []).append(fi)
+        pinch_v = None
+        cycle = None
+        for cand, fs in faces_of.items():
+            if len(fs) != 6:
+                continue
+            nbrs = {fi: [] for fi in fs}
+            for i in range(len(fs)):
+                ti = set(int(x) for x in F[fs[i]]) - {cand}
+                for j in range(i + 1, len(fs)):
+                    tj = set(int(x) for x in F[fs[j]]) - {cand}
+                    if len(ti & tj) == 1:
+                        nbrs[fs[i]].append(fs[j])
+                        nbrs[fs[j]].append(fs[i])
+            if not all(len(nbrs[fi]) == 2 for fi in fs):
+                continue
+            order = [fs[0]]
+            prev = None
+            cur = fs[0]
+            ok = True
+            while len(order) < len(fs):
+                cands = [x for x in nbrs[cur] if x != prev and x not in order]
+                if not cands:
+                    ok = False
+                    break
+                nxt = cands[0]
+                order.append(nxt)
+                prev, cur = cur, nxt
+            if ok and len(order) == len(fs):
+                pinch_v = cand
+                cycle = order
+                break
+        self.assertIsNotNone(pinch_v)
+        # Remove two 2-face wedges separated by kept faces around pinch_v:
+        # both open holes share only the pinch vertex (4 boundary edges there).
+        removed = {cycle[0], cycle[1], cycle[3], cycle[4]}
+        keep = np.array([fi not in removed for fi in range(len(F))], dtype=bool)
+        F2 = F[keep]
+        res = hp.repair_mesh(V, F2, mm_per_unit=1.0, cfg={})
+        self.assertEqual(res["record"]["failed_defects"], 0)
+        repaired = [
+            d for d in res["record"]["defects"] if d["outcome"] == "repaired"
+        ]
+        self.assertEqual(len(repaired), 2)
+        self.assertEqual(hp.find_boundary_loops(res["F"]), [])
+        self.assertTrue(np.array_equal(res["V"][:len(V)], V))
+
+    def test_geometry_closed_patch_hump_skirt_repaired(self):
+        V, F = sphere(5, 40.0)
+        xy = np.linalg.norm(V[:, :2], axis=1)
+        sigma = 2.1
+        h = 2.5 * np.exp(-0.5 * (xy / sigma) ** 2)
+        hump = (V[:, 2] > 30.0) & (xy <= 8.0)
+        rad_dir = V / np.linalg.norm(V, axis=1, keepdims=True)
+        Vh = V.copy()
+        Vh[hump] = V[hump] + h[hump, None] * rad_dir[hump]
+        res = hp.repair_mesh(Vh, F, mm_per_unit=1.0, cfg={})
+        defects = res["record"]["defects"]
+        self.assertEqual(len(defects), 1)
+        d = defects[0]
+        self.assertEqual(d["kind"], "closed-patch")
+        self.assertEqual(d["outcome"], "repaired")
+        self.assertEqual(res["record"]["failed_defects"], 0)
+        Vo = res["V"]
+        xy_o = np.linalg.norm(Vo[:, :2], axis=1)
+        near = (Vo[:, 2] > 30.0) & (xy_o <= 5.5)
+        rad = np.linalg.norm(Vo[near], axis=1)
+        max_abs_radial_error = float(np.max(np.abs(rad - 40.0)))
+        self.assertLessEqual(max_abs_radial_error, 0.18 + 1e-9)
+        self.assertEqual(hp.find_boundary_loops(res["F"]), [])
+
+
 if __name__ == "__main__":
     unittest.main()
