@@ -253,6 +253,200 @@ def _border_halfedge_for_loop(P, loop_handles):
     raise CGALFillError("no CGAL border halfedge matches the requested loop")
 
 
+def _orient_new_triangles(F_existing, T):
+    """Reverse new triangles whose shared boundary edges follow existing faces."""
+    T = np.asarray(T, dtype=np.int64).reshape((-1, 3))
+    if len(T) == 0:
+        return T.copy()
+    edge_dirs = {}
+    for tri in F_existing:
+        a, b, c = int(tri[0]), int(tri[1]), int(tri[2])
+        for u, v in ((a, b), (b, c), (c, a)):
+            key = (u, v) if u < v else (v, u)
+            edge_dirs.setdefault(key, []).append((u, v))
+    boundary_dir = {key: dirs[0] for key, dirs in edge_dirs.items() if len(dirs) == 1}
+    same = 0
+    opposite = 0
+    for tri in T:
+        a, b, c = int(tri[0]), int(tri[1]), int(tri[2])
+        for u, v in ((a, b), (b, c), (c, a)):
+            key = (u, v) if u < v else (v, u)
+            ref = boundary_dir.get(key)
+            if ref is None:
+                continue
+            if (u, v) == ref:
+                same += 1
+            else:
+                opposite += 1
+    T = T.copy()
+    if same > opposite:
+        T = T[:, [0, 2, 1]].copy()
+    return T
+
+
+def _drop_degenerate_triangles(V, T):
+    T = np.asarray(T, dtype=np.int64).reshape((-1, 3))
+    if len(T) == 0:
+        return T.copy()
+    keep = (
+        (T[:, 0] != T[:, 1])
+        & (T[:, 1] != T[:, 2])
+        & (T[:, 2] != T[:, 0])
+    )
+    Tk = T[keep]
+    if len(Tk) == 0:
+        return np.empty((0, 3), dtype=np.int64)
+    P0 = V[Tk[:, 0]]
+    P1 = V[Tk[:, 1]]
+    P2 = V[Tk[:, 2]]
+    area2 = np.linalg.norm(np.cross(P1 - P0, P2 - P0), axis=1)
+    return Tk[area2 > 1e-12]
+
+
+def _split_colliding_patch_diagonals(V_work, F_existing, T, outline, max_iter=10000):
+    """Split interior diagonals of T that collide with F_existing at midpoints."""
+    V_new = np.asarray(V_work, dtype=np.float64).reshape((-1, 3)).copy()
+    T = np.asarray(T, dtype=np.int64).reshape((-1, 3)).copy()
+    outline_ids = [int(x) for x in outline]
+    outline_edges = set()
+    for i in range(len(outline_ids)):
+        u = outline_ids[i]
+        v = outline_ids[(i + 1) % len(outline_ids)]
+        outline_edges.add((u, v) if u < v else (v, u))
+    fd_counts = {}
+    fd_directed = set()
+    for tri in F_existing:
+        a, b, c = int(tri[0]), int(tri[1]), int(tri[2])
+        for u, v in ((a, b), (b, c), (c, a)):
+            key = (u, v) if u < v else (v, u)
+            fd_counts[key] = fd_counts.get(key, 0) + 1
+            fd_directed.add((u, v))
+    added_ids = []
+    for _ in range(max_iter):
+        if len(T) == 0:
+            break
+        edge_tris = {}
+        for ti, tri in enumerate(T):
+            a, b, c = int(tri[0]), int(tri[1]), int(tri[2])
+            for u, v in ((a, b), (b, c), (c, a)):
+                key = (u, v) if u < v else (v, u)
+                edge_tris.setdefault(key, []).append(ti)
+        target = None
+        for key, tris in edge_tris.items():
+            if key in outline_edges:
+                continue
+            if len(tris) != 2:
+                continue
+            u, v = key
+            if key in fd_counts or (u, v) in fd_directed or (v, u) in fd_directed:
+                target = key
+                break
+        if target is None:
+            break
+        u, v = target
+        mid = len(V_new)
+        V_new = np.vstack([V_new, (0.5 * (V_new[u] + V_new[v])).reshape(1, 3)])
+        added_ids.append(int(mid))
+        tri_ids = set(edge_tris[target])
+        new_T = []
+        for ti, tri in enumerate(T):
+            if ti not in tri_ids:
+                new_T.append([int(tri[0]), int(tri[1]), int(tri[2])])
+                continue
+            a, b, c = int(tri[0]), int(tri[1]), int(tri[2])
+            replaced = False
+            for p, q, r in ((a, b, c), (b, c, a), (c, a, b)):
+                if p == u and q == v:
+                    new_T.append([u, mid, r])
+                    new_T.append([mid, v, r])
+                    replaced = True
+                    break
+                if p == v and q == u:
+                    new_T.append([v, mid, r])
+                    new_T.append([mid, u, r])
+                    replaced = True
+                    break
+            if not replaced:
+                new_T.append([a, b, c])
+        T = np.asarray(new_T, dtype=np.int64).reshape((-1, 3))
+    else:
+        raise CGALFillError("fill_polyline diagonal collisions did not resolve")
+    return V_new, T, added_ids
+
+
+def _fill_hole_polyline_fallback(V, F, Vused, Fused, keep, loop, loop_c,
+                                   continuity=1):
+    """Fallback fill via fill_polyline + refine + fair for pinch/stale loops."""
+    n_loop = len(loop_c)
+    edge_counts = {}
+    for tri in Fused:
+        a, b, c = int(tri[0]), int(tri[1]), int(tri[2])
+        for u, v in ((a, b), (b, c), (c, a)):
+            key = (u, v) if u < v else (v, u)
+            edge_counts[key] = edge_counts.get(key, 0) + 1
+    for i in range(n_loop):
+        u = int(loop_c[i])
+        v = int(loop_c[(i + 1) % n_loop])
+        key = (u, v) if u < v else (v, u)
+        if edge_counts.get(key, 0) != 1:
+            raise CGALFillError("no CGAL border halfedge matches the requested loop")
+
+    Vused = np.asarray(Vused, dtype=np.float64).reshape((-1, 3))
+    Fused = np.asarray(Fused, dtype=np.int64).reshape((-1, 3))
+    loop_c_arr = np.asarray(loop_c, dtype=np.int64)
+    T_local = fill_polyline(Vused[loop_c_arr])
+    if len(T_local) == 0:
+        raise CGALFillError("fill_polyline returned no triangles for the hole")
+    T_comp = loop_c_arr[np.asarray(T_local, dtype=np.int64)]
+    T_comp = _orient_new_triangles(Fused, T_comp)
+    V_work = Vused.copy()
+    T_comp = _drop_degenerate_triangles(V_work, T_comp)
+    if len(T_comp) == 0:
+        raise CGALFillError("fill_polyline returned only degenerate triangles")
+    V_work, T_comp, split_ids = _split_colliding_patch_diagonals(
+        V_work, Fused, T_comp, [int(x) for x in loop_c]
+    )
+    F_work = np.vstack([Fused, T_comp])
+    _validate_halfedge_mesh(F_work)
+    patch_face_ids = np.arange(len(Fused), len(F_work), dtype=np.int64)
+    V2c, F2c, nv_ids, nf_ids = refine(V_work, F_work, patch_face_ids)
+    rim_comp_set = set(int(x) for x in loop_c)
+    targets = sorted(
+        (set(int(x) for x in split_ids) | set(int(x) for x in nv_ids)) - rim_comp_set
+    )
+    if targets:
+        V2c = fair(V2c, F2c, targets, continuity=continuity)
+
+    # Map compact-space results back to the caller's original V indices.
+    n_vused = len(Vused)
+    keep_arr = np.asarray(keep, dtype=np.int64)
+    V = np.asarray(V, dtype=np.float64).reshape((-1, 3))
+    F = np.asarray(F, dtype=np.int64).reshape((-1, 3))
+    if len(V2c) > n_vused:
+        V_out = np.vstack([V, V2c[n_vused:]])
+    else:
+        V_out = V.copy()
+    if len(V_out) < len(V) or not np.array_equal(V_out[: len(V)], V):
+        raise CGALFillError("original vertices were not preserved exactly")
+
+    def map_comp(cid):
+        cid = int(cid)
+        if cid < n_vused:
+            return int(keep_arr[cid])
+        return int(len(V) + (cid - n_vused))
+
+    if len(F2c):
+        flat = np.asarray([map_comp(c) for c in F2c.ravel()], dtype=np.int64)
+        F_out = flat.reshape((-1, 3))
+    else:
+        F_out = np.empty((0, 3), dtype=np.int64)
+    if len(F_out) < len(F) or not np.array_equal(F_out[: len(F)], F):
+        raise CGALFillError("original faces were not preserved")
+    new_vertex_ids = np.arange(len(V), len(V_out), dtype=np.int64)
+    new_face_ids = np.arange(len(F), len(F_out), dtype=np.int64)
+    return V_out, F_out, new_vertex_ids, new_face_ids
+
+
 def fill_hole(V, F, loop, continuity=1):
     """Fill one simple boundary loop with CGAL triangulate_refine_and_fair_hole."""
     V = np.asarray(V, dtype=np.float64).reshape((-1, 3))
@@ -286,7 +480,14 @@ def fill_hole(V, F, loop, continuity=1):
                     % float(np.max(d0))
                 )
         loop_handles = [v_handles[int(ci)] for ci in loop_c]
-        h_border = _border_halfedge_for_loop(P, loop_handles)
+        try:
+            h_border = _border_halfedge_for_loop(P, loop_handles)
+        except CGALFillError as exc:
+            if str(exc) != "no CGAL border halfedge matches the requested loop":
+                raise
+            return _fill_hole_polyline_fallback(
+                V, F, Vused, Fused, keep, loop, loop_c, continuity=continuity
+            )
 
         facet_out = []
         vertex_out = []
