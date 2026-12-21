@@ -608,20 +608,37 @@ def _quadric_intersection_nearest(anchor, sa, sb):
     def cons(q):
         return np.array([surface_offset(sa, q), surface_offset(sb, q)], dtype=np.float64)
 
+    def cons_jac(q):
+        return np.vstack([surface_gradient(sa, q), surface_gradient(sb, q)])
+
+    def obj(q):
+        return float(np.sum((q - anchor) ** 2))
+
+    def obj_jac(q):
+        return 2.0 * (q - anchor)
+
+    attempts = (
+        {"jac": obj_jac, "constraints": {"type": "eq", "fun": cons, "jac": cons_jac}},
+        {"jac": None, "constraints": {"type": "eq", "fun": cons}},
+    )
     best = None
-    for method in ("SLSQP",):
+    for spec in attempts:
         try:
             res = optimize.minimize(
-                lambda q: float(np.sum((q - anchor) ** 2)),
+                obj,
                 anchor,
-                method=method,
-                constraints={"type": "eq", "fun": cons},
+                jac=spec["jac"],
+                method="SLSQP",
+                constraints=spec["constraints"],
                 options={"ftol": 1e-12, "maxiter": 120},
             )
             if res.success and np.linalg.norm(cons(res.x)) < 1e-5:
                 best = res.x
                 break
-            if np.linalg.norm(cons(res.x)) < 1e-4 and (best is None or np.linalg.norm(res.x - anchor) < np.linalg.norm(best - anchor)):
+            if np.linalg.norm(cons(res.x)) < 1e-4 and (
+                best is None
+                or np.linalg.norm(res.x - anchor) < np.linalg.norm(best - anchor)
+            ):
                 best = res.x
         except Exception:
             pass
@@ -791,8 +808,8 @@ def _build_profile(prof_samples, bin_mm=0.25):
     return interp
 
 
-def _offset_root_along(surface, p, b_in, max_d=15.0):
-    """Smallest d >= 0 with surface_offset(surface, p - d*b_in) == 0."""
+def _offset_root_along(surface, p, b_in, max_d=5.0):
+    """Smallest d in [0, max_d] with surface_offset(surface, p - d*b_in) == 0."""
     from scipy import optimize
 
     f0 = surface_offset(surface, p)
@@ -802,19 +819,16 @@ def _offset_root_along(surface, p, b_in, max_d=15.0):
     def f(d):
         return surface_offset(surface, p - d * b_in)
 
-    hi = max_d
-    if f(hi) < 0:
-        # extend
-        for _ in range(6):
-            hi *= 2.0
-            if f(hi) >= 0:
-                break
-        else:
-            return None
-    try:
-        return float(optimize.brentq(f, 0.0, hi, maxiter=80))
-    except Exception:
-        return None
+    n_steps = 16
+    ds = np.linspace(0.0, float(max_d), n_steps + 1)
+    vals = [float(f(float(d))) for d in ds]
+    for k in range(n_steps):
+        if vals[k] < 0.0 and vals[k + 1] >= 0.0:
+            try:
+                return float(optimize.brentq(f, float(ds[k]), float(ds[k + 1]), maxiter=80))
+            except Exception:
+                return None
+    return None
 
 
 def _lateral_distance_to_line(p, anchor, direction):
@@ -931,49 +945,88 @@ def _smooth_rim_edge_labels(labels, min_run_frac=0.05):
             out[idx] = target
         return out
 
-    # Stage 1: absorb short runs while the sequence is not yet clean.
-    for _ in range(k):
-        if len(set(labels)) <= 1 or is_clean(labels):
-            break
-        runs = cyclic_runs(labels)
-        short = [
-            (len(r[1]), pos) for pos, r in enumerate(runs)
-            if len(r[1]) < min_run
-        ]
-        if not short:
-            break
-        short.sort(key=lambda item: (item[0], item[1]))
-        labels = absorb(labels, short[0][1])
+    def stage1(labs):
+        # Stage 1: absorb short runs while the sequence is not yet clean.
+        for _ in range(k):
+            if len(set(labs)) <= 1 or is_clean(labs):
+                break
+            runs = cyclic_runs(labs)
+            short = [
+                (len(r[1]), pos) for pos, r in enumerate(runs)
+                if len(r[1]) < min_run
+            ]
+            if not short:
+                break
+            short.sort(key=lambda item: (item[0], item[1]))
+            labs = absorb(labs, short[0][1])
+        return labs
 
-    # Stage 2: if any pair still has > 2 transitions, merge the shortest run whose
-    # removal lowers the transition count and keeps every present surface label.
+    def stage2(labs):
+        # Stage 2: if any pair still has > 2 transitions, merge the shortest run whose
+        # removal lowers the transition count and keeps every present surface label.
+        for _ in range(k):
+            if len(set(labs)) <= 1:
+                break
+            pairs = pair_transitions(labs)
+            if not pairs or all(len(v) <= 2 for v in pairs.values()):
+                break
+            runs = cyclic_runs(labs)
+            present = set(labs)
+            current_ntrans = len(transitions_of(labs))
+            best = None
+            for pos, r in enumerate(runs):
+                run_label = r[0]
+                remaining_labels = set(runs[q][0] for q in range(len(runs)) if q != pos)
+                if run_label not in remaining_labels:
+                    continue
+                cand = absorb(labs, pos)
+                cand_ntrans = len(transitions_of(cand))
+                if cand_ntrans >= current_ntrans:
+                    continue
+                if not present.issubset(set(cand)):
+                    continue
+                key = (len(r[1]), pos)
+                if best is None or key < best[0]:
+                    best = (key, cand)
+            if best is None:
+                break
+            labs = best[1]
+        return labs
+
+    labels = stage1(labels)
+    labels = stage2(labels)
+
+    # Stage 3: absorb a tiny minor label from an unbalanced 3+ surface corner.
     for _ in range(k):
-        if len(set(labels)) <= 1:
+        if len(set(labels)) < 3:
             break
         pairs = pair_transitions(labels)
-        if not pairs or all(len(v) <= 2 for v in pairs.values()):
+        bad = [(key, vals) for key, vals in pairs.items() if len(vals) != 2]
+        if not bad:
             break
-        runs = cyclic_runs(labels)
-        present = set(labels)
-        current_ntrans = len(transitions_of(labels))
-        best = None
-        for pos, r in enumerate(runs):
-            run_label = r[0]
-            remaining_labels = set(runs[q][0] for q in range(len(runs)) if q != pos)
-            if run_label not in remaining_labels:
-                continue
-            cand = absorb(labels, pos)
-            cand_ntrans = len(transitions_of(cand))
-            if cand_ntrans >= current_ntrans:
-                continue
-            if not present.issubset(set(cand)):
-                continue
-            key = (len(r[1]), pos)
-            if best is None or key < best[0]:
-                best = (key, cand)
-        if best is None:
+        participating = set()
+        for (la, lb), _vals in bad:
+            participating.add(la)
+            participating.add(lb)
+        counts = {lab: labels.count(lab) for lab in participating}
+        minor = min(participating, key=lambda lab: (counts[lab], lab))
+        if float(counts[minor]) >= 0.20 * k:
             break
-        labels = best[1]
+        for _ in range(k):
+            runs = cyclic_runs(labels)
+            pos = None
+            for ri, r in enumerate(runs):
+                if r[0] == minor:
+                    pos = ri
+                    break
+            if pos is None:
+                break
+            new_labels = absorb(labels, pos)
+            if new_labels == labels:
+                break
+            labels = new_labels
+        labels = stage1(labels)
+        labels = stage2(labels)
     return list(labels)
 
 
@@ -1285,24 +1338,41 @@ def repair_mesh(
     )
     closed_face_mask = np.asarray(closed_res["face_mask"], dtype=bool)
     removed_mask = stub_face_mask | closed_face_mask
+    # Never carve an unfillable outline gash: drop any removed connected component
+    # whose boundary perimeter exceeds the configured hole limit.
+    for comp_faces in dd.connected_components_faces(removed_mask, F):
+        if not comp_faces:
+            continue
+        if dd._region_boundary_perimeter(Vmm, F, comp_faces) > float(cfg["max_hole_perimeter_mm"]):
+            removed_mask[np.asarray(comp_faces, dtype=np.int64)] = False
     removed_face_count = int(removed_mask.sum())
 
-    # Removed components for kind/stat attribution.
+    # Removed components for kind/stat attribution, restricted to surviving faces.
     removed_components = []
-    for rec in stub_res.get("stubs", []):
-        removed_components.append({
-            "kind": "stub",
-            "faces": set(int(x) for x in rec["face_indices"]),
-            "vertices": set(int(x) for x in rec["vertices"]),
-            "stats": rec,
-        })
-    for rec in closed_res.get("patches", []):
-        removed_components.append({
-            "kind": "closed-patch",
-            "faces": set(int(x) for x in rec["face_indices"]),
-            "vertices": set(int(x) for x in rec["vertices"]),
-            "stats": rec,
-        })
+    for source_key, kind in (("stubs", "stub"), ("patches", "closed-patch")):
+        source = stub_res if kind == "stub" else closed_res
+        for rec in source.get(source_key, []):
+            surviving = sorted(int(x) for x in rec["face_indices"] if removed_mask[int(x)])
+            if not surviving:
+                continue
+            stats = dict(rec)
+            if len(surviving) != len(rec["face_indices"]):
+                stats["face_indices"] = surviving
+                stats["n_faces_removed"] = len(surviving)
+                verts_s = set(
+                    int(v) for v in F[np.asarray(surviving, dtype=np.int64)].ravel()
+                )
+                stats["vertices"] = verts_s
+                stats["n_vertices_removed"] = len(verts_s)
+                stats["removed_area_mm2"] = float(
+                    dd.face_areas(Vmm, F[np.asarray(surviving, dtype=np.int64)]).sum()
+                )
+            removed_components.append({
+                "kind": kind,
+                "faces": set(surviving),
+                "vertices": set(int(x) for x in stats.get("vertices", rec.get("vertices", []))),
+                "stats": stats,
+            })
 
     keep_mask = ~removed_mask
     Fw = F[keep_mask].copy()
@@ -1713,6 +1783,13 @@ def repair_mesh(
                     # the measured depth is added to the entry tolerance (a sharp edge
                     # has depth ~0 and keeps the raw edge_entry_tol_mm).
                     bis = -((a_surf["n"] + b_surf["n"]) / max(float(np.linalg.norm(a_surf["n"] + b_surf["n"])), 1e-15))
+                    noise_margin = min(
+                        0.5,
+                        math.hypot(
+                            float(a_surf.get("rms", 0.0)),
+                            float(b_surf.get("rms", 0.0)),
+                        ),
+                    )
                     for fit, ent, (q, tc) in ((fit1, e1, corner[0]), (fit2, e2, corner[1])):
                         if q is None:
                             raise RuntimeError("edge-does-not-continue")
@@ -1733,7 +1810,7 @@ def repair_mesh(
                             vals = [x for x in (da, dbv) if x is not None]
                             if vals:
                                 wear_depth = max(wear_depth, min(vals))
-                        if dist_line > float(cfg["edge_entry_tol_mm"]) + wear_depth:
+                        if dist_line > float(cfg["edge_entry_tol_mm"]) + wear_depth + noise_margin:
                             raise RuntimeError("edge-does-not-continue")
                     # Tangents oriented from e1 to e2
                     p0 = Vd[e1["vertex"]]
@@ -1748,11 +1825,40 @@ def repair_mesh(
                     t1 = fit2["direction"].copy()
                     if float(np.dot(t1, dvec)) < 0:
                         t1 = -t1
+                    dhat = dvec / dist
+                    if float(np.dot(t0, dhat)) < 0.5:
+                        t0 = 0.5 * (t0 + dhat)
+                        t0 = t0 / max(float(np.linalg.norm(t0)), 1e-15)
+                    if float(np.dot(t1, dhat)) < 0.5:
+                        t1 = 0.5 * (t1 + dhat)
+                        t1 = t1 / max(float(np.linalg.norm(t1)), 1e-15)
                     # rim mean edge length
                     rim_pts = Vd[np.asarray(loop, dtype=np.int64)]
                     rim_edges = np.linalg.norm(np.roll(rim_pts, -1, axis=0) - rim_pts, axis=1)
                     step = float(np.mean(rim_edges)) if len(rim_edges) else 1.0
-                    pts = _hermite_points(p0, p1, t0 * dist, t1 * dist, max(step, 1e-4))
+                    q0 = corner[0][0]
+                    q1 = corner[1][0]
+                    if q0 is not None and q1 is not None:
+                        seeds = _hermite_points(
+                            q0, q1, t0 * (0.5 * dist), t1 * (0.5 * dist), max(step, 1e-4)
+                        )
+                        off0 = p0 - q0
+                        off1 = p1 - q1
+                        pts = seeds.copy()
+                        for idx in range(1, len(seeds) - 1):
+                            s = float(idx) / float(len(seeds) - 1)
+                            q_i = _quadric_intersection_nearest(seeds[idx], a_surf, b_surf)
+                            if q_i is not None and float(np.linalg.norm(q_i - seeds[idx])) <= max(2.5, 0.4 * dist):
+                                q_use = q_i
+                            else:
+                                q_use = seeds[idx]
+                            pts[idx] = q_use + (1.0 - s) * off0 + s * off1
+                        pts[0] = p0
+                        pts[-1] = p1
+                    else:
+                        pts = _hermite_points(
+                            p0, p1, t0 * (0.5 * dist), t1 * (0.5 * dist), max(step, 1e-4)
+                        )
                     # Create new vertices for interior chord points.
                     chord_indices = [e1["vertex"]]
                     for p in pts[1:-1]:
@@ -1897,6 +2003,7 @@ def repair_mesh(
                         t_corner = np.asarray(t_corner, dtype=np.float64)
                     if float(np.dot(t_corner, ch["points"][-1] - ch["points"][0])) < 0:
                         t_corner = -t_corner
+                    n_sum = a_surf["n"] + b_surf["n"]
                     def _profile_near(entry_vertex, fit):
                         prof_samples = []
                         ent_p = Vd[entry_vertex]
@@ -1909,13 +2016,17 @@ def repair_mesh(
                             perp = _lateral_distance_to_line(Vd[v], ent_p, fit["line_dir"])
                             if float(np.linalg.norm(perp)) > 3.0:
                                 continue
+                            if float(np.linalg.norm(n_sum)) > 1e-9 and float(np.dot(normals_cur[v], n_sum)) < 0.0:
+                                continue
                             p = Vd[v]
-                            d_a = _offset_root_along(a_surf, p, bisector)
-                            d_b = _offset_root_along(b_surf, p, bisector)
+                            d_a = _offset_root_along(a_surf, p, bisector, max_d=5.0)
+                            d_b = _offset_root_along(b_surf, p, bisector, max_d=5.0)
                             vals = [d for d in (d_a, d_b) if d is not None]
                             if not vals:
                                 continue
                             d = min(vals)
+                            if not (0.0 <= d <= 3.0):
+                                continue
                             q_s = p - d * bisector
                             # lateral s from corner line at q_entry
                             w = q_s - q_entry
@@ -1937,15 +2048,18 @@ def repair_mesh(
                                 continue
                             s_val = float(dists[pi])
                             target_depth = (1.0 - float(ts[pi])) * prof_A(s_val) + float(ts[pi]) * prof_B(s_val)
+                            target_depth = float(np.clip(target_depth, 0.0, 3.0))
                             # Target depth is measured below the sharp quadric corner;
                             # a chord vertex already lying on a worn fillet has current
                             # depth > 0, so move by the difference only.
                             pcur = Vd[vid]
-                            da_cur = _offset_root_along(a_surf, pcur, bisector)
-                            db_cur = _offset_root_along(b_surf, pcur, bisector)
+                            da_cur = _offset_root_along(a_surf, pcur, bisector, max_d=5.0)
+                            db_cur = _offset_root_along(b_surf, pcur, bisector, max_d=5.0)
                             vals_cur = [x for x in (da_cur, db_cur) if x is not None]
-                            cur_depth = min(vals_cur) if vals_cur else 0.0
-                            delta_depth = target_depth - cur_depth
+                            if not vals_cur or min(vals_cur) > 3.0:
+                                continue
+                            cur_depth = min(vals_cur)
+                            delta_depth = float(np.clip(target_depth - cur_depth, -3.0, 3.0))
                             Vd[vid] = pcur + delta_depth * bisector
                     # recompute chord length after movement for inferred-edge record
                     poly2 = Vd[np.asarray(ch["chord_indices"], dtype=np.int64)]
