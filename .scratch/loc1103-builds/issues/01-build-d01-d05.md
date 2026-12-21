@@ -12,7 +12,7 @@ via marking), label "Rabati 16/07/25, D9.1, Loc 1103 (11322 from 2023), bag 323"
 
 **Status:** in-progress
 
-**Working in:** Spartan meshes rendered and gray-plate scale measured (2026-12-21). Scale application and detailed edge review pending.
+**Working in:** Verified millimetre meshes on Spartan (2026-12-21). Detailed edge review pending.
 
 **Worker:** lead — runs the existing pipeline unchanged, no code
 
@@ -21,6 +21,33 @@ via marking), label "Rabati 16/07/25, D9.1, Loc 1103 (11322 from 2023), bag 323"
 **Hand-over:** none (no code)
 
 ## State
+
+- **2026-12-21 millimetre meshes.** Scaled the two OpenMVS surfaces, COLMAP Delaunay,
+  and the populated trim-7 Poisson surface for each set. Files and `.scale.json` sidecars
+  are in `mesh_mm/` inside each dense workspace below. Applied 433.017422201 (D01),
+  438.131470170 (D04), and 432.395732648 (D05) mm per original reconstruction unit.
+
+  | Set | Mesh directory relative to `Rabati2025` | Scale job | Refined OpenMVS whole-tree extent (mm) |
+  |---|---|---|---|
+  | D01 | `17062026/D01/work_colmap_openmvs/dense_masked-reviewed/mesh_mm` | 37360400 | 394.2 × 344.4 × 376.7 |
+  | D04 | `17062026/D04/work_colmap_openmvs/dense_masked-pillow/mesh_mm` | 37360401 | 374.2 × 421.2 × 416.1 |
+  | D05 | `18062026/D05/work_colmap_openmvs/dense_masked-reviewed/mesh_mm` | 37360402 | 421.9 × 313.5 × 280.2 |
+
+  verified: all three `COMPLETED 0:0`; each `mesh-mm-<job>/verification.json` records
+  four outputs. Independently multiplied every original XYZ and compared to the output.
+  Face bytes and other vertex fields are identical, original SHA-256 hashes unchanged,
+  and the PLY headers and JSON both specify millimetres and the grey metal plate. Before
+  and after renders were written for all 12 meshes. Initial jobs `37360337–39 FAILED 1:0`
+  because the verifier's Python lacked `hashlib.file_digest`; no output mesh was written.
+
+  User choice for future runs: blue plate in 2025, grey plate in 2026. MILo commit `4a2563a`
+  stages the year-selected mask and plate scale routes, then applies an accepted factor after
+  COLMAP meshing. Installed checksummed entry point outside the checkout at
+  `MILo/pipeline-releases/seasonal-plates-4a2563a/scripts/run_tree.sh` under punim2657.
+  verified: stub submissions for 2025 A02 and 2026 D01 chose blue and grey respectively
+  and wait for the final mesh job. Real scale smoke `37360496 COMPLETED 0:0` chose grey
+  without an override and kept the existing D01 metric files. The canonical checkout was
+  left alone and the local code commit was not published.
 
 - **2026-12-21 gray-plate calibration.** Scale-only reruns used the `gray metal plate`
   prompt and removed the blue point filter. The sherd masks had excluded the plate from
