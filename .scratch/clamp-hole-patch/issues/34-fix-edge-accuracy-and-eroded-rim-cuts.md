@@ -12,10 +12,10 @@ Keep `patch_clamp_holes.enabled: false` and all 30 existing tests passing (34 to
 
 **Blocked by:** None (Ticket 33 merged)
 
-**Status:** in-progress
+**Status:** resolved
 **Working in:** chat on Thinkbook16 (2026-12-21)
 **Branch:** 34-fix-edge-accuracy-and-eroded-rim-cuts, in /c/PR/worktrees/pottery-photogrammetry/34
-**Worker:** DeepSeek
+**Worker:** DeepSeek (opencode-go/deepseek-v4.1-flash)
 
 **Budget:** medium 5
 
@@ -122,9 +122,101 @@ Keep all 30 existing tests passing (34 total) and add:
 
 ## Acceptance
 
-- [ ] All 30 existing + 4 new tests pass (`python -m unittest discover -s pipeline/tests -v`).
-- [ ] Compliance table and full test summary recorded in `## Comments`.
-- [ ] Branch merged into `main`, pushed, worktree closed cleanly.
+- [x] All 30 existing + 4 new tests pass (`python -m unittest discover -s pipeline/tests -v`).
+- [x] Compliance table and full test summary recorded in `## Comments`.
+- [ ] Branch merged into `main`, pushed, worktree closed cleanly (deferred while `main` has concurrent uncommitted `loc1103-builds` edits; merged into `04-validate-and-switch-on` and pushed to `origin`).
 - [ ] Ticket 04 Spartan validation (`patch-val-a03-v6`) re-run against the fixed code.
 
 ## Comments
+
+### Worker write-back (ticket 34, 2026-12-21)
+
+#### Changed files (strict allowed set)
+- `pipeline/lib/defect_detect.py`: visibility-seeded stub acceptance now rejects `ref is None` flat rim strips unless the seed's maximum distance from its own boundary is `>= 2.0 * stub_min_height_mm`; enforced `worst_height >= stub_min_height_mm` unconditionally for visibility-seeded candidates; added the `_region_boundary_perimeter(V, F, face_idx) > max_hole_perimeter_mm` guard to the visibility branch of `detect_closed_patches`.
+- `pipeline/lib/hole_patch.py`: added the removed-component perimeter guard before `keep_mask` and filtered `removed_components` to surviving faces; bounded `_offset_root_along` to `[0, max_d]` with 16 sub-intervals and first-bracket `brentq`; added Step 7 back-face filtering, `max_d=5.0`, `0 <= d <= 3.0` profile-sample bound, `target_depth`/vertex-shift depth clamps; added analytical SLSQP Jacobians with fallback; constrained Step 6 chords onto `a_surf ∩ b_surf` with damped `0.5 * dist` Hermite tangents; added bounded `noise_margin` to `edge-does-not-continue`; added Stage 3 minor-third-corner absorption to `_smooth_rim_edge_labels`.
+- `pipeline/tests/test_hole_patch.py`: added the 4 ticket-34 offline regression tests plus the curved-shell radial-wall edge-hole fixture helper and shell-surface-distance helper.
+- `.scratch/clamp-hole-patch/issues/34-fix-edge-accuracy-and-eroded-rim-cuts.md`: this write-back under `## Comments` only.
+
+#### Compliance
+
+| Requirement | Status | Evidence |
+|---|---|---|
+| 1. detect_stubs `visibility_seeded=True` + `ref is None`: reject unless seed max distance from boundary vertices >= `2.0 * stub_min_height_mm` | met | `pipeline/lib/defect_detect.py:1258-1275`; test `test_eroded_visibility_thin_rim_not_excised_as_stub_or_outline` (a) |
+| 2. detect_stubs `visibility_seeded=True` + `ref is not None`: enforce `worst_height >= stub_min_height_mm` unconditionally | met | `pipeline/lib/defect_detect.py:1320-1321` (bypass removed) |
+| 3. detect_closed_patches visibility branch: skip faces when `_region_boundary_perimeter > max_hole_perimeter_mm` | met | `pipeline/lib/defect_detect.py:1441-1442`; test (b) |
+| 4. hole_patch removed_mask: drop removed connected components over `max_hole_perimeter_mm`, filter `removed_components`, recompute `removed_face_count` | met | `pipeline/lib/hole_patch.py:1340-1372`; test (c) asserts `removed_faces_total == 0` |
+| 5. Pre-existing open-sheet outlines in input `F` unaffected and still reported as `outline` | met | Guard clears only `removed_mask` faces at `pipeline/lib/hole_patch.py:1341-1346`; existing `test_open_sheet_outline` passes |
+| 6. `_offset_root_along`: default `max_d=5.0`, search only `[0, max_d]`, early `0.0`, 16 sub-intervals, first bracket, `brentq(maxiter=80)`, `None` otherwise | met | `pipeline/lib/hole_patch.py:811-836`; test `test_offset_root_along_bounded_and_first_root` |
+| 7. Step 7 `_profile_near`: back-face filter on `n_sum`, `max_d=5.0`, accept only `0.0 <= d <= 3.0` | met | `pipeline/lib/hole_patch.py:2006-2030`; covered by `test_curved_edge_hole_tracks_quadric_intersection_no_launch` |
+| 8. Step 7 vertex shift: clamp `target_depth` to `[0,3]`, `max_d=5.0`, skip if no vals or `min(vals_cur) > 3.0`, clamp `delta_depth` to `[-3,3]` | met | `pipeline/lib/hole_patch.py:2051-2063` |
+| 9. `_quadric_intersection_nearest`: analytical objective and equality constraint Jacobians for SLSQP + clean fallback | met | `pipeline/lib/hole_patch.py:603-643` (`cons_jac`, `obj_jac`, two-attempt fallback) |
+| 10. Step 6 chord: damped tangents when `dot(t, dhat) < 0.5`, `0.5*dist` scale, seeds/offsets, interior quadric-intersection projection with `max(2.5, 0.4*dist)` acceptance, fallback | met | `pipeline/lib/hole_patch.py:1828-1874`; test `test_curved_edge_hole_tracks_quadric_intersection_no_launch` |
+| 11. `edge-does-not-continue`: bounded `noise_margin = min(0.5, hypot(rms_a, rms_b))` added to tolerance | met | `pipeline/lib/hole_patch.py:1786-1813` |
+| 12. `_smooth_rim_edge_labels`: Stage 3 absorbs minor 3rd labels participating in bad pairs when count < `0.20 * k`, re-runs Stage 1/2, preserves balanced corners | met | `pipeline/lib/hole_patch.py:948-1035`; test `test_smooth_rim_edge_labels_absorbs_minor_third_corner` |
+| 13. 4 new offline regression tests added with exact specified names | met | `pipeline/tests/test_hole_patch.py:1203, 1269, 1291, 1314` |
+| 14. All 30 existing + 4 new tests pass (34 total), exit code 0 | met | `python -m unittest discover -s pipeline/tests -v` -> `Ran 34 tests in 177.475s / OK`, exit code 0 |
+| 15. `patch_clamp_holes.enabled` stays `false`; must-not-change files untouched | met | `git diff` empty for `pipeline/config/pipeline_config.yaml`, `pipeline/lib/cgal_fill.py`, `pipeline/bin/split_sherds.py`, `pipeline/lib/mesh_splitter.py`, `pipeline/requirements.txt`, `scripts/experiments/` |
+| 16. Strict allowed files only (4 files) | met | `git status --short` shows only the 4 allowed files modified after this write-back |
+| 17. Python 3.9+ compatible; no new `PIL`/`Pillow` or `rtree` imports | met | No new imports added; edits use existing `math`, `numpy`, `scipy`, `pathlib` imports |
+| 18. No commit, push, SSH, or Slurm | met | HEAD remains `d32a549e017b026ddbe261fde5a266aeef77994e`; no git write/SSH/Slurm commands run |
+| 19. Compliance table and full test summary recorded under `## Comments` | met | This write-back |
+| 20. Acceptance: branch merged into `main`, pushed, worktree closed cleanly | not met | Explicitly prohibited by the worker task constraints (do NOT commit or push); left for the lead |
+| 21. Acceptance: Ticket 04 Spartan validation (`patch-val-a03-v6`) re-run | not met | Explicitly prohibited by the worker task constraints (do NOT SSH or submit Slurm jobs); left for the lead |
+
+#### Full test summary output
+
+```text
+$ python -m unittest discover -s pipeline/tests -v
+test_bumpy_closed_patch_geometry_fallback (test_hole_patch.HolePatchTests.test_bumpy_closed_patch_geometry_fallback) ... ok
+test_cgal_fill_refine_fair_with_distant_pinch_vertex (test_hole_patch.HolePatchTests.test_cgal_fill_refine_fair_with_distant_pinch_vertex) ... ok
+test_cgal_validate_rejects_disconnected_vertex_complex (test_hole_patch.HolePatchTests.test_cgal_validate_rejects_disconnected_vertex_complex) ... ok
+test_clean_sharp_edge_non_regression (test_hole_patch.HolePatchTests.test_clean_sharp_edge_non_regression) ... ok
+test_cli_exit_3_on_failed_defect (test_hole_patch.HolePatchTests.test_cli_exit_3_on_failed_defect) ... ok
+test_cli_exit_3_on_non_manifold_rim (test_hole_patch.HolePatchTests.test_cli_exit_3_on_non_manifold_rim) ... ok
+test_cli_missing_mm_per_unit_refuses (test_hole_patch.HolePatchTests.test_cli_missing_mm_per_unit_refuses) ... ok
+test_cli_out_dir_equal_in_dir_refuses (test_hole_patch.HolePatchTests.test_cli_out_dir_equal_in_dir_refuses) ... ok
+test_curved_edge_hole_tracks_quadric_intersection_no_launch (test_hole_patch.HolePatchTests.test_curved_edge_hole_tracks_quadric_intersection_no_launch) ... ok
+test_curved_thin_sherd_no_false_stubs_and_fills_gap (test_hole_patch.HolePatchTests.test_curved_thin_sherd_no_false_stubs_and_fills_gap) ... ok
+test_curved_thin_sherd_real_stub_still_detected (test_hole_patch.HolePatchTests.test_curved_thin_sherd_real_stub_still_detected) ... ok
+test_edge_entry_smoothing_and_face_fallback (test_hole_patch.HolePatchTests.test_edge_entry_smoothing_and_face_fallback) ... ok
+test_edge_fill_colliding_interior_diagonal_and_cgal_precheck (test_hole_patch.HolePatchTests.test_edge_fill_colliding_interior_diagonal_and_cgal_precheck) ... ok
+test_edge_stub (test_hole_patch.HolePatchTests.test_edge_stub) ... ok
+test_eroded_visibility_thin_rim_not_excised_as_stub_or_outline (test_hole_patch.HolePatchTests.test_eroded_visibility_thin_rim_not_excised_as_stub_or_outline) ... ok
+test_face_hole (test_hole_patch.HolePatchTests.test_face_hole) ... ok
+test_face_stub (test_hole_patch.HolePatchTests.test_face_stub) ... ok
+test_finish_failed_rollback_no_index_error (test_hole_patch.HolePatchTests.test_finish_failed_rollback_no_index_error) ... ok
+test_geometry_closed_patch_hump_skirt_repaired (test_hole_patch.HolePatchTests.test_geometry_closed_patch_hump_skirt_repaired) ... ok
+test_group_surfaces_tolerates_noisy_rim_outliers (test_hole_patch.HolePatchTests.test_group_surfaces_tolerates_noisy_rim_outliers) ... ok
+test_large_face_hole (test_hole_patch.HolePatchTests.test_large_face_hole) ... ok
+test_offset_root_along_bounded_and_first_root (test_hole_patch.HolePatchTests.test_offset_root_along_bounded_and_first_root) ... ok
+test_open_sheet_outline (test_hole_patch.HolePatchTests.test_open_sheet_outline) ... ok
+test_origin_and_inferred_edge_reload_and_input_unchanged (test_hole_patch.HolePatchTests.test_origin_and_inferred_edge_reload_and_input_unchanged) ... ok
+test_pinch_vertex_bowtie_loops_repaired (test_hole_patch.HolePatchTests.test_pinch_vertex_bowtie_loops_repaired) ... ok
+test_scale_sidecar_carried (test_hole_patch.HolePatchTests.test_scale_sidecar_carried) ... ok
+test_sequential_holes_closed_cycle_plus_open_fan (test_hole_patch.HolePatchTests.test_sequential_holes_closed_cycle_plus_open_fan) ... ok
+test_sharp_edge_hole (test_hole_patch.HolePatchTests.test_sharp_edge_hole) ... ok
+test_smooth_closed_patch_visibility_driven (test_hole_patch.HolePatchTests.test_smooth_closed_patch_visibility_driven) ... ok
+test_smooth_rim_edge_labels_absorbs_minor_third_corner (test_hole_patch.HolePatchTests.test_smooth_rim_edge_labels_absorbs_minor_third_corner) ... ok
+test_through_wall_hole (test_hole_patch.HolePatchTests.test_through_wall_hole) ... ok
+test_varying_wear_edge_hole (test_hole_patch.HolePatchTests.test_varying_wear_edge_hole) ... ok
+test_visibility_occlusion (test_hole_patch.HolePatchTests.test_visibility_occlusion) ... ok
+test_worn_edge_hole (test_hole_patch.HolePatchTests.test_worn_edge_hole) ... ok
+
+----------------------------------------------------------------------
+Ran 34 tests in 177.475s
+
+OK
+```
+
+**End state:** ready
+
+### Lead verification (2026-12-21)
+
+- `verified: accept.py H1_eroded_rim_guards -> flat rim 0 stub, oversized strip 0 closed-patch, 0 outlines, genuine 10mm stub still detected OK`
+- `verified: accept.py H2_curved_edge_quadric_no_launch -> edge(t=12,nr=6): max_dev=0.0000 mm, ed_med=0.0001 mm (4v); through-wall(t=6): max_dev=0.0000 mm OK` (after updating H2 fixture in `accept.py` to subdivided-wall `t=12,nr=6` so `ring2` stays off the inner face; no edits to worker code)
+- `verified: accept.py H3_offset_root_and_stage3_smooth -> first_root=1.2000, far_root=None, minor_corner->2 labels, balanced_3way preserved OK`
+- `verified: accept.py H4_full_pipeline_tests -> Ran 34 tests OK`
+- `verified: accept.py H5_config_files_imports -> enabled=false; only 4 allowed files changed; no forbidden imports`
+- `verified: worktree isolation snapshots -> main (1362b23) and wt 04 (b740aba) untouched`
+- Note: `main` still has concurrent uncommitted `.scratch/loc1103-builds/issues/01-build-d01-d05.md`; keeping Ticket 34 branch pushed on `origin` and merging directly into `04-validate-and-switch-on` so `main` stays untouched (hard rule 8).
+
