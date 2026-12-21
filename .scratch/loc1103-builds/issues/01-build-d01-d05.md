@@ -12,7 +12,7 @@ via marking), label "Rabati 16/07/25, D9.1, Loc 1103 (11322 from 2023), bag 323"
 
 **Status:** in-progress
 
-**Working in:** Spartan meshes rendered (2026-12-21). Physical scale and detailed edge review pending.
+**Working in:** Spartan meshes rendered and gray-plate scale measured (2026-12-21). Scale application and detailed edge review pending.
 
 **Worker:** lead — runs the existing pipeline unchanged, no code
 
@@ -21,6 +21,31 @@ via marking), label "Rabati 16/07/25, D9.1, Loc 1103 (11322 from 2023), bag 323"
 **Hand-over:** none (no code)
 
 ## State
+
+- **2026-12-21 gray-plate calibration.** Scale-only reruns used the `gray metal plate`
+  prompt and removed the blue point filter. The sherd masks had excluded the plate from
+  the original dense clouds, so the check recovered plate points from the existing COLMAP
+  depth maps. It fitted the raised face toward the sherds, excluding the round dial. The
+  declared top-face dimensions are 190 × 130 mm. No mesh or existing calibration was rewritten.
+
+  | Set | Chosen mm/unit (32 views) | Long/short edge disagreement | Sparse vs dense | 48-view repeat, mm/unit |
+  |---|---:|---:|---:|---:|
+  | D01 | 433.017 (sparse) | 1.02% | 2.67% | 432.959 |
+  | D04 | 438.131 (dense) | 1.08% | 1.78% | 433.808 |
+  | D05 | 432.396 (sparse) | 0.46% | 0.92% | 437.870 |
+
+  D01's dense fit missed the 2% edge limit in both checks. D04's sparse fit missed it at
+  32 views, then passed at 48. Both D05 fits passed in both checks. Changing 32 to 48 views
+  moved the chosen factors by 0.01%, 0.99%, and 1.27% respectively. These are repeatability
+  checks against the declared plate size, not an independent measurement of that size.
+
+  verified: `sacct -X` -> `COMPLETED 0:0` for initial scale `37358673–75`, saved-depth
+  fusion and fit `37358977–79`, raised-face fit `37359753–55`, 48-view check `37359897–99`.
+  Recomputed 190 ÷ long edge and 130 ÷ short edge from the final `base_measurement.json`
+  reports and inspected the face and side renders. Spartan run subdirs `gray-scale-plane`
+  and `gray-scale-plane-48`; small copies under `artifacts/loc1103-rerun/D0{1,4,5}/`.
+  Scale code recorded locally on MILo `codex/gray-plate-scale` at `6e18429`, staged for these
+  runs as checked script bundles outside the Spartan checkout.
 
 - Photos uploaded 2026-12-17 from SSD `D:\17062026\D01`, `D:\18062026\D05` (JPG only, NEF
   stays on D:) to `/data/gpfs/projects/punim2657/Rabati2025/17062026/D01` and
