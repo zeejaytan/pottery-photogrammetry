@@ -406,13 +406,21 @@ def group_surfaces(V, normals, ring_vertices, group_spread_deg=45.0, surface_spl
     ring_vertices = [int(v) for v in ring_vertices]
     if len(ring_vertices) < 3:
         raise RuntimeError("too few ring vertices for surface grouping")
-    N = _unit_normals(normals[ring_vertices])
-    n_members = len(ring_vertices)
+    valid_idx = [
+        i for i, v in enumerate(ring_vertices)
+        if float(np.linalg.norm(normals[v])) > 1e-9
+    ]
+    if len(valid_idx) < 3:
+        raise RuntimeError("surfaces-unclear")
+    valid_ring = [ring_vertices[i] for i in valid_idx]
+    N = _unit_normals(normals[valid_ring])
+    n_members = len(valid_ring)
     spread_limit = float(group_spread_deg) - 1e-6
     chosen = None
     chosen_labels = None
     # Pass 1 (strict): every ring normal must lie inside group_spread_deg of its
     # cluster mean.  Clean synthetic meshes keep the exact historical behaviour.
+    min_cluster = max(3, int(0.05 * n_members))
     for k in (1, 2, 3):
         if k > n_members:
             continue
@@ -423,6 +431,9 @@ def group_surfaces(V, normals, ring_vertices, group_spread_deg=45.0, surface_spl
             mem = N[labels == j]
             if len(mem) == 0:
                 continue
+            if k >= 2 and n_members >= 60 and len(mem) < min_cluster:
+                ok = False
+                break
             mean = mem.mean(axis=0)
             mean_n = mean / max(float(np.linalg.norm(mean)), 1e-15)
             angs = np.degrees(np.arccos(np.clip(mem @ mean_n, -1.0, 1.0)))
@@ -458,7 +469,8 @@ def group_surfaces(V, normals, ring_vertices, group_spread_deg=45.0, surface_spl
                 mean_n = mean / max(float(np.linalg.norm(mean)), 1e-15)
                 cluster_means.append(mean_n)
                 angs = np.degrees(np.arccos(np.clip(mem @ mean_n, -1.0, 1.0)))
-                if float(np.percentile(angs, 90)) >= spread_limit:
+                pct = 70.0 if k == 3 else 90.0
+                if float(np.percentile(angs, pct)) >= spread_limit:
                     ok = False
                     break
             if not ok:
@@ -519,7 +531,7 @@ def group_surfaces(V, normals, ring_vertices, group_spread_deg=45.0, surface_spl
             ]
             if len(inlier_idx) >= 6:
                 member_idx = inlier_idx
-        mem_ring = [ring_vertices[i] for i in member_idx]
+        mem_ring = [valid_ring[i] for i in member_idx]
         pts = V[np.asarray(mem_ring, dtype=np.int64)]
         member_normals = N[np.asarray(member_idx, dtype=np.int64)] if member_idx else None
         surf = fit_quadric_surface(pts, g["normal"], point_normals=member_normals)
@@ -527,7 +539,9 @@ def group_surfaces(V, normals, ring_vertices, group_spread_deg=45.0, surface_spl
         surf["n_ring_vertices"] = len(mem_ring)
         surfaces.append(surf)
     labels_full = {}
-    for i, v in enumerate(ring_vertices):
+    for v in ring_vertices:
+        labels_full[int(v)] = 0
+    for i, v in enumerate(valid_ring):
         labels_full[int(v)] = int(vertex_labels[i])
     return surfaces, labels_full
 
@@ -1100,6 +1114,24 @@ def _clamp_bulge(Vw, new_vertex_ids, surfaces, max_bulge_mm):
         if own < 0 and -own > dip:
             dip = -own
     return float(bulge_before), float(bulge_after), float(dip)
+
+
+def _patch_envelope(Vw, loop, span):
+    rim_pts = Vw[np.asarray(loop, dtype=np.int64)]
+    rim_center = rim_pts.mean(axis=0)
+    rim_radius = float(np.max(np.linalg.norm(rim_pts - rim_center, axis=1)))
+    env_limit = rim_radius + max(3.0, 0.35 * span)
+    return rim_center, env_limit
+
+
+def _check_patch_envelope(Vw, loop, new_vertex_ids, span):
+    """Step 8 envelope guard: new patch vertices must stay near the rim."""
+    rim_center, env_limit = _patch_envelope(Vw, loop, span)
+    for vid in new_vertex_ids:
+        vid = int(vid)
+        if 0 <= vid < len(Vw):
+            if float(np.linalg.norm(Vw[vid] - rim_center)) > env_limit:
+                raise RuntimeError("patch-out-of-bounds")
 
 
 def _trim_faces_near_rim(Vmm, Fw, face_origin, loop, rim_trim_mm, orig_n):
@@ -1721,6 +1753,7 @@ def repair_mesh(
                 defect_new_faces.update(int(x) for x in new_f)
                 # Step 8 bulge clamp against the single fitted surface
                 b_before, b_after, d_ip = _clamp_bulge(Vd, list(defect_new_vertices), face_fill_surfaces, float(cfg["max_bulge_mm"]))
+                _check_patch_envelope(Vd, loop, defect_new_vertices, span)
                 bulge_before, bulge_after, dip = b_before, b_after, d_ip
                 inferred_d = set(x for x in inferred_d if x < len(Vd))
                 defect_new_vertices_all = list(defect_new_vertices)
@@ -1812,6 +1845,9 @@ def repair_mesh(
                                 wear_depth = max(wear_depth, min(vals))
                         if dist_line > float(cfg["edge_entry_tol_mm"]) + wear_depth + noise_margin:
                             raise RuntimeError("edge-does-not-continue")
+                        entry_3d_dist = float(np.linalg.norm(q - ent_p))
+                        if entry_3d_dist > max(2.5, float(cfg["edge_entry_tol_mm"]) + wear_depth + noise_margin + 1.0):
+                            raise RuntimeError("edge-does-not-continue")
                     # Tangents oriented from e1 to e2
                     p0 = Vd[e1["vertex"]]
                     p1 = Vd[e2["vertex"]]
@@ -1838,17 +1874,20 @@ def repair_mesh(
                     step = float(np.mean(rim_edges)) if len(rim_edges) else 1.0
                     q0 = corner[0][0]
                     q1 = corner[1][0]
-                    if q0 is not None and q1 is not None:
+                    if (q0 is not None and q1 is not None
+                            and float(np.linalg.norm(p0 - q0)) <= 2.5
+                            and float(np.linalg.norm(p1 - q1)) <= 2.5):
                         seeds = _hermite_points(
                             q0, q1, t0 * (0.5 * dist), t1 * (0.5 * dist), max(step, 1e-4)
                         )
                         off0 = p0 - q0
                         off1 = p1 - q1
                         pts = seeds.copy()
+                        proj_tol = max(0.5, min(2.5, 0.25 * dist))
                         for idx in range(1, len(seeds) - 1):
                             s = float(idx) / float(len(seeds) - 1)
                             q_i = _quadric_intersection_nearest(seeds[idx], a_surf, b_surf)
-                            if q_i is not None and float(np.linalg.norm(q_i - seeds[idx])) <= max(2.5, 0.4 * dist):
+                            if q_i is not None and float(np.linalg.norm(q_i - seeds[idx])) <= proj_tol:
                                 q_use = q_i
                             else:
                                 q_use = seeds[idx]
@@ -1859,6 +1898,14 @@ def repair_mesh(
                         pts = _hermite_points(
                             p0, p1, t0 * (0.5 * dist), t1 * (0.5 * dist), max(step, 1e-4)
                         )
+                    max_dev = max(1.0, min(3.5, 0.30 * dist))
+                    for idx in range(1, len(pts) - 1):
+                        s = float(idx) / float(len(pts) - 1)
+                        p_lin = (1.0 - s) * p0 + s * p1
+                        dev = pts[idx] - p_lin
+                        dev_norm = float(np.linalg.norm(dev))
+                        if dev_norm > max_dev:
+                            pts[idx] = p_lin + dev * (max_dev / dev_norm)
                     # Create new vertices for interior chord points.
                     chord_indices = [e1["vertex"]]
                     for p in pts[1:-1]:
@@ -1977,6 +2024,15 @@ def repair_mesh(
                     targets = [int(x) for x in nv_ids if int(x) not in fixed_vertices]
                     if targets:
                         Vfair = cg.fair(Vd, Fd, targets, continuity=1)
+                        # CGAL fairing can drift flat-surface vertices far along the
+                        # surface; reject such a move and keep the refined position so
+                        # the Step 8 envelope guard still means something.
+                        rim_center, env_limit = _patch_envelope(Vd, loop, span)
+                        for vid in targets:
+                            vid = int(vid)
+                            if 0 <= vid < len(Vfair):
+                                if float(np.linalg.norm(Vfair[vid] - rim_center)) > env_limit:
+                                    Vfair[vid] = Vd[vid]
                         Vd = Vfair
                 # Step 7: cross-section profiles and moving patch vertices near edge lines.
                 profile_orig_tree = cKDTree(Vd[:min(n_orig, len(Vd))])
@@ -2078,6 +2134,7 @@ def repair_mesh(
                 b_before, b_after, d_ip = _clamp_bulge(
                     Vd, list(defect_new_vertices), surfaces, float(cfg["max_bulge_mm"])
                 )
+                _check_patch_envelope(Vd, loop, defect_new_vertices, span)
                 bulge_before, bulge_after, dip = b_before, b_after, d_ip
 
             # Commit this defect's mesh and metadata.

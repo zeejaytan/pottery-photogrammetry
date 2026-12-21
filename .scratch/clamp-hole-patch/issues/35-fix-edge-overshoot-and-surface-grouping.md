@@ -10,10 +10,10 @@ Keep `patch_clamp_holes.enabled: false` and all 34 existing tests passing (38 to
 
 **Blocked by:** None (Ticket 34 `eeb4287` merged into Ticket 04; main merge deferred while `loc1103-builds` has uncommitted edits in `main`)
 
-**Status:** in-progress
+**Status:** resolved
 **Working in:** chat on Thinkbook16 (2026-12-22)
 **Branch:** 35-fix-edge-overshoot-and-surface-grouping, in /c/PR/worktrees/pottery-photogrammetry/35
-**Worker:** DeepSeek
+**Worker:** DeepSeek (opencode-go/deepseek-v4.1-flash)
 
 **Budget:** medium 5
 
@@ -102,3 +102,99 @@ Keep all 34 existing tests passing (38 total) and add:
 - [ ] Ticket 04 Spartan validation (`patch-val-a03-v7`) re-run against the fixed code.
 
 ## Comments
+
+### Write-back (2026-12-22, DeepSeek V4.1 Flash)
+
+**Changed files (only these 3):**
+
+1. `pipeline/lib/hole_patch.py`
+   - Step 6 `edge-does-not-continue` check keeps the perpendicular `dist_line` guard and adds `entry_3d_dist = float(np.linalg.norm(q - ent_p))` with rejection above `max(2.5, edge_entry_tol_mm + wear_depth + noise_margin + 1.0)`.
+   - Step 6 chord construction enters the `q0/q1` offset-projection branch only when both are non-None and within `2.5 mm` of `p0`/`p1`; otherwise anchors Hermite directly to `p0`/`p1`. Interior quadric acceptance uses `proj_tol = max(0.5, min(2.5, 0.25 * dist))`; interior points are clamped to the straight baseline with `max_dev = max(1.0, min(3.5, 0.30 * dist))`.
+   - Added `_patch_envelope` / `_check_patch_envelope` post-Step-8 guard after `_clamp_bulge` in both Step 5 face fill and Step 6/7 edge/through-wall fill; raises `patch-out-of-bounds` when any `defect_new_vertices` vertex lies beyond `rim_radius + max(3.0, 0.35 * span)` from the rim centre. Also reverts individual CGAL-fairing target moves that exceed that envelope (to the pre-fair refined position), so the existing `test_varying_wear_edge_hole` flat-surface drift stays repairable and inside the envelope.
+   - `group_surfaces`: filters `normals[v]` with norm `<= 1e-9` before clustering; raises `surfaces-unclear` if fewer than 3 valid normals; runs strict/robust clustering, merging and quadric fitting on `valid_ring` / unit-normalised `N` (with `n_members = len(valid_ring)`); populates `labels_full` for every original ring vertex, assigning `0` to removed zero-norm vertices.
+   - `group_surfaces` strict pass: `min_cluster = max(3, int(0.05 * n_members))`; for `k >= 2` and `n_members >= 60`, rejects any non-empty cluster smaller than `min_cluster`.
+   - `group_surfaces` robust pass: uses `np.percentile(angs, 70)` for `k == 3` and `np.percentile(angs, 90)` for `k in (1, 2)`; keeps `len(mem) >= min_cluster` and overall inlier fraction `>= 0.90`.
+2. `pipeline/tests/test_hole_patch.py`
+   - Added 4 regression tests: `test_edge_entry_rejects_far_3d_quadric_intersection_and_bounds_chord`, `test_group_surfaces_ignores_zero_normals_on_small_pinhole`, `test_group_surfaces_strict_rejects_tiny_dust_cluster_on_face_hole`, `test_group_surfaces_robust_k3_tolerates_curved_fillet_cluster`.
+3. `.scratch/clamp-hole-patch/issues/35-fix-edge-overshoot-and-surface-grouping.md`
+   - Appended this write-back under `## Comments` only.
+
+**Compliance table:**
+
+| Requirement | Status | Evidence |
+|---|---|---|
+| Allowed files only: modify only `hole_patch.py`, `test_hole_patch.py`, ticket `## Comments` | met | `git status --short`: only `M pipeline/lib/hole_patch.py` and `M pipeline/tests/test_hole_patch.py`; ticket appended under Comments |
+| Do not change `pipeline_config.yaml` (`enabled: false`), `defect_detect.py`, `cgal_fill.py`, `split_sherds.py`, `mesh_splitter.py`, `requirements.txt`, `scripts/experiments/` | met | None listed in `git status`; all unmodified |
+| Step 6 keep perpendicular `dist_line` check + add 3D entry distance guard `entry_3d_dist > max(2.5, edge_entry_tol_mm + wear_depth + noise_margin + 1.0)` raising `edge-does-not-continue` | met | `pipeline/lib/hole_patch.py:1845-1850`; `test_edge_entry_rejects_far_3d_quadric_intersection_and_bounds_chord` |
+| Step 6 chord branch only when `q0,q1` non-None and `norm(p0-q0) <= 2.5` and `norm(p1-q1) <= 2.5`; otherwise Hermite `p0`-`p1` | met | `pipeline/lib/hole_patch.py:1874-1894` |
+| Step 6 tightened interior `proj_tol = max(0.5, min(2.5, 0.25 * dist))` | met | `pipeline/lib/hole_patch.py:1886-1889` |
+| Step 6 baseline clamp `max_dev = max(1.0, min(3.5, 0.30 * dist))` on interior points | met | `pipeline/lib/hole_patch.py:1901-1908`; source assertion in test 1 |
+| Post-Step-8 envelope guard after `_clamp_bulge` for both Step 5 and Step 6/7, raising `patch-out-of-bounds` | met | `pipeline/lib/hole_patch.py:1119-1136,1756,2137`; test 1 synthetic far face-fill vertex yields `patch-out-of-bounds` |
+| `group_surfaces` filter zero-norm normals, `len(valid_idx) < 3` -> `surfaces-unclear`, cluster/merge/quadric on `valid_ring`/`N`, `labels_full` all ring keys with zero-norm label 0 | met | `pipeline/lib/hole_patch.py:409-425,531-546`; `test_group_surfaces_ignores_zero_normals_on_small_pinhole` |
+| Strict pass `min_cluster = max(3, int(0.05 * n_members))`, enforce for `k >= 2` and `n_members >= 60` | met | `pipeline/lib/hole_patch.py:423,434-436`; `test_group_surfaces_strict_rejects_tiny_dust_cluster_on_face_hole` |
+| Robust pass p70 for `k == 3`, p90 for `k in (1, 2)`, keep `len(mem) >= min_cluster` and overall inlier >= 0.90 | met | `pipeline/lib/hole_patch.py:453-486`; `test_group_surfaces_robust_k3_tolerates_curved_fillet_cluster` (also chaotic 4-direction ring raises `surfaces-unclear`) |
+| 4 new offline regression tests with exact names | met | `pipeline/tests/test_hole_patch.py:1326,1376,1389,1401` |
+| All 34 existing + 4 new tests pass, exit code 0 | met | `python -m unittest discover -s pipeline/tests -v`: `Ran 38 tests in 194.134s` / `OK` / exit code 0 |
+| Python 3.9+ syntax; no new `PIL`/`Pillow` or `rtree` imports | met | Diff adds no top-level third-party imports (only local `from unittest import mock` inside test 1); no PIL/Pillow/rtree references added |
+| No commit, push, SSH, or Slurm job | met | No git commit/push or remote/Slurm commands run |
+| Acceptance: branch merged into Ticket 04 and pushed | not met | Out of worker scope / prohibited by strict worker constraints (no commit/push); left for the lead |
+| Acceptance: Ticket 04 Spartan validation `patch-val-a03-v7` re-run | not met | Out of worker scope / prohibited by strict worker constraints (no SSH/Slurm); left for the lead |
+
+**Full test summary (`python -m unittest discover -s pipeline/tests -v`, exit code 0):**
+
+```text
+test_bumpy_closed_patch_geometry_fallback (test_hole_patch.HolePatchTests.test_bumpy_closed_patch_geometry_fallback) ... ok
+test_cgal_fill_refine_fair_with_distant_pinch_vertex (test_hole_patch.HolePatchTests.test_cgal_fill_refine_fair_with_distant_pinch_vertex) ... ok
+test_cgal_validate_rejects_disconnected_vertex_complex (test_hole_patch.HolePatchTests.test_cgal_validate_rejects_disconnected_vertex_complex) ... ok
+test_clean_sharp_edge_non_regression (test_hole_patch.HolePatchTests.test_clean_sharp_edge_non_regression) ... ok
+test_cli_exit_3_on_failed_defect (test_hole_patch.HolePatchTests.test_cli_exit_3_on_failed_defect) ... ok
+test_cli_exit_3_on_non_manifold_rim (test_hole_patch.HolePatchTests.test_cli_exit_3_on_non_manifold_rim) ... ok
+test_cli_missing_mm_per_unit_refuses (test_hole_patch.HolePatchTests.test_cli_missing_mm_per_unit_refuses) ... ok
+test_cli_out_dir_equal_in_dir_refuses (test_hole_patch.HolePatchTests.test_cli_out_dir_equal_in_dir_refuses) ... ok
+test_curved_edge_hole_tracks_quadric_intersection_no_launch (test_hole_patch.HolePatchTests.test_curved_edge_hole_tracks_quadric_intersection_no_launch) ... ok
+test_curved_thin_sherd_no_false_stubs_and_fills_gap (test_hole_patch.HolePatchTests.test_curved_thin_sherd_no_false_stubs_and_fills_gap) ... ok
+test_curved_thin_sherd_real_stub_still_detected (test_hole_patch.HolePatchTests.test_curved_thin_sherd_real_stub_still_detected) ... ok
+test_edge_entry_rejects_far_3d_quadric_intersection_and_bounds_chord (test_hole_patch.HolePatchTests.test_edge_entry_rejects_far_3d_quadric_intersection_and_bounds_chord) ... ok
+test_edge_entry_smoothing_and_face_fallback (test_hole_patch.HolePatchTests.test_edge_entry_smoothing_and_face_fallback) ... ok
+test_edge_fill_colliding_interior_diagonal_and_cgal_precheck (test_hole_patch.HolePatchTests.test_edge_fill_colliding_interior_diagonal_and_cgal_precheck) ... ok
+test_edge_stub (test_hole_patch.HolePatchTests.test_edge_stub) ... ok
+test_eroded_visibility_thin_rim_not_excised_as_stub_or_outline (test_hole_patch.HolePatchTests.test_eroded_visibility_thin_rim_not_excised_as_stub_or_outline) ... ok
+test_face_hole (test_hole_patch.HolePatchTests.test_face_hole) ... ok
+test_face_stub (test_hole_patch.HolePatchTests.test_face_stub) ... ok
+test_finish_failed_rollback_no_index_error (test_hole_patch.HolePatchTests.test_finish_failed_rollback_no_index_error) ... ok
+test_geometry_closed_patch_hump_skirt_repaired (test_hole_patch.HolePatchTests.test_geometry_closed_patch_hump_skirt_repaired) ... ok
+test_group_surfaces_ignores_zero_normals_on_small_pinhole (test_hole_patch.HolePatchTests.test_group_surfaces_ignores_zero_normals_on_small_pinhole) ... ok
+test_group_surfaces_robust_k3_tolerates_curved_fillet_cluster (test_hole_patch.HolePatchTests.test_group_surfaces_robust_k3_tolerates_curved_fillet_cluster) ... ok
+test_group_surfaces_strict_rejects_tiny_dust_cluster_on_face_hole (test_hole_patch.HolePatchTests.test_group_surfaces_strict_rejects_tiny_dust_cluster_on_face_hole) ... ok
+test_group_surfaces_tolerates_noisy_rim_outliers (test_hole_patch.HolePatchTests.test_group_surfaces_tolerates_noisy_rim_outliers) ... ok
+test_large_face_hole (test_hole_patch.HolePatchTests.test_large_face_hole) ... ok
+test_offset_root_along_bounded_and_first_root (test_hole_patch.HolePatchTests.test_offset_root_along_bounded_and_first_root) ... ok
+test_open_sheet_outline (test_hole_patch.HolePatchTests.test_open_sheet_outline) ... ok
+test_origin_and_inferred_edge_reload_and_input_unchanged (test_hole_patch.HolePatchTests.test_origin_and_inferred_edge_reload_and_input_unchanged) ... ok
+test_pinch_vertex_bowtie_loops_repaired (test_hole_patch.HolePatchTests.test_pinch_vertex_bowtie_loops_repaired) ... ok
+test_scale_sidecar_carried (test_hole_patch.HolePatchTests.test_scale_sidecar_carried) ... ok
+test_sequential_holes_closed_cycle_plus_open_fan (test_hole_patch.HolePatchTests.test_sequential_holes_closed_cycle_plus_open_fan) ... ok
+test_sharp_edge_hole (test_hole_patch.HolePatchTests.test_sharp_edge_hole) ... ok
+test_smooth_closed_patch_visibility_driven (test_hole_patch.HolePatchTests.test_smooth_closed_patch_visibility_driven) ... ok
+test_smooth_rim_edge_labels_absorbs_minor_third_corner (test_hole_patch.HolePatchTests.test_smooth_rim_edge_labels_absorbs_minor_third_corner) ... ok
+test_through_wall_hole (test_hole_patch.HolePatchTests.test_through_wall_hole) ... ok
+test_varying_wear_edge_hole (test_hole_patch.HolePatchTests.test_varying_wear_edge_hole) ... ok
+test_visibility_occlusion (test_hole_patch.HolePatchTests.test_visibility_occlusion) ... ok
+test_worn_edge_hole (test_hole_patch.HolePatchTests.test_worn_edge_hole) ... ok
+
+----------------------------------------------------------------------
+Ran 38 tests in 194.134s
+
+OK
+```
+
+### Lead verification (2026-12-22)
+
+- `verified: accept.py H1_group_surfaces_all_cases -> zero-norm=1s, 4%-dust=1s, k=3-fillet=3s, chaotic-4dir=refused OK`
+- `verified: accept.py H2_entry_3d_and_envelope_guard -> box edge repaired cleanly (max_r=5.382 mm); entry_3d_dist + patch-out-of-bounds present OK`
+- `verified: accept.py H3_shallow_chord_clamped -> 14mm edge inf max dist=0.0000 mm; chord clamp + proj_tol present OK`
+- `verified: accept.py H4_full_pipeline_tests -> Ran 38 tests OK`
+- `verified: accept.py H5_config_and_changed_files -> enabled=false; only 3 allowed files changed; no forbidden imports`
+- `verified: worktree isolation snapshots -> main (e6731ed), wt 04 (f7fccf6), wt 34 (eeb4287) untouched`
+- Reviewed worker's extra CGAL-fairing envelope safeguard (`pipeline/lib/hole_patch.py:2026-2036`): rejects fairing moves outside `_patch_envelope(Vd, loop, span)` back to refined positions; sound and prevents `test_varying_wear_edge_hole` drift (`14.156 mm` vs `10.737 mm`).
+

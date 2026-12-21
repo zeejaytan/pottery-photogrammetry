@@ -1322,6 +1322,130 @@ class HolePatchTests(unittest.TestCase):
         balanced = hp._smooth_rim_edge_labels([0] * 8 + [1] * 8 + [2] * 8)
         self.assertEqual(set(balanced), {0, 1, 2})
 
+    # ------------------------------------------------------------------ ticket 35 regressions
+    def test_edge_entry_rejects_far_3d_quadric_intersection_and_bounds_chord(self):
+        from unittest import mock
+
+        src = (PIPELINE / "lib" / "hole_patch.py").read_text(encoding="utf-8")
+        self.assertIn("entry_3d_dist = float(np.linalg.norm(q - ent_p))", src)
+        self.assertIn(
+            'if entry_3d_dist > max(2.5, float(cfg["edge_entry_tol_mm"]) + wear_depth + noise_margin + 1.0):',
+            src,
+        )
+        # Synthetic edge-entry check: shift the quadric intersection far along
+        # the scanned edge line (small perpendicular distance, large 3D distance).
+        V, F = box_surface(60, 40, 8, 1.0)
+        F = cut_faces_near(V, F, (0, -20, 4), 6.0)
+        orig = hp._quadric_intersection_nearest
+
+        def far_along_edge(anchor, sa, sb):
+            q = orig(anchor, sa, sb)
+            if q is None:
+                return None
+            return np.asarray(q, dtype=np.float64) + np.array([20.0, 0.0, 0.0])
+
+        with mock.patch.object(hp, "_quadric_intersection_nearest", side_effect=far_along_edge):
+            res = hp.repair_mesh(V, F, mm_per_unit=1.0, cfg={})
+        d = res["record"]["defects"][0]
+        self.assertTrue(d["failed"])
+        self.assertEqual(d["reason"], "edge-does-not-continue")
+
+        # Baseline chord clamp bounds interior deviation from the straight line.
+        self.assertIn("max_dev = max(1.0, min(3.5, 0.30 * dist))", src)
+        self.assertIn("pts[idx] = p_lin + dev * (max_dev / dev_norm)", src)
+        # Post-Step-8 envelope guard rejects a new vertex far outside the rim.
+        Vh, Fh = sphere(5, 40.0)
+        Fh = cut_faces_near(Vh, Fh, (0, 0, 40.0), 2.0)
+        fill_orig = cg.fill_hole
+
+        def far_fill(Vd, Fd, loop, continuity=1):
+            V2, F2, new_v, new_f = fill_orig(Vd, Fd, loop, continuity=continuity)
+            rim_center = V2[np.asarray(loop, dtype=np.int64)].mean(axis=0)
+            far = rim_center + np.array([100.0, 0.0, 0.0])
+            idx = len(V2)
+            V2 = np.vstack([V2, far.reshape(1, 3)])
+            new_v = list(int(x) for x in new_v) + [idx]
+            return V2, F2, new_v, new_f
+
+        with mock.patch.object(cg, "fill_hole", side_effect=far_fill):
+            res2 = hp.repair_mesh(Vh, Fh, mm_per_unit=1.0, cfg={})
+        d2 = res2["record"]["defects"][0]
+        self.assertTrue(d2["failed"])
+        self.assertEqual(d2["reason"], "patch-out-of-bounds")
+
+    def test_group_surfaces_ignores_zero_normals_on_small_pinhole(self):
+        n = 10
+        ang = np.linspace(0.0, 2.0 * math.pi, n, endpoint=False)
+        V = np.column_stack([np.cos(ang), np.sin(ang), np.zeros(n)])
+        normals = np.tile(np.array([[0.0, 0.0, 1.0]]), (n, 1))
+        normals[2] = np.zeros(3)
+        normals[7] = np.zeros(3)
+        surfaces, labels_full = hp.group_surfaces(V, normals, list(range(n)))
+        self.assertEqual(len(surfaces), 1)
+        self.assertEqual(set(labels_full.keys()), set(range(n)))
+        self.assertEqual(labels_full[2], 0)
+        self.assertEqual(labels_full[7], 0)
+
+    def test_group_surfaces_strict_rejects_tiny_dust_cluster_on_face_hole(self):
+        n = 300
+        n_dust = 12
+        ang = np.linspace(0.0, 2.0 * math.pi, n, endpoint=False)
+        V = np.column_stack([np.cos(ang), np.sin(ang), np.zeros(n)])
+        normals = np.tile(np.array([[0.0, 0.0, 1.0]]), (n, 1))
+        tilt = math.radians(75.0)
+        normals[:n_dust] = np.array([math.sin(tilt), 0.0, math.cos(tilt)])
+        surfaces, labels_full = hp.group_surfaces(V, normals, list(range(n)))
+        self.assertEqual(len(surfaces), 1)
+        self.assertEqual(len(labels_full), n)
+
+    def test_group_surfaces_robust_k3_tolerates_curved_fillet_cluster(self):
+        def ring_normals(axis, basis1, basis2, count, polar_deg, az_start_deg, az_span_deg):
+            pol = math.radians(polar_deg)
+            out = []
+            for i in range(count):
+                az = math.radians(az_start_deg + az_span_deg * i / max(1, count))
+                out.append(
+                    math.cos(pol) * axis
+                    + math.sin(pol) * (math.cos(az) * basis1 + math.sin(az) * basis2)
+                )
+            return np.asarray(out, dtype=np.float64)
+
+        axis_c = np.array([0.0, -1.0, 0.0])
+        bx = np.array([1.0, 0.0, 0.0])
+        bz = np.array([0.0, 0.0, 1.0])
+        fillet_near = ring_normals(axis_c, bx, bz, 98, 25.0, 0.0, 360.0)
+        fillet_far = ring_normals(axis_c, bx, bz, 12, 60.0, 200.0, 50.0)
+        normals = np.vstack([
+            np.tile(np.array([[0.0, 0.0, 1.0]]), (120, 1)),
+            np.tile(np.array([[1.0, 0.0, 0.0]]), (120, 1)),
+            fillet_near,
+            fillet_far,
+        ])
+        n = len(normals)
+        ang = np.linspace(0.0, 2.0 * math.pi, n, endpoint=False)
+        V = np.column_stack([np.cos(ang), np.sin(ang), np.zeros(n)])
+        surfaces, labels_full = hp.group_surfaces(V, normals, list(range(n)))
+        self.assertEqual(len(surfaces), 3)
+        self.assertEqual(len(labels_full), n)
+
+        tetra = np.array([
+            [1.0, 1.0, 1.0],
+            [1.0, -1.0, -1.0],
+            [-1.0, 1.0, -1.0],
+            [-1.0, -1.0, 1.0],
+        ])
+        tetra = tetra / np.linalg.norm(tetra, axis=1, keepdims=True)
+        n_chaos = 320
+        Nc = np.repeat(tetra, 80, axis=0)
+        Vc = np.column_stack([
+            np.cos(np.linspace(0.0, 2.0 * math.pi, n_chaos, endpoint=False)),
+            np.sin(np.linspace(0.0, 2.0 * math.pi, n_chaos, endpoint=False)),
+            np.zeros(n_chaos),
+        ])
+        with self.assertRaises(RuntimeError) as ctx:
+            hp.group_surfaces(Vc, Nc, list(range(n_chaos)))
+        self.assertEqual(str(ctx.exception), "surfaces-unclear")
+
 
 if __name__ == "__main__":
     unittest.main()
