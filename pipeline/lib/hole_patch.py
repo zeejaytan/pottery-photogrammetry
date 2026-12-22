@@ -610,6 +610,30 @@ def surface_gradient(surface, p):
     return surface["n"] - dw_du * surface["e1"] - dw_dv * surface["e2"]
 
 
+def _local_edge_bisector(a_surf, b_surf, p, fallback=None):
+    """Inward unit bisector of two quadrics at p, following their local gradients."""
+    if fallback is None:
+        s_fb = a_surf["n"] + b_surf["n"]
+        n_fb = float(np.linalg.norm(s_fb))
+        if n_fb < 1e-12:
+            fallback = np.zeros(3, dtype=np.float64)
+        else:
+            fallback = -(s_fb / n_fb)
+    else:
+        fallback = np.asarray(fallback, dtype=np.float64)
+    ga = surface_gradient(a_surf, p)
+    gb = surface_gradient(b_surf, p)
+    na = float(np.linalg.norm(ga))
+    nb = float(np.linalg.norm(gb))
+    if na < 1e-12 or nb < 1e-12:
+        return fallback
+    s = (ga / na) + (gb / nb)
+    ns = float(np.linalg.norm(s))
+    if ns < 1e-12:
+        return fallback
+    return -(s / ns)
+
+
 # --------------------------------------------------------------------------------------
 # Edge continuation, scanned edge fitting and cross-section profiles
 # --------------------------------------------------------------------------------------
@@ -1924,6 +1948,8 @@ def repair_mesh(
                         "fit2": fit2,
                         "corner_point1": corner[0][0],
                         "corner_tangent1": corner[0][1],
+                        "corner_point2": corner[1][0],
+                        "corner_tangent2": corner[1][1],
                         "chord_indices": chord_indices,
                         "points": pts,
                         "label1": e1["label"],
@@ -2040,29 +2066,37 @@ def repair_mesh(
                     a_surf = ch["a_surf"]; b_surf = ch["b_surf"]
                     n_a = a_surf["n"]; n_b = b_surf["n"]
                     bisector = -((n_a + n_b) / max(float(np.linalg.norm(n_a + n_b)), 1e-15))
-                    q_entry = ch.get("corner_point1")
-                    if q_entry is None:
-                        q_entry = _quadric_intersection_nearest(ch["fit1"]["line_anchor"], a_surf, b_surf)
-                    if q_entry is None:
-                        q_entry = ch["fit1"]["line_anchor"]
-                    t_corner = ch.get("corner_tangent1")
-                    if t_corner is None:
-                        ga = surface_gradient(a_surf, q_entry)
-                        gb = surface_gradient(b_surf, q_entry)
-                        t_corner = np.cross(ga, gb)
-                        t_norm = float(np.linalg.norm(t_corner))
-                        if t_norm < 1e-12:
-                            t_corner = ch["fit1"]["line_dir"]
-                        else:
-                            t_corner = t_corner / t_norm
-                    else:
-                        t_corner = np.asarray(t_corner, dtype=np.float64)
-                    if float(np.dot(t_corner, ch["points"][-1] - ch["points"][0])) < 0:
-                        t_corner = -t_corner
-                    n_sum = a_surf["n"] + b_surf["n"]
-                    def _profile_near(entry_vertex, fit):
+                    def _profile_near(entry_vertex, fit, corner_pt, corner_tan):
                         prof_samples = []
                         ent_p = Vd[entry_vertex]
+                        if corner_pt is not None:
+                            q_e = np.asarray(corner_pt, dtype=np.float64)
+                        else:
+                            q_e = _quadric_intersection_nearest(fit["line_anchor"], a_surf, b_surf)
+                            if q_e is None:
+                                q_e = np.asarray(fit["line_anchor"], dtype=np.float64)
+                        t_e = None
+                        if corner_tan is not None:
+                            t_e = np.asarray(corner_tan, dtype=np.float64)
+                            t_norm = float(np.linalg.norm(t_e))
+                            if t_norm >= 1e-12:
+                                t_e = t_e / t_norm
+                            else:
+                                t_e = None
+                        if t_e is None:
+                            t_x = np.cross(
+                                surface_gradient(a_surf, q_e),
+                                surface_gradient(b_surf, q_e),
+                            )
+                            t_norm = float(np.linalg.norm(t_x))
+                            if t_norm >= 1e-12:
+                                t_e = t_x / t_norm
+                            else:
+                                t_e = np.asarray(fit["line_dir"], dtype=np.float64)
+                        if float(np.dot(t_e, ch["points"][-1] - ch["points"][0])) < 0:
+                            t_e = -t_e
+                        bis_e = _local_edge_bisector(a_surf, b_surf, ent_p, bisector)
+                        n_sum_e = -bis_e
                         cand_vs = [v for v in profile_orig_tree.query_ball_point(ent_p, 5.0)
                                    if int(v) != int(entry_vertex)]
                         for v in cand_vs:
@@ -2072,27 +2106,44 @@ def repair_mesh(
                             perp = _lateral_distance_to_line(Vd[v], ent_p, fit["line_dir"])
                             if float(np.linalg.norm(perp)) > 3.0:
                                 continue
-                            if float(np.linalg.norm(n_sum)) > 1e-9 and float(np.dot(normals_cur[v], n_sum)) < 0.0:
+                            if float(np.dot(normals_cur[v], n_sum_e)) < 0.0:
                                 continue
                             p = Vd[v]
-                            d_a = _offset_root_along(a_surf, p, bisector, max_d=5.0)
-                            d_b = _offset_root_along(b_surf, p, bisector, max_d=5.0)
+                            d_a = _offset_root_along(a_surf, p, bis_e, max_d=5.0)
+                            d_b = _offset_root_along(b_surf, p, bis_e, max_d=5.0)
                             vals = [d for d in (d_a, d_b) if d is not None]
                             if not vals:
                                 continue
                             d = min(vals)
                             if not (0.0 <= d <= 3.0):
                                 continue
-                            q_s = p - d * bisector
-                            # lateral s from corner line at q_entry
-                            w = q_s - q_entry
-                            w_perp = w - float(np.dot(w, t_corner)) * t_corner
+                            q_s = p - d * bis_e
+                            # lateral s from this entry's own corner line at q_e
+                            w = q_s - q_e
+                            w_perp = w - float(np.dot(w, t_e)) * t_e
                             s = float(np.linalg.norm(w_perp))
                             if s <= 3.0:
                                 prof_samples.append((s, d))
-                        return _build_profile(prof_samples)
-                    prof_A = _profile_near(ch["entries"][0]["vertex"], ch["fit1"])
-                    prof_B = _profile_near(ch["entries"][1]["vertex"], ch["fit2"])
+                        da0 = _offset_root_along(a_surf, ent_p, bis_e, max_d=5.0)
+                        db0 = _offset_root_along(b_surf, ent_p, bis_e, max_d=5.0)
+                        vals0 = [d for d in (da0, db0) if d is not None]
+                        d0_ent = float(np.clip(min(vals0), 0.0, 3.0)) if vals0 else 0.0
+                        return _build_profile(prof_samples), len(prof_samples), d0_ent
+                    prof_A, n_A, d0_A = _profile_near(
+                        ch["entries"][0]["vertex"], ch["fit1"],
+                        ch.get("corner_point1"), ch.get("corner_tangent1"),
+                    )
+                    prof_B, n_B, d0_B = _profile_near(
+                        ch["entries"][1]["vertex"], ch["fit2"],
+                        ch.get("corner_point2"), ch.get("corner_tangent2"),
+                    )
+                    if n_A == 0 and n_B > 0:
+                        prof_A = prof_B
+                    if n_B == 0 and n_A > 0:
+                        prof_B = prof_A
+                    if n_A == 0 and n_B == 0:
+                        prof_A = lambda s, d0=d0_A: max(0.0, d0 * (1.0 - float(s) / 2.0))
+                        prof_B = lambda s, d0=d0_B: max(0.0, d0 * (1.0 - float(s) / 2.0))
                     poly = Vd[np.asarray(ch["chord_indices"], dtype=np.int64)]
                     # all new patch vertices of this defect
                     patch_ids = [int(v) for v in defect_new_vertices if int(v) >= n_orig and int(v) < len(Vd)]
@@ -2109,14 +2160,15 @@ def repair_mesh(
                             # a chord vertex already lying on a worn fillet has current
                             # depth > 0, so move by the difference only.
                             pcur = Vd[vid]
-                            da_cur = _offset_root_along(a_surf, pcur, bisector, max_d=5.0)
-                            db_cur = _offset_root_along(b_surf, pcur, bisector, max_d=5.0)
+                            bis_cur = _local_edge_bisector(a_surf, b_surf, pcur, bisector)
+                            da_cur = _offset_root_along(a_surf, pcur, bis_cur, max_d=5.0)
+                            db_cur = _offset_root_along(b_surf, pcur, bis_cur, max_d=5.0)
                             vals_cur = [x for x in (da_cur, db_cur) if x is not None]
                             if not vals_cur or min(vals_cur) > 3.0:
                                 continue
                             cur_depth = min(vals_cur)
                             delta_depth = float(np.clip(target_depth - cur_depth, -3.0, 3.0))
-                            Vd[vid] = pcur + delta_depth * bisector
+                            Vd[vid] = pcur + delta_depth * bis_cur
                     # recompute chord length after movement for inferred-edge record
                     poly2 = Vd[np.asarray(ch["chord_indices"], dtype=np.int64)]
                     inferred_edge_length += float(np.sum(np.linalg.norm(poly2[1:] - poly2[:-1], axis=1)))
