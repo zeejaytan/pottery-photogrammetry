@@ -318,6 +318,112 @@ def write_cameras_and_masks(root, V, n_cams=4, elevation_deg=2.0, mask_radius_mm
     return root / "sparse", md
 
 
+def curved_shell_edge_hole_fixture(R=85.0, thickness=12.0, span_x=110.0, span_y=90.0,
+                                   step=1.5, layers=4, hole_center=(88.0, 0.0, 45.0),
+                                   hole_radius=7.0):
+    """curved_thin_shell with a radially refined z_max end wall and an edge hole.
+
+    The end wall is split into radial layers so a ~13 mm hole across the outer
+    face + z_max end wall stays a two-surface edge opening (it does not expose
+    the inner face).  Returns (V, F, open_loop).
+    """
+    V, F = curved_thin_shell(R=R, thickness=thickness, span_x=span_x,
+                             span_y=span_y, step=step)
+    n_theta = max(4, int(round(span_x / step)))
+    n_z = max(4, int(round(span_y / step)))
+    n_node = (n_theta + 1) * (n_z + 1)
+
+    def idx(i, j):
+        return i * (n_z + 1) + j
+
+    z_max = float(V[:, 2].max())
+    top_mask = np.all(np.abs(V[F, 2] - z_max) < 1e-6, axis=1)
+    Vlist = V.tolist()
+    layer_v = [[None] * (n_theta + 1) for _ in range(layers + 1)]
+    for i in range(n_theta + 1):
+        o = idx(i, n_z)
+        m = n_node + o
+        layer_v[0][i] = o
+        layer_v[layers][i] = m
+        for k in range(1, layers):
+            frac = k / float(layers)
+            layer_v[k][i] = len(Vlist)
+            Vlist.append(((1.0 - frac) * V[o] + frac * V[m]).tolist())
+    o0_min = idx(0, n_z - 1)
+    o1_min = idx(0, n_z)
+    m1_min = n_node + o1_min
+    tri_min_src = np.array([o0_min, o1_min, m1_min])
+    o0_max = idx(n_theta, n_z - 1)
+    o1_max = idx(n_theta, n_z)
+    m1_max = n_node + o1_max
+    tri_max_src = np.array([o0_max, m1_max, o1_max])
+    new_F = []
+    replaced = 0
+    for fi, tri in enumerate(F):
+        t = np.asarray(tri)
+        if top_mask[fi]:
+            continue
+        if replaced < 2:
+            if np.array_equal(t, tri_min_src):
+                pts = [o1_min] + [layer_v[k][0] for k in range(1, layers)] + [m1_min]
+                for a, b in zip(pts[:-1], pts[1:]):
+                    new_F.append([o0_min, a, b])
+                replaced += 1
+                continue
+            if np.array_equal(t, tri_max_src):
+                pts = ([m1_max] + [layer_v[k][n_theta] for k in range(layers - 1, 0, -1)]
+                       + [o1_max])
+                for a, b in zip(pts[:-1], pts[1:]):
+                    new_F.append([o0_max, a, b])
+                replaced += 1
+                continue
+        new_F.append([int(x) for x in tri])
+    if replaced != 2:
+        raise AssertionError("curved shell side-wall top triangles not found")
+    for k in range(layers):
+        for i in range(n_theta):
+            a0 = layer_v[k][i]
+            a1 = layer_v[k][i + 1]
+            b0 = layer_v[k + 1][i]
+            b1 = layer_v[k + 1][i + 1]
+            new_F.extend([[a0, a1, b1], [a0, b1, b0]])
+    V2 = np.asarray(Vlist, dtype=np.float64)
+    F2 = np.asarray(new_F, dtype=np.int64)
+    F3 = cut_faces_near(V2, F2, hole_center, hole_radius)
+    loops = hp.find_boundary_loops(F3)
+    if len(loops) != 1:
+        raise AssertionError("expected one edge-hole loop, got %d" % len(loops))
+    return V2, F3, loops[0]
+
+
+def curved_shell_surface_distance(pts, R=85.0, thickness=12.0, span_x=110.0, span_y=90.0):
+    """Distance from points to the closed curved thin-shell surface."""
+    P = np.asarray(pts, float)
+    ri = R - thickness
+    hz = span_y / 2.0
+    thmax = (span_x / R) / 2.0
+    out = []
+    for p in P:
+        x, y, z = float(p[0]), float(p[1]), float(p[2])
+        rho = math.hypot(x, y)
+        ang = math.atan2(y, x)
+        th_c = min(max(ang, -thmax), thmax)
+        z_c = min(max(z, -hz), hz)
+        r_c = min(max(rho, ri), R)
+        cands = []
+        for rad in (R, ri):
+            q = np.array([rad * math.cos(th_c), rad * math.sin(th_c), z_c])
+            cands.append(float(np.linalg.norm(p - q)))
+        for zz in (-hz, hz):
+            q = np.array([r_c * math.cos(th_c), r_c * math.sin(th_c), zz])
+            cands.append(float(np.linalg.norm(p - q)))
+        for aa in (-thmax, thmax):
+            q = np.array([r_c * math.cos(aa), r_c * math.sin(aa), z_c])
+            cands.append(float(np.linalg.norm(p - q)))
+        out.append(min(cands))
+    return np.asarray(out, float)
+
+
 class HolePatchTests(unittest.TestCase):
     maxDiff = None
 
@@ -1092,6 +1198,253 @@ class HolePatchTests(unittest.TestCase):
         self.assertEqual(res["record"]["failed_defects"], 0)
         self.assertEqual(hp.find_boundary_loops(res["F"]), [])
         self.assertTrue(np.array_equal(res["V"][:len(V)], V))
+
+    # ------------------------------------------------------------------ ticket 34 regressions
+    def test_eroded_visibility_thin_rim_not_excised_as_stub_or_outline(self):
+        V, F = curved_thin_shell()
+        n_theta = int(round(110.0 / 1.5))
+        n_z = int(round(90.0 / 1.5))
+        n_node = (n_theta + 1) * (n_z + 1)
+
+        def idx(i, j):
+            return i * (n_z + 1) + j
+
+        # (a) flat thin rim strip (height < 0.5 mm): visibility out-of-mask
+        # must not be accepted as a stub.
+        strip_a = np.zeros(len(V), dtype=bool)
+        for i in range(30, 43):
+            for j in (n_z - 1, n_z):
+                strip_a[idx(i, j)] = True
+        oom = np.where(strip_a, 1.0, 0.0)
+        stub_res = dd.detect_stubs(V, F, out_of_mask_frac=oom)
+        self.assertEqual(int(stub_res["face_mask"].sum()), 0)
+        self.assertEqual(stub_res["stubs"], [])
+
+        # (b) long unobserved rim strip whose perimeter exceeds the hole limit.
+        strip_b = np.zeros(len(V), dtype=bool)
+        for i in range(n_theta + 1):
+            for j in (n_z - 1, n_z):
+                strip_b[idx(i, j)] = True
+                strip_b[n_node + idx(i, j)] = True
+        strip_b_faces = dd._region_face_positions(
+            F, set(int(v) for v in np.nonzero(strip_b)[0])
+        )
+        self.assertGreater(dd._region_boundary_perimeter(V, F, strip_b_faces), 150.0)
+        nv = np.full(len(V), 8, dtype=np.uint8)
+        nv[strip_b] = 0
+        closed_res = dd.detect_closed_patches(
+            V, F, n_views=nv, max_hole_perimeter_mm=150.0
+        )
+        self.assertEqual(len(closed_res["patches"]), 0)
+        self.assertEqual(int(closed_res["face_mask"].sum()), 0)
+
+        # (c) two adjacent visibility closed-patches, each perimeter < 150 mm,
+        # whose merged removed component exceeds 150 mm.
+        nv2 = np.full(len(V), 8, dtype=np.uint8)
+        strip_c = np.zeros(len(V), dtype=bool)
+        for i0, i1 in ((10, 35), (36, 61)):
+            for i in range(i0, i1):
+                for j in (n_z - 2, n_z - 1, n_z):
+                    strip_c[idx(i, j)] = True
+        nv2[strip_c] = 0
+        closed2 = dd.detect_closed_patches(
+            V, F, n_views=nv2, max_hole_perimeter_mm=150.0
+        )
+        self.assertEqual(len(closed2["patches"]), 2)
+        perims = [
+            dd._region_boundary_perimeter(V, F, p["face_indices"])
+            for p in closed2["patches"]
+        ]
+        self.assertTrue(all(p < 150.0 for p in perims))
+        comps = dd.connected_components_faces(closed2["face_mask"], F)
+        self.assertEqual(len(comps), 1)
+        self.assertGreater(dd._region_boundary_perimeter(V, F, comps[0]), 150.0)
+        res = hp.repair_mesh(V, F, mm_per_unit=1.0, cfg={}, existing_n_views=nv2)
+        self.assertEqual(res["record"]["removed_faces_total"], 0)
+        self.assertEqual(res["record"]["failed_defects"], 0)
+        self.assertFalse(
+            any(d["outcome"] == "outline" for d in res["record"]["defects"])
+        )
+
+    def test_curved_edge_hole_tracks_quadric_intersection_no_launch(self):
+        V, F, open_loop = curved_shell_edge_hole_fixture()
+        span = hp.loop_span(V, open_loop)
+        self.assertGreaterEqual(span, 12.0)
+        self.assertLessEqual(span, 14.0)
+        res = hp.repair_mesh(V, F, mm_per_unit=1.0, cfg={})
+        self.assertEqual(res["record"]["failed_defects"], 0)
+        self.assertEqual(len(res["record"]["defects"]), 1)
+        d = res["record"]["defects"][0]
+        self.assertEqual(d["outcome"], "repaired")
+        self.assertEqual(d["surface_kind"], "edge")
+        self.assertEqual(hp.find_boundary_loops(res["F"]), [])
+        inf_mask = res["vertex_attrs"]["inferred_edge"] == 1
+        self.assertGreater(int(inf_mask.sum()), 0)
+        inf = res["V"][inf_mask]
+        rho_inf = np.hypot(inf[:, 0], inf[:, 1])
+        circle_dist = np.sqrt((rho_inf - 85.0) ** 2 + (inf[:, 2] - 45.0) ** 2)
+        self.assertLessEqual(float(circle_dist.max()), 0.35)
+        new = res["V"][res["vertex_attrs"]["origin"] == 1]
+        self.assertGreater(len(new), 0)
+        self.assertLessEqual(float(curved_shell_surface_distance(new).max()), 0.35)
+
+    def test_offset_root_along_bounded_and_first_root(self):
+        e1 = np.array([1.0, 0.0, 0.0])
+        e2 = np.array([0.0, 1.0, 0.0])
+        n = np.array([0.0, 0.0, 1.0])
+        origin = np.zeros(3)
+        # Along q(d) = (0,0,0) - d*e1, f(d) = -(d - 1.2)(d - 12.0):
+        # near root at 1.2 mm, far parabola-branch root at 12 mm.
+        surface = {
+            "origin": origin, "e1": e1, "e2": e2, "n": n,
+            "coef": np.array([1.0, 0.0, 0.0, 13.2, 0.0, 14.4]),
+            "rms": 0.0,
+        }
+        root = hp._offset_root_along(surface, np.zeros(3), e1, max_d=5.0)
+        self.assertIsNotNone(root)
+        self.assertAlmostEqual(float(root), 1.2, places=3)
+        # Only a root at 12 mm: f(d) = d - 12, so max_d=5.0 finds none.
+        far_surface = {
+            "origin": origin, "e1": e1, "e2": e2, "n": n,
+            "coef": np.array([0.0, 0.0, 0.0, 1.0, 0.0, 12.0]),
+            "rms": 0.0,
+        }
+        self.assertIsNone(hp._offset_root_along(far_surface, np.zeros(3), e1, max_d=5.0))
+
+    def test_smooth_rim_edge_labels_absorbs_minor_third_corner(self):
+        collapsed = hp._smooth_rim_edge_labels([0] * 10 + [1] * 10 + [2] * 2)
+        self.assertEqual(len(set(collapsed)), 2)
+        ntrans = sum(
+            1 for i in range(len(collapsed))
+            if collapsed[i] != collapsed[(i - 1) % len(collapsed)]
+        )
+        self.assertEqual(ntrans, 2)
+        balanced = hp._smooth_rim_edge_labels([0] * 8 + [1] * 8 + [2] * 8)
+        self.assertEqual(set(balanced), {0, 1, 2})
+
+    # ------------------------------------------------------------------ ticket 35 regressions
+    def test_edge_entry_rejects_far_3d_quadric_intersection_and_bounds_chord(self):
+        from unittest import mock
+
+        src = (PIPELINE / "lib" / "hole_patch.py").read_text(encoding="utf-8")
+        self.assertIn("entry_3d_dist = float(np.linalg.norm(q - ent_p))", src)
+        self.assertIn(
+            'if entry_3d_dist > max(2.5, float(cfg["edge_entry_tol_mm"]) + wear_depth + noise_margin + 1.0):',
+            src,
+        )
+        # Synthetic edge-entry check: shift the quadric intersection far along
+        # the scanned edge line (small perpendicular distance, large 3D distance).
+        V, F = box_surface(60, 40, 8, 1.0)
+        F = cut_faces_near(V, F, (0, -20, 4), 6.0)
+        orig = hp._quadric_intersection_nearest
+
+        def far_along_edge(anchor, sa, sb):
+            q = orig(anchor, sa, sb)
+            if q is None:
+                return None
+            return np.asarray(q, dtype=np.float64) + np.array([20.0, 0.0, 0.0])
+
+        with mock.patch.object(hp, "_quadric_intersection_nearest", side_effect=far_along_edge):
+            res = hp.repair_mesh(V, F, mm_per_unit=1.0, cfg={})
+        d = res["record"]["defects"][0]
+        self.assertTrue(d["failed"])
+        self.assertEqual(d["reason"], "edge-does-not-continue")
+
+        # Baseline chord clamp bounds interior deviation from the straight line.
+        self.assertIn("max_dev = max(1.0, min(3.5, 0.30 * dist))", src)
+        self.assertIn("pts[idx] = p_lin + dev * (max_dev / dev_norm)", src)
+        # Post-Step-8 envelope guard rejects a new vertex far outside the rim.
+        Vh, Fh = sphere(5, 40.0)
+        Fh = cut_faces_near(Vh, Fh, (0, 0, 40.0), 2.0)
+        fill_orig = cg.fill_hole
+
+        def far_fill(Vd, Fd, loop, continuity=1):
+            V2, F2, new_v, new_f = fill_orig(Vd, Fd, loop, continuity=continuity)
+            rim_center = V2[np.asarray(loop, dtype=np.int64)].mean(axis=0)
+            far = rim_center + np.array([100.0, 0.0, 0.0])
+            idx = len(V2)
+            V2 = np.vstack([V2, far.reshape(1, 3)])
+            new_v = list(int(x) for x in new_v) + [idx]
+            return V2, F2, new_v, new_f
+
+        with mock.patch.object(cg, "fill_hole", side_effect=far_fill):
+            res2 = hp.repair_mesh(Vh, Fh, mm_per_unit=1.0, cfg={})
+        d2 = res2["record"]["defects"][0]
+        self.assertTrue(d2["failed"])
+        self.assertEqual(d2["reason"], "patch-out-of-bounds")
+
+    def test_group_surfaces_ignores_zero_normals_on_small_pinhole(self):
+        n = 10
+        ang = np.linspace(0.0, 2.0 * math.pi, n, endpoint=False)
+        V = np.column_stack([np.cos(ang), np.sin(ang), np.zeros(n)])
+        normals = np.tile(np.array([[0.0, 0.0, 1.0]]), (n, 1))
+        normals[2] = np.zeros(3)
+        normals[7] = np.zeros(3)
+        surfaces, labels_full = hp.group_surfaces(V, normals, list(range(n)))
+        self.assertEqual(len(surfaces), 1)
+        self.assertEqual(set(labels_full.keys()), set(range(n)))
+        self.assertEqual(labels_full[2], 0)
+        self.assertEqual(labels_full[7], 0)
+
+    def test_group_surfaces_strict_rejects_tiny_dust_cluster_on_face_hole(self):
+        n = 300
+        n_dust = 12
+        ang = np.linspace(0.0, 2.0 * math.pi, n, endpoint=False)
+        V = np.column_stack([np.cos(ang), np.sin(ang), np.zeros(n)])
+        normals = np.tile(np.array([[0.0, 0.0, 1.0]]), (n, 1))
+        tilt = math.radians(75.0)
+        normals[:n_dust] = np.array([math.sin(tilt), 0.0, math.cos(tilt)])
+        surfaces, labels_full = hp.group_surfaces(V, normals, list(range(n)))
+        self.assertEqual(len(surfaces), 1)
+        self.assertEqual(len(labels_full), n)
+
+    def test_group_surfaces_robust_k3_tolerates_curved_fillet_cluster(self):
+        def ring_normals(axis, basis1, basis2, count, polar_deg, az_start_deg, az_span_deg):
+            pol = math.radians(polar_deg)
+            out = []
+            for i in range(count):
+                az = math.radians(az_start_deg + az_span_deg * i / max(1, count))
+                out.append(
+                    math.cos(pol) * axis
+                    + math.sin(pol) * (math.cos(az) * basis1 + math.sin(az) * basis2)
+                )
+            return np.asarray(out, dtype=np.float64)
+
+        axis_c = np.array([0.0, -1.0, 0.0])
+        bx = np.array([1.0, 0.0, 0.0])
+        bz = np.array([0.0, 0.0, 1.0])
+        fillet_near = ring_normals(axis_c, bx, bz, 98, 25.0, 0.0, 360.0)
+        fillet_far = ring_normals(axis_c, bx, bz, 12, 60.0, 200.0, 50.0)
+        normals = np.vstack([
+            np.tile(np.array([[0.0, 0.0, 1.0]]), (120, 1)),
+            np.tile(np.array([[1.0, 0.0, 0.0]]), (120, 1)),
+            fillet_near,
+            fillet_far,
+        ])
+        n = len(normals)
+        ang = np.linspace(0.0, 2.0 * math.pi, n, endpoint=False)
+        V = np.column_stack([np.cos(ang), np.sin(ang), np.zeros(n)])
+        surfaces, labels_full = hp.group_surfaces(V, normals, list(range(n)))
+        self.assertEqual(len(surfaces), 3)
+        self.assertEqual(len(labels_full), n)
+
+        tetra = np.array([
+            [1.0, 1.0, 1.0],
+            [1.0, -1.0, -1.0],
+            [-1.0, 1.0, -1.0],
+            [-1.0, -1.0, 1.0],
+        ])
+        tetra = tetra / np.linalg.norm(tetra, axis=1, keepdims=True)
+        n_chaos = 320
+        Nc = np.repeat(tetra, 80, axis=0)
+        Vc = np.column_stack([
+            np.cos(np.linspace(0.0, 2.0 * math.pi, n_chaos, endpoint=False)),
+            np.sin(np.linspace(0.0, 2.0 * math.pi, n_chaos, endpoint=False)),
+            np.zeros(n_chaos),
+        ])
+        with self.assertRaises(RuntimeError) as ctx:
+            hp.group_surfaces(Vc, Nc, list(range(n_chaos)))
+        self.assertEqual(str(ctx.exception), "surfaces-unclear")
 
 
 if __name__ == "__main__":

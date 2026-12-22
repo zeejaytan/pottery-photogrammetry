@@ -1254,9 +1254,24 @@ def detect_stubs(
         ref = _reference_frame_for_region(
             V, normals, tree, seed_vertices, normals, adj=adj, fold=fold
         )
-        # A fallback plane reference is kept only for visibility-seeded stubs.
+        # A fallback plane reference is kept only for visibility-seeded stubs,
+        # and only when the candidate actually sticks out from its own boundary
+        # (flat eroded rim strips are not stubs).
         if ref is None:
             if not visibility_seeded:
+                continue
+            seed_arr_b = np.asarray(sorted(seed_vertices), dtype=np.int64)
+            boundary = [
+                int(v) for v in seed_vertices
+                if any(int(w) not in seed_vertices for w in adj[int(v)])
+            ]
+            if boundary:
+                btree = cKDTree(V[np.asarray(sorted(boundary), dtype=np.int64)])
+                dist_b, _ = btree.query(V[seed_arr_b], k=1)
+                max_dist = float(np.max(dist_b)) if len(dist_b) else 0.0
+            else:
+                max_dist = 0.0
+            if max_dist < 2.0 * float(stub_min_height_mm):
                 continue
             center = V[sorted(seed_vertices)].mean(axis=0)
             avg_n = normals[sorted(seed_vertices)].mean(axis=0)
@@ -1302,7 +1317,7 @@ def detect_stubs(
             continue
         v_arr = np.fromiter(region, dtype=np.int64)
         worst_height = float(np.max(heights_all[v_arr]))
-        if not visibility_seeded and worst_height < float(stub_min_height_mm):
+        if worst_height < float(stub_min_height_mm):
             continue
         # Check overlap with accepted stubs.
         overlap = False
@@ -1422,6 +1437,8 @@ def detect_closed_patches(
             comp_set = set(comp)
             face_idx = [int(fi) for fi in keep_faces if any(int(x) in comp_set for x in F[fi])]
             if not face_idx:
+                continue
+            if _region_boundary_perimeter(V, F, face_idx) > float(max_hole_perimeter_mm):
                 continue
             area = float(areas[face_idx].sum())
             area_frac = area / total_area if total_area > 0 else 1.0
