@@ -424,6 +424,126 @@ def curved_shell_surface_distance(pts, R=85.0, thickness=12.0, span_x=110.0, spa
     return np.asarray(out, float)
 
 
+def curved_worn_shell_fixture(R=45.0, thickness=12.0, span_x=110.0, span_y=90.0,
+                              step=1.5, rfun=None, hole_radius=8.0,
+                              hole_offset=3.0):
+    """Curved cylindrical shell with a rounded (variable) top outer rim.
+
+    The outer-top rim carries a fillet of radius rfun(theta) (1.5 mm by
+    default), and an edge hole is cut across that worn rim near theta=0.
+    Returns (V, F, open_loop), with F cut around the hole.
+    """
+    if rfun is None:
+        rfun = lambda th: 1.5
+    n_theta = max(4, int(round(span_x / step)))
+    th_span = span_x / R
+    thetas = np.linspace(-th_span / 2.0, th_span / 2.0, n_theta + 1)
+    z_top = span_y / 2.0
+    z_bot = -span_y / 2.0
+    r_in = R - thickness
+    n_arc = 12
+    n_outer = max(2, int(round((z_top - z_bot) / step)))
+    n_top = max(2, int(round(thickness / step)))
+    n_inner = n_outer
+    sections = []
+    for th in thetas:
+        rr = float(rfun(th))
+        pts2 = [(R, z_bot)]
+        z_fillet_top = z_top - rr
+        for k in range(1, n_outer + 1):
+            pts2.append((R, z_bot + (z_fillet_top - z_bot) * k / n_outer))
+        for k in range(1, n_arc + 1):
+            ang = (math.pi / 2.0) * k / n_arc
+            pts2.append((R - rr + rr * math.cos(ang), z_fillet_top + rr * math.sin(ang)))
+        for k in range(1, n_top + 1):
+            r_pt = (R - rr) + (r_in - (R - rr)) * k / n_top
+            pts2.append((r_pt, z_top))
+        for k in range(1, n_inner + 1):
+            pts2.append((r_in, z_top + (z_bot - z_top) * k / n_inner))
+        sections.append(np.array(
+            [[r_pt * math.cos(th), r_pt * math.sin(th), z_pt] for r_pt, z_pt in pts2],
+            float,
+        ))
+    nper = len(sections[0])
+    V = np.vstack(sections)
+    F = []
+    for i in range(n_theta):
+        for j in range(nper):
+            a = i * nper + j
+            b = i * nper + (j + 1) % nper
+            c = (i + 1) * nper + j
+            d = (i + 1) * nper + (j + 1) % nper
+            F.extend([[a, b, c], [b, d, c]])
+    for side in (-1, 1):
+        base = 0 if side < 0 else n_theta * nper
+        ctr = V[base:base + nper].mean(axis=0)
+        ci = len(V)
+        V = np.vstack([V, ctr.reshape(1, 3)])
+        for j in range(nper):
+            a = base + j
+            b = base + (j + 1) % nper
+            F.append([ci, a, b] if side > 0 else [ci, b, a])
+    F = np.asarray(F, np.int64)
+    m = trimesh.Trimesh(vertices=V, faces=F, process=False)
+    if m.volume < 0:
+        F = F[:, [0, 2, 1]]
+    hole_center = np.array([R + hole_offset, 0.0, z_top], float)
+    F3 = cut_faces_near(V, F, hole_center, hole_radius)
+    loops = hp.find_boundary_loops(F3)
+    if len(loops) != 1:
+        raise AssertionError("expected one edge-hole loop, got %d" % len(loops))
+    return V, F3, loops[0]
+
+
+def _pt_seg_dist2(p, a, b):
+    p = np.asarray(p, float)
+    a = np.asarray(a, float)
+    b = np.asarray(b, float)
+    ab = b - a
+    l2 = float(np.dot(ab, ab))
+    if l2 < 1e-18:
+        return float(np.linalg.norm(p - a))
+    t = max(0.0, min(1.0, float(np.dot(p - a, ab)) / l2))
+    return float(np.linalg.norm(p - (a + t * ab)))
+
+
+def curved_worn_shell_signed_distance(pts, rfun, R=45.0, thickness=12.0,
+                                      span_y=90.0):
+    """Signed outward distance to the rounded (variable-wear) cylindrical shell."""
+    P = np.asarray(pts, float)
+    z_top = span_y / 2.0
+    z_bot = -span_y / 2.0
+    r_in = R - thickness
+    out = []
+    for p in P:
+        x, y, z = float(p[0]), float(p[1]), float(p[2])
+        rho = math.hypot(x, y)
+        th = math.atan2(y, x)
+        rr = float(rfun(th))
+        z_fillet_top = z_top - rr
+        c_arc = np.array([R - rr, z_fillet_top])
+        p2 = np.array([rho, z])
+        cands = [
+            _pt_seg_dist2(p2, (R, z_bot), (R, z_fillet_top)),
+            _pt_seg_dist2(p2, (R - rr, z_top), (r_in, z_top)),
+            _pt_seg_dist2(p2, (r_in, z_top), (r_in, z_bot)),
+            _pt_seg_dist2(p2, (r_in, z_bot), (R, z_bot)),
+        ]
+        vec = p2 - c_arc
+        ang = math.atan2(float(vec[1]), float(vec[0]))
+        if 0.0 <= ang <= math.pi / 2.0:
+            cands.append(abs(float(np.linalg.norm(vec)) - rr))
+        else:
+            cands.append(float(np.linalg.norm(p2 - np.array([R, z_fillet_top]))))
+            cands.append(float(np.linalg.norm(p2 - np.array([R - rr, z_top]))))
+        dist = min(cands)
+        inside = (r_in <= rho <= R) and (z_bot <= z <= z_top)
+        if inside and rho > R - rr and z > z_fillet_top:
+            inside = float(np.linalg.norm(vec)) <= rr
+        out.append(dist if not inside else -dist)
+    return np.asarray(out, float)
+
+
 class HolePatchTests(unittest.TestCase):
     maxDiff = None
 
@@ -1445,6 +1565,131 @@ class HolePatchTests(unittest.TestCase):
         with self.assertRaises(RuntimeError) as ctx:
             hp.group_surfaces(Vc, Nc, list(range(n_chaos)))
         self.assertEqual(str(ctx.exception), "surfaces-unclear")
+
+    # ------------------------------------------------------------------ ticket 36 regressions
+    def test_local_edge_bisector_tracks_curved_gradients(self):
+        a_flat = {
+            "origin": np.zeros(3),
+            "e1": np.array([1.0, 0.0, 0.0]),
+            "e2": np.array([0.0, 1.0, 0.0]),
+            "n": np.array([0.0, 0.0, 1.0]),
+            "coef": np.zeros(6),
+            "rms": 0.0,
+        }
+        b_flat = {
+            "origin": np.zeros(3),
+            "e1": np.array([0.0, 0.0, 1.0]),
+            "e2": np.array([1.0, 0.0, 0.0]),
+            "n": np.array([0.0, 1.0, 0.0]),
+            "coef": np.zeros(6),
+            "rms": 0.0,
+        }
+        bis_flat = hp._local_edge_bisector(a_flat, b_flat, np.zeros(3))
+        expected_flat = -np.array([0.0, 1.0, 1.0]) / math.sqrt(2.0)
+        self.assertTrue(np.allclose(bis_flat, expected_flat, atol=1e-12))
+
+        # Curved outer cylinder wall (R=45) meeting a flat top plane.  Following
+        # the cylinder's quadratic gradient over a curved arc rotates the local
+        # bisector by more than 10 degrees.
+        R = 45.0
+        a_cyl = {
+            "origin": np.array([R, 0.0, 0.0]),
+            "e1": np.array([0.0, 1.0, 0.0]),
+            "e2": np.array([0.0, 0.0, 1.0]),
+            "n": np.array([1.0, 0.0, 0.0]),
+            "coef": np.array([-1.0 / (2.0 * R), 0.0, 0.0, 0.0, 0.0, 0.0]),
+            "rms": 0.0,
+        }
+        b_top = {
+            "origin": np.array([0.0, 0.0, 45.0]),
+            "e1": np.array([1.0, 0.0, 0.0]),
+            "e2": np.array([0.0, 1.0, 0.0]),
+            "n": np.array([0.0, 0.0, 1.0]),
+            "coef": np.zeros(6),
+            "rms": 0.0,
+        }
+        p0 = a_cyl["origin"].copy()
+        u = 25.0
+        p1 = (a_cyl["origin"] + u * a_cyl["e1"]
+              - (u * u / (2.0 * R)) * a_cyl["n"])
+        bis0 = hp._local_edge_bisector(a_cyl, b_top, p0)
+        bis1 = hp._local_edge_bisector(a_cyl, b_top, p1)
+        ga1 = hp.surface_gradient(a_cyl, p1)
+        gb1 = hp.surface_gradient(b_top, p1)
+        expected1 = -(ga1 / np.linalg.norm(ga1) + gb1 / np.linalg.norm(gb1))
+        expected1 = expected1 / np.linalg.norm(expected1)
+        self.assertTrue(np.allclose(bis1, expected1, atol=1e-12))
+        cos_ang = max(-1.0, min(1.0, float(np.dot(bis0, bis1))))
+        angle_deg = math.degrees(math.acos(cos_ang))
+        self.assertGreater(angle_deg, 10.0)
+
+        zero_grad = {
+            "origin": np.zeros(3),
+            "e1": np.array([1.0, 0.0, 0.0]),
+            "e2": np.array([0.0, 1.0, 0.0]),
+            "n": np.zeros(3),
+            "coef": np.zeros(6),
+            "rms": 0.0,
+        }
+        fallback = np.array([0.0, 0.0, -1.0])
+        self.assertTrue(np.allclose(
+            hp._local_edge_bisector(zero_grad, b_top, np.zeros(3), fallback), fallback
+        ))
+
+    def test_curved_worn_edge_hole_both_entries_stay_on_fillet(self):
+        R = 45.0
+        V, F, loop = curved_worn_shell_fixture(
+            R=R, thickness=12.0, step=1.25, hole_radius=8.0
+        )
+        rim_pts = V[np.asarray(loop, dtype=np.int64)]
+        rim_th = np.arctan2(rim_pts[:, 1], rim_pts[:, 0])
+        lateral_drift = R * (1.0 - math.cos(float(rim_th.max() - rim_th.min())))
+        self.assertGreater(lateral_drift, 2.0)
+        res = hp.repair_mesh(V, F, mm_per_unit=1.0, cfg={})
+        self.assertEqual(res["record"]["failed_defects"], 0)
+        self.assertEqual(len(res["record"]["defects"]), 1)
+        d = res["record"]["defects"][0]
+        self.assertEqual(d["outcome"], "repaired")
+        self.assertEqual(d["surface_kind"], "edge")
+        self.assertEqual(hp.find_boundary_loops(res["F"]), [])
+        new = res["V"][res["vertex_attrs"]["origin"] == 1]
+        self.assertGreater(len(new), 0)
+        sd = curved_worn_shell_signed_distance(
+            new, lambda th: 1.5, R=R, thickness=12.0
+        )
+        self.assertLessEqual(float(np.percentile(sd, 95)), 0.12 + 1e-9)
+        self.assertLessEqual(float(np.max(np.abs(sd))), 0.20 + 1e-9)
+
+    def test_curved_varying_wear_edge_hole_tracks_local_profiles(self):
+        R = 45.0
+        delta = 0.17
+
+        def rfun(th):
+            u = min(1.0, max(0.0, (float(th) + delta) / (2.0 * delta)))
+            s = u * u * (3.0 - 2.0 * u)
+            return 0.5 + 1.5 * s
+
+        self.assertAlmostEqual(rfun(-delta), 0.5)
+        self.assertAlmostEqual(rfun(delta), 2.0)
+        V, F, loop = curved_worn_shell_fixture(
+            R=R, thickness=12.0, step=1.25, hole_radius=8.0, rfun=rfun
+        )
+        rim_pts = V[np.asarray(loop, dtype=np.int64)]
+        rim_th = np.arctan2(rim_pts[:, 1], rim_pts[:, 0])
+        self.assertGreater(rfun(float(rim_th.max())) - rfun(float(rim_th.min())), 1.4)
+        res = hp.repair_mesh(V, F, mm_per_unit=1.0, cfg={})
+        self.assertEqual(res["record"]["failed_defects"], 0)
+        self.assertEqual(len(res["record"]["defects"]), 1)
+        d = res["record"]["defects"][0]
+        self.assertEqual(d["outcome"], "repaired")
+        self.assertEqual(d["surface_kind"], "edge")
+        self.assertEqual(hp.find_boundary_loops(res["F"]), [])
+        new = res["V"][res["vertex_attrs"]["origin"] == 1]
+        self.assertGreater(len(new), 0)
+        sd = curved_worn_shell_signed_distance(
+            new, rfun, R=R, thickness=12.0
+        )
+        self.assertLessEqual(float(np.max(np.abs(sd))), 0.25 + 1e-9)
 
 
 if __name__ == "__main__":
