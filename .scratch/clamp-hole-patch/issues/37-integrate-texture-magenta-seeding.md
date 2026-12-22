@@ -11,7 +11,8 @@ Evidence motivating this change (Spartan `srun` jobs `37444315`, `37446046` on 2
 
 **Blocked by:** None (Ticket 36 `0346787` merged to `main`)
 
-**Status:** ready-for-agent
+**Status:** in-progress
+**Working in:** chat on Thinkbook16 (2026-12-23)
 **Branch:** 37-integrate-texture-magenta-seeding, in /c/PR/worktrees/pottery-photogrammetry/37
 **Worker:** DeepSeek (opencode-go/deepseek-v4.1-flash)
 
