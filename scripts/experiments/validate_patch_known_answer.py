@@ -580,6 +580,55 @@ def _fallback_removed_edge(Vrem, Frem):
     return Vrem[np.nonzero(is_edge)[0]], (Vrem[sel] if len(sel) else np.empty((0, 2, 3), np.float64))
 
 
+def _seam_edge_from_removed_and_surfaces(Vrem, Frem, surfaces):
+    """Extract interior edges of removed.ply where incident faces map to different fitted surfaces."""
+    empty_pts = np.empty((0, 3), dtype=np.float64)
+    empty_segs = np.empty((0, 2, 3), dtype=np.float64)
+    Vrem = np.asarray(Vrem, dtype=np.float64).reshape((-1, 3))
+    Frem = np.asarray(Frem, dtype=np.int64).reshape((-1, 3))
+    if len(Vrem) == 0 or len(Frem) == 0 or not surfaces:
+        return empty_pts, empty_segs
+    s_norms = []
+    for s in surfaces:
+        if not isinstance(s, dict):
+            continue
+        nv = s.get("normal")
+        if nv is None:
+            continue
+        arr = np.asarray(nv, dtype=np.float64).reshape(-1)
+        if arr.size != 3 or not np.all(np.isfinite(arr)):
+            continue
+        ln = float(np.linalg.norm(arr))
+        if ln > 1e-12:
+            s_norms.append(arr / ln)
+    if len(s_norms) < 2:
+        return empty_pts, empty_segs
+    sn = np.asarray(s_norms, dtype=np.float64)
+    v0 = Vrem[Frem[:, 0]]
+    v1 = Vrem[Frem[:, 1]]
+    v2 = Vrem[Frem[:, 2]]
+    fn = np.cross(v1 - v0, v2 - v0)
+    fln = np.linalg.norm(fn, axis=1, keepdims=True)
+    fln[fln < 1e-15] = 1.0
+    fn = fn / fln
+    flab = np.argmax(fn @ sn.T, axis=1)
+    edge_faces = {}
+    for fi, tri in enumerate(Frem):
+        a, b, c = int(tri[0]), int(tri[1]), int(tri[2])
+        for u, v in ((a, b), (b, c), (c, a)):
+            key = (u, v) if u < v else (v, u)
+            edge_faces.setdefault(key, []).append(fi)
+    seam_edges = [
+        key for key, fids in edge_faces.items()
+        if len(fids) == 2 and flab[fids[0]] != flab[fids[1]]
+    ]
+    if not seam_edges:
+        return empty_pts, empty_segs
+    seam_arr = np.asarray(seam_edges, dtype=np.int64)
+    uniq_vids = np.unique(seam_arr.ravel())
+    return Vrem[uniq_vids], Vrem[seam_arr]
+
+
 def _closest_point_on_mesh(mesh, points):
     """Exact closest point on triangles without rtree (uses cKDTree + trimesh.triangles)."""
     pts = np.asarray(points, dtype=np.float64).reshape((-1, 3))
@@ -645,7 +694,7 @@ def _closest_point_on_mesh(mesh, points):
     return closest, dists, fids
 
 
-def compute_case_metrics(case_dir, meta):
+def compute_case_metrics(case_dir, meta, write_meta=True):
     case_dir = Path(case_dir)
     after = case_dir / "after.ply"
     record_path = case_dir / "record.json"
@@ -704,30 +753,48 @@ def compute_case_metrics(case_dir, meta):
     meta["outcome"] = outcome
     meta["failed"] = bool(failed)
     meta["n_surfaces"] = int(n_surfaces)
-    # Patched vertices against removed real surface
+    # Patched vertices against removed real surface (scoped to the cut hole neighborhood)
+    removed_path = case_dir / "removed.ply"
+    removed = None
+    Vrem_arr = np.empty((0, 3), dtype=np.float64)
+    Frem_arr = np.empty((0, 3), dtype=np.int64)
+    if removed_path.is_file():
+        removed = load_trimesh_mesh(removed_path)
+        Vrem_arr = np.asarray(removed.vertices, dtype=np.float64).reshape((-1, 3))
+        Frem_arr = np.asarray(removed.faces, dtype=np.int64).reshape((-1, 3))
     n_patched = 0
     signed = np.zeros((0,), dtype=np.float64)
+    origin1 = None
+    inferred1 = None
     if after.is_file():
         V_after, F_after, vattrs, _fattrs = hp.load_ply_with_attributes(after)
         if "origin" not in vattrs or "inferred_edge" not in vattrs:
             raise RuntimeError("after.ply is missing origin or inferred_edge: %s" % after)
+        V_after = np.asarray(V_after, dtype=np.float64)
         origin = np.asarray(vattrs["origin"], dtype=np.uint8)
         inferred = np.asarray(vattrs["inferred_edge"], dtype=np.uint8)
-        origin1 = origin == 1
+        if len(Vrem_arr) > 0:
+            rc = Vrem_arr.mean(axis=0)
+            rr = float(np.max(np.linalg.norm(Vrem_arr - rc, axis=1)))
+            local_rad = rr + max(5.0, 0.5 * float(span))
+            local_mask = np.linalg.norm(V_after - rc, axis=1) <= local_rad
+            origin1 = (origin == 1) & local_mask
+            inferred1 = (inferred == 1) & local_mask
+        else:
+            origin1 = origin == 1
+            inferred1 = inferred == 1
         n_patched = int(origin1.sum())
-        if n_patched > 0:
-            removed = load_trimesh_mesh(case_dir / "removed.ply")
-            if len(removed.faces):
-                pts = np.asarray(V_after, dtype=np.float64)[origin1]
-                cp = _closest_point_on_mesh(removed, pts)
-                q = np.asarray(cp[0], dtype=np.float64)
-                tri = np.asarray(cp[2], dtype=np.int64)
-                fn = np.asarray(removed.face_normals, dtype=np.float64)[tri]
-                ln = np.linalg.norm(fn, axis=1, keepdims=True)
-                ln[ln < 1e-15] = 1.0
-                fn = fn / ln
-                signed = np.einsum("ij,ij->i", pts - q, fn)
-        n_inf = int((inferred == 1).sum())
+        if n_patched > 0 and removed is not None and len(Frem_arr):
+            pts = V_after[origin1]
+            cp = _closest_point_on_mesh(removed, pts)
+            q = np.asarray(cp[0], dtype=np.float64)
+            tri = np.asarray(cp[2], dtype=np.int64)
+            fn = np.asarray(removed.face_normals, dtype=np.float64)[tri]
+            ln = np.linalg.norm(fn, axis=1, keepdims=True)
+            ln[ln < 1e-15] = 1.0
+            fn = fn / ln
+            signed = np.einsum("ij,ij->i", pts - q, fn)
+        n_inf = int(inferred1.sum())
     else:
         V_after = None; F_after = None; origin = None; inferred = None; n_inf = 0
     if n_patched > 0 and len(signed):
@@ -744,15 +811,26 @@ def compute_case_metrics(case_dir, meta):
     row["n_inferred_edge_verts"] = int(n_inf)
     edge_dist_med = None; edge_dist_max = None; edge_shape = None
     if meta["kind"] in EDGE_KINDS:
-        pts, segs = meta.get("real_edge_points"), meta.get("real_edge_segments")
-        have_meta_edges = pts is not None and segs is not None
-        if have_meta_edges:
-            pts = np.asarray(pts, dtype=np.float64)
-            segs = np.asarray(segs, dtype=np.float64).reshape((-1, 2, 3))
-            have_meta_edges = (len(pts) > 0 or len(segs) > 0)
-        if not have_meta_edges:
-            Vrem, Frem, _va, _fa = hp.load_ply_with_attributes(case_dir / "removed.ply")
-            pts, segs = _fallback_removed_edge(np.asarray(Vrem, float), np.asarray(Frem, np.int64))
+        pts = np.empty((0, 3), dtype=np.float64)
+        segs = np.empty((0, 2, 3), dtype=np.float64)
+        have_seam = False
+        if len(Vrem_arr) > 0 and len(Frem_arr) > 0 and len(surfaces) >= 2:
+            s_pts, s_segs = _seam_edge_from_removed_and_surfaces(Vrem_arr, Frem_arr, surfaces)
+            if len(s_segs) > 0:
+                pts, segs = s_pts, s_segs
+                have_seam = True
+        if not have_seam:
+            m_pts, m_segs = meta.get("real_edge_points"), meta.get("real_edge_segments")
+            have_meta_edges = m_pts is not None and m_segs is not None
+            if have_meta_edges:
+                m_pts = np.asarray(m_pts, dtype=np.float64).reshape((-1, 3)) if len(m_pts) else np.empty((0, 3), dtype=np.float64)
+                m_segs = np.asarray(m_segs, dtype=np.float64).reshape((-1, 2, 3)) if len(m_segs) else np.empty((0, 2, 3), dtype=np.float64)
+                if len(m_pts) > 0 or len(m_segs) > 0:
+                    pts, segs = m_pts, m_segs
+                else:
+                    have_meta_edges = False
+            if not have_meta_edges and len(Vrem_arr) > 0 and len(Frem_arr) > 0:
+                pts, segs = _fallback_removed_edge(Vrem_arr, Frem_arr)
         if len(segs):
             seg_a = segs[:, 0, :]; seg_b = segs[:, 1, :]
             edge_metric_pts = pts if len(pts) else np.empty((0, 3))
@@ -761,13 +839,13 @@ def compute_case_metrics(case_dir, meta):
         else:
             seg_a = np.asarray(pts, dtype=np.float64).reshape((-1, 3))
             seg_b = seg_a.copy()
-        if inferred is not None and n_inf > 0:
-            inf_pts = np.asarray(V_after, dtype=np.float64)[inferred == 1]
+        if inferred1 is not None and n_inf > 0:
+            inf_pts = V_after[inferred1]
             dd_vals = distances_to_segments(inf_pts, seg_a, seg_b)
             edge_dist_med = float(np.median(dd_vals))
             edge_dist_max = float(np.max(dd_vals))
-        if origin is not None and n_patched > 0:
-            orig_pts = np.asarray(V_after, dtype=np.float64)[origin == 1]
+        if origin1 is not None and n_patched > 0:
+            orig_pts = V_after[origin1]
             d_edge = distances_to_segments(orig_pts, seg_a, seg_b)
             near = d_edge <= 3.0
             if np.any(near) and len(signed):
@@ -791,8 +869,9 @@ def compute_case_metrics(case_dir, meta):
         k: (None if isinstance(v, float) and not math.isfinite(v) else v)
         for k, v in row.items() if k not in ("case_id", "sherd", "kind")
     }
-    with open(case_dir / "meta.json", "w", encoding="utf-8") as fh:
-        json.dump(meta, fh, indent=2)
+    if write_meta:
+        with open(case_dir / "meta.json", "w", encoding="utf-8") as fh:
+            json.dump(meta, fh, indent=2)
     return row
 
 
@@ -1205,11 +1284,59 @@ def parse_args(argv=None):
     ap.add_argument("--config", default=None)
     ap.add_argument("--max-sherds", type=int, default=0)
     ap.add_argument("--seed", type=int, default=42)
+    ap.add_argument("--rescore-dir", default=None,
+                    help="Re-score an existing Test 1 output directory read-only into --out-dir")
     return ap.parse_args(argv)
+
+
+def rescore_existing_dir(src_dir, out_dir, args):
+    src_dir = Path(src_dir)
+    out_dir = Path(out_dir)
+    cases_dir = src_dir / "cases"
+    if not cases_dir.is_dir():
+        raise FileNotFoundError("cases directory not found: %s" % cases_dir)
+    src_summary = {}
+    src_summary_path = src_dir / "test1_summary.json"
+    if src_summary_path.is_file():
+        with src_summary_path.open("r", encoding="utf-8") as fh:
+            src_summary = json.load(fh)
+    metas_in = list(src_summary.get("cases") or [])
+    if not metas_in:
+        for meta_path in sorted(cases_dir.glob("*/meta.json")):
+            with meta_path.open("r", encoding="utf-8") as fh:
+                metas_in.append(json.load(fh))
+    if not metas_in:
+        raise RuntimeError("no case metadata found under %s" % src_dir)
+    same_dir = src_dir.resolve() == out_dir.resolve()
+    all_rows = []
+    all_metas = []
+    for meta in metas_in:
+        meta_copy = dict(meta)
+        case_dir = cases_dir / meta_copy["case_id"]
+        row = compute_case_metrics(case_dir, meta_copy, write_meta=same_dir)
+        all_rows.append(row)
+        all_metas.append(meta_copy)
+    mm = float(src_summary.get("mm_per_unit", 1.0))
+    if "seed" in src_summary:
+        args.seed = int(src_summary["seed"])
+    sherd_names = list(src_summary.get("sherds") or sorted({m["sherd"] for m in all_metas}))
+    out_dir.mkdir(parents=True, exist_ok=True)
+    return write_outputs(out_dir, all_rows, all_metas, [], args, mm, sherd_names), len(all_rows)
 
 
 def main(argv=None):
     args = parse_args(argv)
+    if args.rescore_dir is not None:
+        try:
+            (csv_path, summary_path), n_cases = rescore_existing_dir(
+                args.rescore_dir, args.out_dir, args
+            )
+        except Exception as exc:
+            print("ERROR: %s" % exc, file=sys.stderr)
+            return 2
+        print("Re-scored %s -> %s (%d cases) and %s" % (
+            args.rescore_dir, csv_path, n_cases, summary_path))
+        return 0
     try:
         mm = resolve_mm_per_unit(args)
     except Exception as exc:

@@ -256,6 +256,104 @@ class Test1KnownAnswer(unittest.TestCase):
             self.assertEqual(len(meta["surface_rms_list_mm"]), 1)
             self.assertTrue(row["smoothness_ok"])
 
+    def test_case_metrics_ignores_distant_unrelated_defect(self):
+        with tempfile.TemporaryDirectory() as td:
+            case_dir = Path(td) / "case"
+            case_dir.mkdir()
+            Vr = np.array([[-5, -5, 0], [5, -5, 0], [5, 5, 0], [-5, 5, 0]], float)
+            Fr = np.array([[0, 1, 2], [0, 2, 3]], np.int64)
+            trimesh.Trimesh(vertices=Vr, faces=Fr, process=False).export(
+                str(case_dir / "removed.ply"), file_type="ply")
+            # Local clean patch (z=0.01) + unrelated distant defect 35 mm away
+            Va = np.array([
+                [0, 0, -1], [1, 0, -1], [0, 1, -1],
+                [0.2, 0.2, 0.01], [0.3, 0.2, 0.01], [0.2, 0.3, 0.01],
+                [35.0, 0.0, -25.0], [36.0, 0.0, -25.0], [35.0, 1.0, -25.0],
+            ], float)
+            Fa = np.array([[0, 1, 2], [3, 4, 5], [6, 7, 8]], np.int64)
+            origin = np.array([0, 0, 0, 1, 1, 1, 1, 1, 1], np.uint8)
+            inferred = np.array([0, 0, 0, 0, 0, 0, 1, 1, 1], np.uint8)
+            face_origin = np.array([0, 1, 1], np.uint8)
+            write_attrs_ply(case_dir / "after.ply", Va, Fa, origin, inferred, face_origin)
+            rec = {"defects": [{
+                "id": 0, "kind": "hole", "outcome": "repaired", "failed": False,
+                "n_surfaces": 1, "span_mm": 8.0, "large": False, "surface_kind": "face",
+                "repaired_smoothness_rms_mm": 0.01, "surrounding_face_rms_mm": 0.02,
+                "surfaces": [{"rms_mm": 0.05, "n_ring_vertices": 8}],
+            }]}
+            (case_dir / "record.json").write_text(json.dumps(rec), encoding="utf-8")
+            meta = {"case_id": "c_dist", "sherd": "s1", "kind": "hole_face",
+                    "size_bucket": "medium", "target_diameter_mm": 8.0}
+            row = vka.compute_case_metrics(case_dir, meta)
+            self.assertEqual(row["n_patched_verts"], 3)
+            self.assertEqual(row["n_inferred_edge_verts"], 0)
+            self.assertLessEqual(row["median_abs_dev_mm"], 0.02)
+            self.assertGreaterEqual(row["deepest_dip_mm"], -0.05)
+            self.assertTrue(row["passed"])
+
+    def test_seam_edge_extracts_worn_edge_below_40deg(self):
+        with tempfile.TemporaryDirectory() as td:
+            case_dir = Path(td) / "case"
+            case_dir.mkdir()
+            # Build a smooth rounded edge between n=[0,0,1] and n=[0,-1,0]
+            # with 4 strips over 90 deg -> max fold per vertex is 22.5 deg (< 40 deg).
+            xs = np.linspace(-5.0, 5.0, 6)
+            r = 2.0
+            angles = [math.radians(90.0 - 22.5 * k) for k in range(5)]
+            Vr = []
+            for x in xs:
+                for ang in angles:
+                    Vr.append([x, -r * math.cos(ang), r * math.sin(ang)])
+            Vr = np.asarray(Vr, dtype=np.float64)
+            nang = len(angles)
+            Fr = []
+            for i in range(len(xs) - 1):
+                for j in range(nang - 1):
+                    a = i * nang + j
+                    b = i * nang + j + 1
+                    c = (i + 1) * nang + j
+                    d = (i + 1) * nang + j + 1
+                    Fr.extend([[a, c, b], [b, c, d]])
+            Fr = np.asarray(Fr, dtype=np.int64)
+            # Confirm fallback fold>=40 returns 0 points
+            fb_pts, fb_segs = vka._fallback_removed_edge(Vr, Fr)
+            self.assertEqual(len(fb_pts), 0)
+            self.assertEqual(len(fb_segs), 0)
+            surfaces = [
+                {"normal": [0.0, 0.0, 1.0], "rms_mm": 0.05, "n_ring_vertices": 10},
+                {"normal": [0.0, -1.0, 0.0], "rms_mm": 0.05, "n_ring_vertices": 10},
+            ]
+            s_pts, s_segs = vka._seam_edge_from_removed_and_surfaces(Vr, Fr, surfaces)
+            self.assertGreater(len(s_pts), 0)
+            self.assertGreater(len(s_segs), 0)
+            # Verify compute_case_metrics uses the seam polyline for edge_dist_median_mm
+            trimesh.Trimesh(vertices=Vr, faces=Fr, process=False).export(
+                str(case_dir / "removed.ply"), file_type="ply")
+            mid_ang = math.radians(45.0)
+            seam_y, seam_z = -r * math.cos(mid_ang), r * math.sin(mid_ang)
+            Va = np.array([
+                [0.0, 0.0, -1.0], [1.0, 0.0, -1.0], [0.0, 1.0, -1.0],
+                [-2.0, seam_y, seam_z], [0.0, seam_y, seam_z], [2.0, seam_y, seam_z],
+            ], float)
+            Fa = np.array([[0, 1, 2], [3, 4, 5]], np.int64)
+            origin = np.array([0, 0, 0, 1, 1, 1], np.uint8)
+            inferred = np.array([0, 0, 0, 1, 1, 1], np.uint8)
+            face_origin = np.array([0, 1], np.uint8)
+            write_attrs_ply(case_dir / "after.ply", Va, Fa, origin, inferred, face_origin)
+            rec = {"defects": [{
+                "id": 0, "kind": "hole", "outcome": "repaired", "failed": False,
+                "n_surfaces": 2, "span_mm": 10.0, "large": True, "surface_kind": "edge",
+                "repaired_smoothness_rms_mm": 0.01, "surrounding_face_rms_mm": 0.02,
+                "surfaces": surfaces,
+            }]}
+            (case_dir / "record.json").write_text(json.dumps(rec), encoding="utf-8")
+            meta = {"case_id": "c_seam", "sherd": "s1", "kind": "hole_edge",
+                    "size_bucket": "medium", "target_diameter_mm": 10.0,
+                    "real_edge_points": [], "real_edge_segments": []}
+            row = vka.compute_case_metrics(case_dir, meta)
+            self.assertIsNotNone(row["edge_dist_median_mm"])
+            self.assertLessEqual(row["edge_dist_median_mm"], 0.05)
+
     def test_known_answer_cli_small_sherds(self):
         with tempfile.TemporaryDirectory() as td:
             td = Path(td)
