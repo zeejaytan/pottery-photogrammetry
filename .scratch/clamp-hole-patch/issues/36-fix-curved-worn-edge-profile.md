@@ -13,7 +13,8 @@ Keep `patch_clamp_holes.enabled: false` and all 38 existing tests passing (41 to
 
 **Blocked by:** None (Ticket 35 `08a9f29` merged to `main` at `0e267c9`)
 
-**Status:** ready-for-agent
+**Status:** in-progress
+**Working in:** chat on Thinkbook16 (2026-12-22)
 **Branch:** 36-fix-curved-worn-edge-profile, in /c/PR/worktrees/pottery-photogrammetry/36
 **Worker:** DeepSeek (opencode-go/deepseek-v4.1-flash)
 
