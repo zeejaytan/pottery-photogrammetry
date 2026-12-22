@@ -253,6 +253,17 @@ patch_clamp_holes:
   closed_patch_rms_mult: 3.5
   closed_patch_min_rms_mm: 0.5
   smoothness_radius_mm: 3.0
+  seed_mode: auto                 # auto | texture_magenta | visibility | geometry
+  magenta_cluster_radius_mm: 4.0
+  magenta_min_seed_faces: 2
+  magenta_min_seed_faces_no_ref: 8
+  magenta_min_seed_span_mm: 5.0
+  magenta_max_seed_span_mm: 25.0
+  magenta_max_seed_elong: 2.8
+  magenta_min_bump_height_mm: 0.35
+  magenta_skirt_max_dist_mm: 3.5
+  magenta_skirt_min_height_mm: 0.20
+  magenta_skirt_max_fold_deg: 35.0
 slurm:
   account: punim2657
   partition: gpu-a100

@@ -544,6 +544,31 @@ def curved_worn_shell_signed_distance(pts, rfun, R=45.0, thickness=12.0,
     return np.asarray(out, float)
 
 
+def write_magenta_textured_obj(obj_path, V, F, mag_face_mask, atlas_path=None,
+                               atlas_size=32, prefix="sherd"):
+    obj_path = Path(obj_path)
+    obj_path.parent.mkdir(parents=True, exist_ok=True)
+    if atlas_path is None:
+        atlas_path = obj_path.parent / (prefix + "_map_Kd.png")
+    atlas_path = Path(atlas_path)
+    img = np.full((atlas_size, atlas_size, 3), (140, 170, 200), dtype=np.uint8)
+    img[18:28, 18:28] = (255, 0, 255)
+    cv2.imwrite(str(atlas_path), img)
+    lines = []
+    for p in np.asarray(V, dtype=np.float64):
+        lines.append("v %.9f %.9f %.9f" % (float(p[0]), float(p[1]), float(p[2])))
+    lines.append("vt 0.25 0.75")
+    lines.append("vt 0.75 0.25")
+    F = np.asarray(F, dtype=np.int64)
+    mag = np.asarray(mag_face_mask, dtype=bool)
+    for fi, tri in enumerate(F):
+        vt = 2 if bool(mag[fi]) else 1
+        lines.append("f %d/%d %d/%d %d/%d" % (
+            int(tri[0]) + 1, vt, int(tri[1]) + 1, vt, int(tri[2]) + 1, vt))
+    obj_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    return obj_path, atlas_path
+
+
 class HolePatchTests(unittest.TestCase):
     maxDiff = None
 
@@ -1690,6 +1715,219 @@ class HolePatchTests(unittest.TestCase):
             new, rfun, R=R, thickness=12.0
         )
         self.assertLessEqual(float(np.max(np.abs(sd))), 0.25 + 1e-9)
+
+    # ------------------------------------------------------------------ ticket 37 magenta seeding
+    def test_magenta_seeded_extract_and_map_to_split_sherd(self):
+        nx, ny = 6, 6
+        V = np.array([[2.0 * i, 2.0 * j, 0.0]
+                      for j in range(ny + 1) for i in range(nx + 1)], dtype=np.float64)
+        F = []
+        for j in range(ny):
+            for i in range(nx):
+                a = j * (nx + 1) + i
+                b = a + 1
+                c = a + (nx + 1)
+                d = c + 1
+                F.extend([[a, b, d], [a, d, c]])
+        F = np.asarray(F, dtype=np.int64)
+        cent = V[F].mean(axis=1)
+        mag_mask = (cent[:, 0] >= 6.0) & (cent[:, 1] >= 6.0)
+        self.assertTrue(bool(mag_mask.any()))
+        self.assertTrue(bool((~mag_mask).any()))
+        with tempfile.TemporaryDirectory() as td:
+            obj_path, atlas_path = write_magenta_textured_obj(
+                Path(td) / "sherd_textured.obj", V, F, mag_mask
+            )
+            Vs, Fs, mask = dd.extract_magenta_face_mask_from_textured_obj(str(obj_path))
+            self.assertEqual(Vs.shape, (len(V), 3))
+            self.assertEqual(Fs.shape, (len(F), 3))
+            self.assertTrue(np.array_equal(mask, mag_mask))
+            mm_per_unit = 2.0
+            textured_mm = 1.0
+            keep = cent[:, 0] <= 10.0
+            F_target = F[keep]
+            expected = mag_mask[keep]
+            self.assertTrue(bool(expected.any()))
+            self.assertTrue(bool((~expected).any()))
+            V_sherd_units = V / mm_per_unit
+            mapped = dd.map_magenta_faces_to_mesh(
+                V_sherd_units * mm_per_unit, F_target,
+                Vs * textured_mm, Fs, mask, tol_mm=0.5,
+            )
+            self.assertTrue(np.array_equal(mapped, expected))
+            self.assertEqual(int(mapped.sum()), int(expected.sum()))
+            empty = dd.map_magenta_faces_to_mesh(
+                V_sherd_units * mm_per_unit, F_target,
+                Vs, Fs, np.zeros(len(F), dtype=bool),
+            )
+            self.assertFalse(bool(empty.any()))
+
+    def test_magenta_seeded_catches_grazed_bump_and_skips_flat_or_crease(self):
+        from unittest import mock
+        V0, F = box_surface(40.0, 30.0, 8.0, 1.0)
+        bump_xy = np.array([-8.0, -5.0])
+        V = V0.copy()
+        top_mask = V0[:, 2] > 3.5
+        r2 = (V0[:, 0] - bump_xy[0]) ** 2 + (V0[:, 1] - bump_xy[1]) ** 2
+        h = 1.8 * np.exp(-0.5 * r2 / (1.6 ** 2))
+        V[top_mask, 2] += h[top_mask]
+        cent = V0[F].mean(axis=1)
+        top_face = np.all(np.abs(V0[F, 2] - 4.0) < 1e-9, axis=1)
+        d_bump = np.linalg.norm(cent[:, :2] - bump_xy, axis=1)
+        bump_cand = np.nonzero(top_face & (d_bump < 2.0))[0]
+        bump_seed = bump_cand[np.argsort(d_bump[bump_cand])][:3]
+        flat_xy = np.array([8.0, -5.0])
+        d_flat = np.linalg.norm(cent[:, :2] - flat_xy, axis=1)
+        flat_cand = np.nonzero(top_face & (d_flat < 2.0))[0]
+        flat_seed = flat_cand[np.argsort(d_flat[flat_cand])][:3]
+        crease_point = np.array([0.0, 15.0, 4.0])
+        d_crease = np.linalg.norm(cent - crease_point, axis=1)
+        crease_seed = np.argsort(d_crease)[:4]
+        mag_mask = np.zeros(len(F), dtype=bool)
+        mag_mask[bump_seed] = True
+        mag_mask[flat_seed] = True
+        mag_mask[crease_seed] = True
+        self.assertEqual(int(mag_mask.sum()), 10)
+        crease_center = V[F[crease_seed]].mean(axis=0)
+        orig_ref = dd._reference_frame_for_region
+
+        def fake_ref(Vv, normals, tree, region_set, vertex_normals, adj=None, fold=None):
+            arr = np.asarray(sorted(region_set), dtype=np.int64)
+            if len(arr) and float(np.linalg.norm(Vv[arr].mean(axis=0) - crease_center)) <= 2.5:
+                return None
+            return orig_ref(Vv, normals, tree, region_set, vertex_normals, adj=adj, fold=fold)
+
+        with mock.patch.object(dd, "_reference_frame_for_region", side_effect=fake_ref):
+            det = dd.detect_magenta_seeded_patches(V, F, mag_mask)
+            res = hp.repair_mesh(V, F, mm_per_unit=1.0, cfg={}, magenta_face_mask=mag_mask)
+        self.assertEqual(det["mode"], "texture_magenta")
+        self.assertEqual(len(det["patches"]), 1)
+        patch = det["patches"][0]
+        self.assertEqual(patch["seed"], "texture_magenta")
+        self.assertGreaterEqual(int(patch["n_faces_removed"]), 3)
+        reasons = sorted(s["reason"] for s in det["skipped"])
+        self.assertEqual(reasons, ["flat-no-bump", "no-ref-small"])
+        fcent = V[F].mean(axis=1)
+        patch_faces = np.nonzero(det["face_mask"])[0]
+        self.assertGreater(len(patch_faces), 0)
+        self.assertLessEqual(
+            float(np.linalg.norm(fcent[patch_faces, :2] - bump_xy, axis=1).max()), 7.0
+        )
+        self.assertFalse(bool(np.any(det["face_mask"][flat_seed])))
+        self.assertFalse(bool(np.any(det["face_mask"][crease_seed])))
+        rec = res["record"]
+        self.assertEqual(rec["seed_mode"], "texture_magenta")
+        self.assertEqual(rec["failed_defects"], 0)
+        self.assertEqual(len(rec["defects"]), 1)
+        self.assertEqual(rec["defects"][0]["kind"], "closed-patch")
+        self.assertEqual(
+            sorted(s["reason"] for s in rec["skipped_magenta_seeds"]),
+            ["flat-no-bump", "no-ref-small"],
+        )
+        self.assertEqual(int(rec["removed_faces_total"]), int(det["face_mask"].sum()))
+        self.assertEqual(hp.find_boundary_loops(res["F"]), [])
+        out_coords = set(tuple(np.round(p, 9)) for p in res["V"])
+        far = np.linalg.norm(V[:, :2] - bump_xy, axis=1) > 8.0
+        for p in V[far]:
+            self.assertIn(tuple(np.round(p, 9)), out_coords)
+
+    def test_magenta_seeded_skips_elongated_groove_and_preserves_rest(self):
+        V0, F = box_surface(60.0, 40.0, 8.0, 1.0)
+        V = V0.copy()
+        top_mask = V0[:, 2] > 3.5
+        bump_xy = np.array([-10.0, -8.0])
+        r2 = (V0[:, 0] - bump_xy[0]) ** 2 + (V0[:, 1] - bump_xy[1]) ** 2
+        h = 1.5 * np.exp(-0.5 * r2 / (2.5 ** 2))
+        V[top_mask, 2] += h[top_mask]
+        groove_y = 5.0
+        groove_row = (
+            top_mask
+            & (np.abs(V0[:, 1] - groove_y) < 1e-9)
+            & (V0[:, 0] >= -25.0)
+            & (V0[:, 0] <= 5.0)
+        )
+        V[groove_row, 2] -= 0.8
+        cent = V0[F].mean(axis=1)
+        top_face = np.all(np.abs(V0[F, 2] - 4.0) < 1e-9, axis=1)
+        d_bump = np.linalg.norm(cent[:, :2] - bump_xy, axis=1)
+        bump_seed = np.nonzero(top_face & (d_bump < 4.0))[0]
+        groove_seed = np.nonzero(
+            top_face
+            & (np.abs(cent[:, 1] - groove_y) < 1.0)
+            & (cent[:, 0] >= -25.0)
+            & (cent[:, 0] <= 5.0)
+        )[0]
+        mag_mask = np.zeros(len(F), dtype=bool)
+        mag_mask[bump_seed] = True
+        mag_mask[groove_seed] = True
+        self.assertGreater(len(bump_seed), 0)
+        self.assertGreater(len(groove_seed), 0)
+        det = dd.detect_magenta_seeded_patches(V, F, mag_mask)
+        self.assertEqual(len(det["patches"]), 1)
+        self.assertGreaterEqual(len(det["skipped"]), 1)
+        reasons = [s["reason"] for s in det["skipped"]]
+        self.assertTrue(any(r in ("seed-too-long", "elongated") for r in reasons))
+        res = hp.repair_mesh(V, F, mm_per_unit=1.0, cfg={}, magenta_face_mask=mag_mask)
+        rec = res["record"]
+        self.assertEqual(rec["seed_mode"], "texture_magenta")
+        self.assertEqual(rec["failed_defects"], 0)
+        self.assertTrue(any(
+            s["reason"] in ("seed-too-long", "elongated")
+            for s in rec["skipped_magenta_seeds"]
+        ))
+        n_in = int(rec["n_faces_in"])
+        untouched = n_in - int(rec["removed_faces_total"])
+        self.assertGreater(float(untouched) / float(n_in), 0.90)
+        out_coords = set(tuple(np.round(p, 9)) for p in res["V"])
+        for p in V[groove_row]:
+            self.assertIn(tuple(np.round(p, 9)), out_coords)
+        self.assertEqual(hp.find_boundary_loops(res["F"]), [])
+
+    def test_cli_textured_obj_auto_uses_magenta_mode_and_fallback_geometry(self):
+        V0, F = box_surface(40.0, 30.0, 8.0, 1.0)
+        bump_xy = np.array([-5.0, -3.0])
+        V = V0.copy()
+        top_mask = V0[:, 2] > 3.5
+        r2 = (V0[:, 0] - bump_xy[0]) ** 2 + (V0[:, 1] - bump_xy[1]) ** 2
+        h = 1.5 * np.exp(-0.5 * r2 / (2.0 ** 2))
+        V[top_mask, 2] += h[top_mask]
+        cent = V0[F].mean(axis=1)
+        top_face = np.all(np.abs(V0[F, 2] - 4.0) < 1e-9, axis=1)
+        d_bump = np.linalg.norm(cent[:, :2] - bump_xy, axis=1)
+        mag_seed = np.nonzero(top_face & (d_bump < 2.0))[0]
+        self.assertGreater(len(mag_seed), 0)
+        mag_mask = np.zeros(len(F), dtype=bool)
+        mag_mask[mag_seed] = True
+        with tempfile.TemporaryDirectory() as td:
+            obj_path, atlas_path = write_magenta_textured_obj(
+                Path(td) / "textured" / "sherd_textured.obj", V, F, mag_mask, prefix="sherd"
+            )
+            proc, ply, out_ply, out_json = self._run_single(
+                V, F, Path(td) / "mag",
+                extra=["--textured-obj", str(obj_path),
+                       "--textured-atlas", str(atlas_path),
+                       "--textured-mm-per-unit", "1.0"],
+                name="sherd_001.ply",
+            )
+            self.assertEqual(proc.returncode, 0, proc.stdout + "\n" + proc.stderr)
+            rec = json.loads(out_json.read_text())
+            self.assertEqual(rec["seed_mode"], "texture_magenta")
+            self.assertIn("skipped_magenta_seeds", rec)
+            self.assertIsNone(rec.get("visibility_source"))
+            self.assertEqual(rec["failed_defects"], 0)
+            proc2, ply2, out_ply2, out_json2 = self._run_single(
+                V, F, Path(td) / "geo", name="sherd_001.ply",
+            )
+            self.assertEqual(proc2.returncode, 0, proc2.stdout + "\n" + proc2.stderr)
+            rec2 = json.loads(out_json2.read_text())
+            self.assertEqual(rec2["seed_mode"], "geometry")
+            proc3, ply3, out_ply3, out_json3 = self._run_single(
+                V, F, Path(td) / "texmod",
+                extra=["--seed-mode", "texture_magenta"],
+                name="sherd_001.ply",
+            )
+            self.assertEqual(proc3.returncode, 2, proc3.stdout + "\n" + proc3.stderr)
+            self.assertFalse(out_ply3.exists())
 
 
 if __name__ == "__main__":

@@ -1091,6 +1091,17 @@ DEFAULTS = {
     "closed_patch_rms_mult": 3.5,
     "closed_patch_min_rms_mm": 0.5,
     "smoothness_radius_mm": 3.0,
+    "seed_mode": "auto",
+    "magenta_cluster_radius_mm": 4.0,
+    "magenta_min_seed_faces": 2,
+    "magenta_min_seed_faces_no_ref": 8,
+    "magenta_min_seed_span_mm": 5.0,
+    "magenta_max_seed_span_mm": 25.0,
+    "magenta_max_seed_elong": 2.8,
+    "magenta_min_bump_height_mm": 0.35,
+    "magenta_skirt_max_dist_mm": 3.5,
+    "magenta_skirt_min_height_mm": 0.20,
+    "magenta_skirt_max_fold_deg": 35.0,
 }
 
 
@@ -1219,6 +1230,7 @@ def repair_mesh(
     colmap_mm_per_unit=None,
     sidecar_mm_per_unit=None,
     input_path=None,
+    magenta_face_mask=None,
 ):
     """Run the whole patch algorithm on one mesh.  Returns a result dict."""
     V = np.asarray(V, dtype=np.float64).reshape((-1, 3))
@@ -1233,6 +1245,16 @@ def repair_mesh(
     scale = float(mm_per_unit)
     if not np.isfinite(scale) or scale <= 0:
         raise ValueError("mm_per_unit must be finite and positive")
+    req_mode = str(cfg.get("seed_mode", "auto")).strip().lower()
+    if req_mode not in ("auto", "texture_magenta", "visibility", "geometry"):
+        raise ValueError("invalid seed_mode: %s" % req_mode)
+    if req_mode == "texture_magenta" and magenta_face_mask is None:
+        raise ValueError("seed_mode=texture_magenta requires magenta_face_mask")
+    use_magenta = (
+        req_mode == "texture_magenta"
+        or (req_mode == "auto" and magenta_face_mask is not None)
+    )
+    req_geometry = req_mode == "geometry"
     Vmm = V * scale
     n_faces_in = len(F)
 
@@ -1326,18 +1348,19 @@ def repair_mesh(
         }
 
     # ---- Visibility (2a) -------------------------------------------------------------
-    vis = visibility_result
-    if vis is None and existing_n_views is not None:
-        vis = dd.compute_visibility(V=V, F=F, existing_n_views=existing_n_views)
-    if vis is None and (colmap_sparse and masks_dir):
-        vis = dd.compute_visibility(
-            V=V, F=F, colmap_sparse=colmap_sparse, masks_dir=masks_dir,
-            mm_per_unit=scale, colmap_mm_per_unit=colmap_mm_per_unit,
-            sidecar_mm_per_unit=sidecar_mm_per_unit,
-            visibility_max_incidence_deg=cfg["visibility_max_incidence_deg"],
-            visibility_max_views=cfg["visibility_max_views"],
-            min_observed_views=cfg["min_observed_views"],
-        )
+    vis = None if (use_magenta or req_geometry) else visibility_result
+    if not use_magenta and not req_geometry:
+        if vis is None and existing_n_views is not None:
+            vis = dd.compute_visibility(V=V, F=F, existing_n_views=existing_n_views)
+        if vis is None and (colmap_sparse and masks_dir):
+            vis = dd.compute_visibility(
+                V=V, F=F, colmap_sparse=colmap_sparse, masks_dir=masks_dir,
+                mm_per_unit=scale, colmap_mm_per_unit=colmap_mm_per_unit,
+                sidecar_mm_per_unit=sidecar_mm_per_unit,
+                visibility_max_incidence_deg=cfg["visibility_max_incidence_deg"],
+                visibility_max_views=cfg["visibility_max_views"],
+                min_observed_views=cfg["min_observed_views"],
+            )
     n_views = None
     out_of_mask = None
     has_oom = False
@@ -1350,48 +1373,86 @@ def repair_mesh(
         if vis.get("colmap_mm_per_unit") is not None:
             record["colmap_mm_per_unit"] = vis.get("colmap_mm_per_unit")
             record["colmap_mm_per_unit_source"] = vis.get("colmap_mm_per_unit_source")
+    if req_geometry:
+        n_views = None
+        out_of_mask = None
+        has_oom = False
+    if use_magenta:
+        effective_mode = "texture_magenta"
+    elif req_geometry or (req_mode == "auto" and vis is None and n_views is None):
+        effective_mode = "geometry"
+    else:
+        effective_mode = "visibility"
+    record["seed_mode"] = effective_mode
 
     # ---- Step 2: stubs and closed patches --------------------------------------------
     normals_in = dd.compute_vertex_normals(Vmm, F)
     fold_in = dd.compute_vertex_fold_deg(Vmm, F)
     annulus_cache = {}
-    stub_res = dd.detect_stubs(
-        Vmm, F,
-        vertex_normals=normals_in,
-        vertex_fold_deg=fold_in,
-        n_views=n_views,
-        out_of_mask_frac=out_of_mask,
-        has_out_of_mask=has_oom,
-        mm_per_unit=scale,
-        visibility_out_of_mask_frac=cfg["visibility_out_of_mask_frac"],
-        stub_concave_dihedral_deg=cfg["stub_concave_dihedral_deg"],
-        stub_min_height_mm=cfg["stub_min_height_mm"],
-        stub_min_vertices=cfg["stub_min_vertices"],
-        stub_max_area_frac=cfg["stub_max_area_frac"],
-        stub_collar_mm=cfg["stub_collar_mm"],
-        large_span_mm=cfg["large_span_mm"],
-        max_hole_perimeter_mm=cfg["max_hole_perimeter_mm"],
-        annulus_cache=annulus_cache,
-    )
+    if effective_mode == "texture_magenta":
+        stub_res = {
+            "face_mask": np.zeros(len(F), dtype=bool),
+            "vertices_mask": np.zeros(n_orig, dtype=bool),
+            "stubs": [],
+            "mode": "texture_magenta",
+        }
+        closed_res = dd.detect_magenta_seeded_patches(
+            Vmm, F, magenta_face_mask,
+            vertex_normals=normals_in,
+            vertex_fold_deg=fold_in,
+            cluster_radius_mm=float(cfg["magenta_cluster_radius_mm"]),
+            min_seed_faces=int(cfg["magenta_min_seed_faces"]),
+            min_seed_faces_no_ref=int(cfg["magenta_min_seed_faces_no_ref"]),
+            min_seed_span_mm=float(cfg["magenta_min_seed_span_mm"]),
+            max_seed_span_mm=float(cfg["magenta_max_seed_span_mm"]),
+            max_seed_elong=float(cfg["magenta_max_seed_elong"]),
+            min_bump_height_mm=float(cfg["magenta_min_bump_height_mm"]),
+            skirt_max_dist_mm=float(cfg["magenta_skirt_max_dist_mm"]),
+            skirt_min_height_mm=float(cfg["magenta_skirt_min_height_mm"]),
+            skirt_max_fold_deg=float(cfg["magenta_skirt_max_fold_deg"]),
+            max_area_frac=float(cfg["stub_max_area_frac"]),
+            max_hole_perimeter_mm=float(cfg["max_hole_perimeter_mm"]),
+            large_span_mm=float(cfg["large_span_mm"]),
+        )
+        record["skipped_magenta_seeds"] = closed_res["skipped"]
+    else:
+        stub_res = dd.detect_stubs(
+            Vmm, F,
+            vertex_normals=normals_in,
+            vertex_fold_deg=fold_in,
+            n_views=n_views,
+            out_of_mask_frac=out_of_mask,
+            has_out_of_mask=has_oom,
+            mm_per_unit=scale,
+            visibility_out_of_mask_frac=cfg["visibility_out_of_mask_frac"],
+            stub_concave_dihedral_deg=cfg["stub_concave_dihedral_deg"],
+            stub_min_height_mm=cfg["stub_min_height_mm"],
+            stub_min_vertices=cfg["stub_min_vertices"],
+            stub_max_area_frac=cfg["stub_max_area_frac"],
+            stub_collar_mm=cfg["stub_collar_mm"],
+            large_span_mm=cfg["large_span_mm"],
+            max_hole_perimeter_mm=cfg["max_hole_perimeter_mm"],
+            annulus_cache=annulus_cache,
+        )
+        closed_res = dd.detect_closed_patches(
+            Vmm, F,
+            vertex_normals=normals_in,
+            vertex_fold_deg=fold_in,
+            n_views=n_views,
+            stub_face_mask=np.asarray(stub_res["face_mask"], dtype=bool),
+            min_observed_views=cfg["min_observed_views"],
+            closed_patch_min_vertices=cfg["closed_patch_min_vertices"],
+            closed_patch_max_area_frac=cfg["closed_patch_max_area_frac"],
+            closed_patch_min_dev_mm=cfg["closed_patch_min_dev_mm"],
+            closed_patch_rms_mult=cfg["closed_patch_rms_mult"],
+            closed_patch_min_rms_mm=cfg["closed_patch_min_rms_mm"],
+            smoothness_radius_mm=cfg["smoothness_radius_mm"],
+            stub_min_height_mm=cfg["stub_min_height_mm"],
+            large_span_mm=cfg["large_span_mm"],
+            max_hole_perimeter_mm=float(cfg["max_hole_perimeter_mm"]),
+            annulus_cache=annulus_cache,
+        )
     stub_face_mask = np.asarray(stub_res["face_mask"], dtype=bool)
-    closed_res = dd.detect_closed_patches(
-        Vmm, F,
-        vertex_normals=normals_in,
-        vertex_fold_deg=fold_in,
-        n_views=n_views,
-        stub_face_mask=stub_face_mask,
-        min_observed_views=cfg["min_observed_views"],
-        closed_patch_min_vertices=cfg["closed_patch_min_vertices"],
-        closed_patch_max_area_frac=cfg["closed_patch_max_area_frac"],
-        closed_patch_min_dev_mm=cfg["closed_patch_min_dev_mm"],
-        closed_patch_rms_mult=cfg["closed_patch_rms_mult"],
-        closed_patch_min_rms_mm=cfg["closed_patch_min_rms_mm"],
-        smoothness_radius_mm=cfg["smoothness_radius_mm"],
-        stub_min_height_mm=cfg["stub_min_height_mm"],
-        large_span_mm=cfg["large_span_mm"],
-        max_hole_perimeter_mm=float(cfg["max_hole_perimeter_mm"]),
-        annulus_cache=annulus_cache,
-    )
     closed_face_mask = np.asarray(closed_res["face_mask"], dtype=bool)
     removed_mask = stub_face_mask | closed_face_mask
     # Never carve an unfillable outline gash: drop any removed connected component

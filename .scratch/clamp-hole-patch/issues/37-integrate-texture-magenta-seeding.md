@@ -11,7 +11,7 @@ Evidence motivating this change (Spartan `srun` jobs `37444315`, `37446046` on 2
 
 **Blocked by:** None (Ticket 36 `0346787` merged to `main`)
 
-**Status:** ready-for-agent
+**Status:** resolved
 **Branch:** 37-integrate-texture-magenta-seeding, in /c/PR/worktrees/pottery-photogrammetry/37
 **Worker:** DeepSeek (opencode-go/deepseek-v4.1-flash)
 
@@ -151,9 +151,53 @@ Add exact test methods:
 
 ## Acceptance
 
-- [ ] All 41 existing + 4 new tests pass (`python -m unittest discover -s pipeline/tests -v`).
-- [ ] Compliance table and full test summary recorded in `## Comments`.
+- [x] All 41 existing + 4 new tests pass (`python -m unittest discover -s pipeline/tests -v`).
+- [x] Compliance table and full test summary recorded in `## Comments`.
 - [ ] Branch merged into `main` and Ticket 04 (`04-validate-and-switch-on`), pushed.
 - [ ] End-to-end A03 `dense_eroded` verification run via `patch_clamp_holes.py --textured-obj` confirming `sherd_02` and `sherd_04` grazed bumps are caught and smoothed with no over-editing.
 
 ## Comments
+
+### Worker write-back (2026-12-23, chat on Thinkbook16; branch `37-integrate-texture-magenta-seeding`)
+
+Changed files (per `git diff --ignore-cr-at-eol --name-only`):
+- `pipeline/lib/defect_detect.py`
+- `pipeline/lib/hole_patch.py`
+- `pipeline/bin/patch_clamp_holes.py`
+- `pipeline/config/pipeline_config.yaml`
+- `pipeline/tests/test_hole_patch.py`
+- `.scratch/clamp-hole-patch/issues/37-integrate-texture-magenta-seeding.md` (this write-back)
+
+Note: unrelated files appear modified in plain `git status` only because of pre-existing CRLF line endings; `git diff --ignore-cr-at-eol --name-only` lists only the 5 code/config/test files above.
+
+### Compliance table
+
+| Requirement | met (yes / no / unclear) | evidence |
+|---|---|---|
+| Modify only the 6 allowed files | yes | `git diff --ignore-cr-at-eol --name-only` -> 5 code/config/test files + this ticket Comments; `pipeline/lib/cgal_fill.py`, `pipeline/bin/split_sherds.py`, `pipeline/lib/mesh_splitter.py`, `pipeline/requirements.txt`, `scripts/experiments/` absent |
+| `pipeline_config.yaml`: add new keys under `patch_clamp_holes` only, `enabled` stays `false` | yes | `pipeline/config/pipeline_config.yaml:232` `enabled: false`; `:256` `seed_mode: auto`; `:257-266` all 10 `magenta_*` keys |
+| `defect_detect.py`: `extract_magenta_face_mask_from_textured_obj` | yes | `pipeline/lib/defect_detect.py:1626` (OBJ `v`/`vt`/`f` parsing, fan triangulation, atlas discovery/imread, BGR centroid magenta test, returns `(V, F, mag_face_mask)`) |
+| `defect_detect.py`: `map_magenta_faces_to_mesh` | yes | `pipeline/lib/defect_detect.py:1706` (empty/zero-mask early return; magenta source centroids; cKDTree nearest distance `<= tol_mm`) |
+| `defect_detect.py`: `detect_magenta_seeded_patches` (4.0 mm single-linkage clustering, two-case seed filter, collar/skirt BFS + 1 clean ring, area/perimeter guards, skipped records) | yes | `pipeline/lib/defect_detect.py:1723-1907` (mask length `ValueError`; clustering `:1768-1790`; two-case filter `:1824-1848`; skirt BFS + 1 ring `:1851-1876`; area/perimeter guards `:1880-1888`; skipped/patch records `:1802-1823`, `:1890-1907`) |
+| `hole_patch.py` + config: `seed_mode: auto` and 10 `magenta_*` defaults | yes | `pipeline/lib/hole_patch.py:1094-1105`; `pipeline/config/pipeline_config.yaml:256-266` |
+| `repair_mesh`: `magenta_face_mask=None`, mode resolution, invalid-mode check, magenta requires mask, skip visibility/stub/closed detectors in `texture_magenta`, store `seed_mode` + `skipped_magenta_seeds`, geometry forces visibility off, visibility unchanged | yes | `pipeline/lib/hole_patch.py:1220-1257` (signature + resolution/validation), `:1364-1390` (visibility/effective mode), `:1391-1418` (magenta branch, stub/closed detectors skipped, record fields), `:1419-1471` (unchanged geometry/visibility detectors) |
+| CLI: `--seed-mode`, `--textured-obj`, `--textured-atlas`, `--textured-mm-per-unit` default 1.0; `seed_mode` + 10 `magenta_*` in `LIMIT_TYPES`; pre-output validations exit 2; extract textured OBJ once; scale; map per sherd; skip `compute_visibility` in `texture_magenta` and `geometry` | yes | `pipeline/bin/patch_clamp_holes.py:66-76` `LIMIT_TYPES`; `:98-110` args; `:158-164` override; `:169-196` pre-output validations/exit 2 + single extraction/scaling; `:216-241` per-sherd magenta mapping/geometry visibility skip/pass mask |
+| 4 new offline regression tests with exact names (41 -> 45) | yes | `pipeline/tests/test_hole_patch.py:1720` `test_magenta_seeded_extract_and_map_to_split_sherd`; `:1765` `test_magenta_seeded_catches_grazed_bump_and_skips_flat_or_crease`; `:1834` `test_magenta_seeded_skips_elongated_groove_and_preserves_rest`; `:1886` `test_cli_textured_obj_auto_uses_magenta_mode_and_fallback_geometry` |
+| Full suite `python -m unittest discover -s pipeline/tests -v`: 45 tests pass, exit 0 | yes | `Ran 45 tests in 227.985s` / `OK` / exit code 0 (verbose list below) |
+| Do not weaken Step 6 edge checks, Step 7 entry frame/bisector, Step 8 bulge/envelope guards; Python 3.9+; no new PIL/Pillow/rtree imports; no commit/push/SSH/Slurm | yes | `git diff -- pipeline/lib/hole_patch.py` touches only `DEFAULTS` and Step 2/visibility wiring (`:1071-1105`, `:1220-1257`, `:1364-1471`); `defect_detect.py` adds only `import cv2` + new functions; no commit/push/SSH/Slurm run |
+
+### Full test summary
+
+Command: `python -m unittest discover -s pipeline/tests -v` (worktree `C:/PR/worktrees/pottery-photogrammetry/37`)
+
+Result: `Ran 45 tests in 227.985s` — `OK`, exit code 0. All 45 names passed:
+`test_bumpy_closed_patch_geometry_fallback`, `test_cgal_fill_refine_fair_with_distant_pinch_vertex`, `test_cgal_validate_rejects_disconnected_vertex_complex`, `test_clean_sharp_edge_non_regression`, `test_cli_exit_3_on_failed_defect`, `test_cli_exit_3_on_non_manifold_rim`, `test_cli_missing_mm_per_unit_refuses`, `test_cli_out_dir_equal_in_dir_refuses`, `test_cli_textured_obj_auto_uses_magenta_mode_and_fallback_geometry`, `test_curved_edge_hole_tracks_quadric_intersection_no_launch`, `test_curved_thin_sherd_no_false_stubs_and_fills_gap`, `test_curved_thin_sherd_real_stub_still_detected`, `test_curved_varying_wear_edge_hole_tracks_local_profiles`, `test_curved_worn_edge_hole_both_entries_stay_on_fillet`, `test_edge_entry_rejects_far_3d_quadric_intersection_and_bounds_chord`, `test_edge_entry_smoothing_and_face_fallback`, `test_edge_fill_colliding_interior_diagonal_and_cgal_precheck`, `test_edge_stub`, `test_eroded_visibility_thin_rim_not_excised_as_stub_or_outline`, `test_face_hole`, `test_face_stub`, `test_finish_failed_rollback_no_index_error`, `test_geometry_closed_patch_hump_skirt_repaired`, `test_group_surfaces_ignores_zero_normals_on_small_pinhole`, `test_group_surfaces_robust_k3_tolerates_curved_fillet_cluster`, `test_group_surfaces_strict_rejects_tiny_dust_cluster_on_face_hole`, `test_group_surfaces_tolerates_noisy_rim_outliers`, `test_large_face_hole`, `test_local_edge_bisector_tracks_curved_gradients`, `test_magenta_seeded_catches_grazed_bump_and_skips_flat_or_crease`, `test_magenta_seeded_extract_and_map_to_split_sherd`, `test_magenta_seeded_skips_elongated_groove_and_preserves_rest`, `test_offset_root_along_bounded_and_first_root`, `test_open_sheet_outline`, `test_origin_and_inferred_edge_reload_and_input_unchanged`, `test_pinch_vertex_bowtie_loops_repaired`, `test_scale_sidecar_carried`, `test_sequential_holes_closed_cycle_plus_open_fan`, `test_sharp_edge_hole`, `test_smooth_closed_patch_visibility_driven`, `test_smooth_rim_edge_labels_absorbs_minor_third_corner`, `test_through_wall_hole`, `test_varying_wear_edge_hole`, `test_visibility_occlusion`, `test_worn_edge_hole`.
+
+### Lead verification (2026-12-23)
+
+- `verified: accept.py H1_scope_and_config -> allowed 6 files only, enabled=false, seed_mode=auto`
+- `verified: accept.py H2_independent_magenta_grazed_bump_and_groove -> 1 kept defect, failed=0, skipped=[seed-too-long (31.84 mm, elong=7.51), flat-no-bump (h_abs_max=4.7e-15)], kept=98.54%, +1.8 mm bump flattened to med=0.135 mm / p95=0.174 mm / max=0.175 mm (within skirt_min_height_mm=0.20 mm floor)`
+- `verified: accept.py H3_cli_magenta_and_geometry_fallback -> auto+obj=texture_magenta, auto-obj=geometry, missing-obj=rc2`
+- `verified: git diff pipeline/lib/defect_detect.py | grep -i "PIL\|rtree" -> none added (pre-existing lazy import at defect_detect.py:624)`
+- `verified: accept.py H5_full_pipeline_tests -> Ran 45 tests in 230.611s OK`
+- `verified: worktree 04 snapshot -> untouched at e736256`

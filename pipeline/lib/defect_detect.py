@@ -13,6 +13,7 @@ import struct
 from collections import defaultdict, deque
 from pathlib import Path
 
+import cv2
 import numpy as np
 from scipy.spatial import cKDTree
 
@@ -1615,4 +1616,292 @@ def detect_closed_patches(
     for rec in accepted:
         result["face_mask"][rec["face_indices"]] = True
         result["vertices_mask"][np.fromiter(rec["vertices"], dtype=np.int64)] = True
+    return result
+
+# --------------------------------------------------------------------------------------
+# Magenta-seeded (OpenMVS TextureMesh) clamp-hole detection
+# --------------------------------------------------------------------------------------
+
+
+def extract_magenta_face_mask_from_textured_obj(
+    obj_path, atlas_path=None, b_min=180, r_min=180, g_max=80
+):
+    """Extract the magenta (unseen) triangle mask from an OpenMVS textured OBJ."""
+    V = []
+    VT = []
+    F = []
+    FT = []
+    with open(obj_path, "r", encoding="utf-8", errors="ignore") as fh:
+        for raw in fh:
+            line = raw.strip()
+            if not line or line.startswith("#"):
+                continue
+            parts = line.split()
+            tag = parts[0]
+            if tag == "v" and len(parts) >= 4:
+                V.append((float(parts[1]), float(parts[2]), float(parts[3])))
+            elif tag == "vt" and len(parts) >= 3:
+                VT.append((float(parts[1]), float(parts[2])))
+            elif tag == "f" and len(parts) >= 4:
+                nv_now = len(V)
+                nt_now = len(VT)
+                corners = []
+                for tok in parts[1:]:
+                    seg = tok.split("/")
+                    vi = int(seg[0]) if seg[0] else 0
+                    vti = int(seg[1]) if len(seg) > 1 and seg[1] else 0
+                    if vi > 0:
+                        v_idx = vi - 1
+                    elif vi < 0:
+                        v_idx = nv_now + vi
+                    else:
+                        v_idx = -1
+                    if vti > 0:
+                        vt_idx = vti - 1
+                    elif vti < 0:
+                        vt_idx = nt_now + vti
+                    else:
+                        vt_idx = -1
+                    corners.append((v_idx, vt_idx))
+                for k in range(1, len(corners) - 1):
+                    tri = (corners[0], corners[k], corners[k + 1])
+                    F.append([int(tri[0][0]), int(tri[1][0]), int(tri[2][0])])
+                    FT.append([int(tri[0][1]), int(tri[1][1]), int(tri[2][1])])
+    V_arr = np.asarray(V, dtype=np.float64).reshape((-1, 3))
+    F_arr = np.asarray(F, dtype=np.int64).reshape((-1, 3))
+    if atlas_path is None:
+        parent = Path(obj_path).parent
+        candidates = sorted(parent.glob("*map_Kd*.jpg")) + sorted(parent.glob("*map_Kd*.png"))
+        if not candidates:
+            candidates = sorted(parent.glob("*.jpg")) + sorted(parent.glob("*.png"))
+        if not candidates:
+            raise FileNotFoundError("no texture atlas found near %s" % obj_path)
+        atlas_path = candidates[0]
+    img = cv2.imread(str(atlas_path), cv2.IMREAD_COLOR)
+    if img is None:
+        raise RuntimeError("cannot read atlas image: %s" % atlas_path)
+    H, W = img.shape[:2]
+    mag = np.zeros(len(F_arr), dtype=bool)
+    if len(F_arr) == 0:
+        return V_arr, F_arr, mag
+    FT_arr = np.asarray(FT, dtype=np.int64)
+    valid = (FT_arr >= 0).all(axis=1) & (FT_arr < len(VT)).all(axis=1)
+    if not np.any(valid):
+        return V_arr, F_arr, mag
+    UV = np.asarray(VT, dtype=np.float64)
+    tri_uv = UV[FT_arr[valid]]
+    cu = tri_uv[:, :, 0].mean(axis=1)
+    cv = tri_uv[:, :, 1].mean(axis=1)
+    xs = np.clip(np.round(cu * (W - 1)).astype(np.int64), 0, W - 1)
+    ys = np.clip(np.round((1.0 - cv) * (H - 1)).astype(np.int64), 0, H - 1)
+    px = img[ys, xs]
+    B = px[:, 0].astype(np.float64)
+    G = px[:, 1].astype(np.float64)
+    R = px[:, 2].astype(np.float64)
+    flags = (B > float(b_min)) & (R > float(r_min)) & (G < float(g_max))
+    mag[np.nonzero(valid)[0]] = flags
+    return V_arr, F_arr, mag
+
+
+def map_magenta_faces_to_mesh(V_target, F_target, V_src, F_src, src_mag_mask, tol_mm=0.5):
+    """Map source magenta faces onto target-mesh faces by centroid distance."""
+    V_target = np.asarray(V_target, dtype=np.float64).reshape((-1, 3))
+    F_target = np.asarray(F_target, dtype=np.int64).reshape((-1, 3))
+    V_src = np.asarray(V_src, dtype=np.float64).reshape((-1, 3))
+    F_src = np.asarray(F_src, dtype=np.int64).reshape((-1, 3))
+    src_mask = np.asarray(src_mag_mask, dtype=bool).reshape(-1)
+    out = np.zeros(len(F_target), dtype=bool)
+    if len(F_target) == 0 or len(F_src) == 0 or not np.any(src_mask):
+        return out
+    src_c = V_src[F_src[src_mask]].mean(axis=1)
+    tgt_c = V_target[F_target].mean(axis=1)
+    tree = cKDTree(src_c)
+    d, _ = tree.query(tgt_c, k=1)
+    return d <= float(tol_mm)
+
+
+def detect_magenta_seeded_patches(
+    V,
+    F,
+    magenta_face_mask,
+    *,
+    vertex_normals=None,
+    vertex_fold_deg=None,
+    cluster_radius_mm=4.0,
+    min_seed_faces=2,
+    min_seed_faces_no_ref=8,
+    min_seed_span_mm=5.0,
+    max_seed_span_mm=25.0,
+    max_seed_elong=2.8,
+    min_bump_height_mm=0.35,
+    skirt_max_dist_mm=3.5,
+    skirt_min_height_mm=0.20,
+    skirt_max_fold_deg=35.0,
+    max_area_frac=0.15,
+    max_hole_perimeter_mm=150.0,
+    large_span_mm=8.0,
+):
+    """Detect clamp bumps seeded by magenta (unseen) TextureMesh triangles."""
+    V = np.asarray(V, dtype=np.float64).reshape((-1, 3))
+    F = np.asarray(F, dtype=np.int64).reshape((-1, 3))
+    nv, nf = len(V), len(F)
+    mask = np.asarray(magenta_face_mask, dtype=bool).reshape(-1)
+    if len(mask) != nf:
+        raise ValueError("magenta_face_mask length must equal len(F)")
+    result = {
+        "face_mask": np.zeros(nf, dtype=bool),
+        "vertices_mask": np.zeros(nv, dtype=bool),
+        "patches": [],
+        "skipped": [],
+        "mode": "texture_magenta",
+    }
+    if nf == 0 or nv == 0:
+        return result
+    normals = (
+        np.asarray(vertex_normals, dtype=np.float64)
+        if vertex_normals is not None else compute_vertex_normals(V, F)
+    )
+    fold = (
+        compute_vertex_fold_deg(V, F)
+        if vertex_fold_deg is None else np.asarray(vertex_fold_deg, dtype=np.float64)
+    )
+    adj = vertex_adjacency_arrays(V, F)
+    areas = face_areas(V, F)
+    total_area = float(areas.sum()) if len(areas) else 0.0
+    tree = cKDTree(V)
+    mag_faces = np.nonzero(mask)[0]
+    if len(mag_faces) == 0:
+        return result
+    centroids = V[F[mag_faces]].mean(axis=1)
+    ctree = cKDTree(centroids)
+    nbrs = ctree.query_ball_tree(ctree, r=float(cluster_radius_mm))
+    seen = np.zeros(len(mag_faces), dtype=bool)
+    clusters = []
+    for start in range(len(mag_faces)):
+        if seen[start]:
+            continue
+        q = deque([start])
+        seen[start] = True
+        comp = []
+        while q:
+            i = q.popleft()
+            comp.append(i)
+            for j in nbrs[i]:
+                j = int(j)
+                if not seen[j]:
+                    seen[j] = True
+                    q.append(j)
+        clusters.append(comp)
+    clusters.sort(key=len, reverse=True)
+    accepted = []
+    for comp in clusters:
+        if len(comp) < int(min_seed_faces):
+            continue
+        cl_faces = mag_faces[np.asarray(comp, dtype=np.int64)]
+        seed_v_set = set(int(v) for v in F[cl_faces].ravel())
+        seed_arr = np.asarray(sorted(seed_v_set), dtype=np.int64)
+        pts_seed = V[seed_arr]
+        span_seed = float(np.linalg.norm(pts_seed.max(axis=0) - pts_seed.min(axis=0)))
+        if len(pts_seed) >= 3:
+            P = pts_seed - pts_seed.mean(axis=0)
+            ev = np.sort(np.linalg.eigvalsh((P.T @ P) / max(len(P), 1)))
+            elong = math.sqrt(max(float(ev[-1]), 1e-12) / max(float(ev[-2]), 1e-12))
+        else:
+            elong = 1.0
+        ref = _reference_frame_for_region(
+            V, normals, tree, seed_v_set, normals, adj=adj, fold=fold
+        )
+        if ref is not None:
+            h_ref = _height_above_reference(V, ref)
+            h_abs_max = float(np.max(np.abs(h_ref[seed_arr]))) if len(seed_arr) else 0.0
+        else:
+            h_ref = None
+            h_abs_max = float("nan")
+        seed_center = pts_seed.mean(axis=0)
+        skipped_rec = {
+            "reason": None,
+            "seed_faces": int(len(cl_faces)),
+            "span_seed_mm": float(span_seed),
+            "elong": float(elong),
+            "h_abs_max_mm": float(h_abs_max) if np.isfinite(h_abs_max) else None,
+            "has_ref": bool(ref is not None),
+            "center_mm": [float(x) for x in seed_center],
+        }
+        reason = None
+        if span_seed > float(max_seed_span_mm):
+            reason = "seed-too-long"
+        elif elong > float(max_seed_elong):
+            reason = "elongated"
+        elif ref is not None:
+            if (not np.isfinite(h_abs_max)) or h_abs_max < float(min_bump_height_mm):
+                reason = "flat-no-bump"
+        else:
+            if len(cl_faces) < int(min_seed_faces_no_ref):
+                reason = "no-ref-small"
+            elif span_seed < float(min_seed_span_mm):
+                reason = "seed-too-small"
+        if reason is not None:
+            skipped_rec["reason"] = reason
+            result["skipped"].append(skipped_rec)
+            continue
+        expanded_v = set(seed_v_set)
+        if h_ref is not None:
+            seed_tree = cKDTree(pts_seed)
+            d_seed, _ = seed_tree.query(V, k=1)
+            ok = (
+                (fold <= float(skirt_max_fold_deg))
+                & (np.abs(h_ref) >= float(skirt_min_height_mm))
+                & (d_seed <= float(skirt_max_dist_mm))
+            )
+            q = deque(sorted(seed_v_set))
+            while q:
+                v = q.popleft()
+                for w in adj[v]:
+                    w = int(w)
+                    if w in expanded_v:
+                        continue
+                    if ok[w]:
+                        expanded_v.add(w)
+                        q.append(w)
+        for v in list(expanded_v):
+            expanded_v.update(int(w) for w in adj[v])
+        face_idx = _region_face_positions(F, expanded_v)
+        if not face_idx:
+            continue
+        area = float(areas[face_idx].sum())
+        area_frac = area / total_area if total_area > 0 else 1.0
+        if area_frac > float(max_area_frac):
+            skipped_rec["reason"] = "area-too-large"
+            result["skipped"].append(skipped_rec)
+            continue
+        if _region_boundary_perimeter(V, F, face_idx) > float(max_hole_perimeter_mm):
+            skipped_rec["reason"] = "perimeter-too-long"
+            result["skipped"].append(skipped_rec)
+            continue
+        arr = np.asarray(sorted(expanded_v), dtype=np.int64)
+        center = V[arr].mean(axis=0)
+        ext = float(np.max(np.linalg.norm(V[arr] - center, axis=1))) if len(arr) else 0.0
+        rec = {
+            "id": len(accepted),
+            "seed": "texture_magenta",
+            "vertices": expanded_v,
+            "face_indices": face_idx,
+            "n_vertices_removed": int(len(expanded_v)),
+            "n_faces_removed": int(len(face_idx)),
+            "removed_area_mm2": float(area),
+            "center_mm": [float(x) for x in center],
+            "worst_deviation_mm": float(h_abs_max) if np.isfinite(h_abs_max) else 0.0,
+            "protrusion_extent_mm": float(ext),
+            "large": bool(ext > float(large_span_mm)),
+            "area_frac": float(area_frac),
+            "span_seed_mm": float(span_seed),
+            "elong": float(elong),
+            "h_abs_max_mm": float(h_abs_max) if np.isfinite(h_abs_max) else None,
+        }
+        accepted.append(rec)
+        result["face_mask"][face_idx] = True
+        result["vertices_mask"][arr] = True
+    result["patches"] = accepted
+    for k, rec in enumerate(accepted):
+        rec["id"] = k
     return result
