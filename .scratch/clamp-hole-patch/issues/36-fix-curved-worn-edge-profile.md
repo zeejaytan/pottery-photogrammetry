@@ -13,7 +13,7 @@ Keep `patch_clamp_holes.enabled: false` and all 38 existing tests passing (41 to
 
 **Blocked by:** None (Ticket 35 `08a9f29` merged to `main` at `0e267c9`)
 
-**Status:** ready-for-agent
+**Status:** resolved
 **Branch:** 36-fix-curved-worn-edge-profile, in /c/PR/worktrees/pottery-photogrammetry/36
 **Worker:** DeepSeek (opencode-go/deepseek-v4.1-flash)
 
@@ -99,9 +99,58 @@ Keep all 38 existing tests passing (41 total) and add:
 
 ## Acceptance
 
-- [ ] All 38 existing + 3 new tests pass (`python -m unittest discover -s pipeline/tests -v`).
-- [ ] Compliance table and targeted/full test summary recorded in `## Comments`.
+- [x] All 38 existing + 3 new tests pass (`python -m unittest discover -s pipeline/tests -v`).
+- [x] Compliance table and targeted/full test summary recorded in `## Comments`.
 - [ ] Branch merged into `main` and Ticket 04 (`04-validate-and-switch-on`), pushed.
 - [ ] Ticket 04 Spartan validation (`patch-val-a03-v8`) re-run against the fixed code.
 
 ## Comments
+
+### 2026-12-22 worker write-back (Ticket 36)
+
+Changed files inside worktree `C:\PR\worktrees\pottery-photogrammetry\36`:
+- `pipeline/lib/hole_patch.py`
+- `pipeline/tests/test_hole_patch.py`
+- `.scratch/clamp-hole-patch/issues/36-fix-curved-worn-edge-profile.md` (this `## Comments` append only)
+
+| Requirement | Met | Evidence |
+|---|---|---|
+| Modify only the 3 allowed files | yes | `git status --short` lists only `M pipeline/lib/hole_patch.py` and `M pipeline/tests/test_hole_patch.py`; this append is the ticket file change |
+| `pipeline_config.yaml` `patch_clamp_holes.enabled` remains `false` | yes | `pipeline/config/pipeline_config.yaml:232` (`enabled: false`), file unmodified |
+| Other protected files unmodified; no commit/push/SSH/Slurm | yes | `defect_detect.py`, `cgal_fill.py`, `split_sherds.py`, `mesh_splitter.py`, `requirements.txt`, `scripts/experiments/` absent from `git status`; no commit/push/SSH/Slurm commands run |
+| Step 6 `edge-does-not-continue` and Step 8 bulge/envelope guards intact | yes | Guard code around `hole_patch.py:1848-1850` and Step 8 calls unchanged; existing guard regression tests pass |
+| Python 3.9+ syntax; no new `PIL`/`Pillow`/`rtree` imports | yes | No import changes in either file; additions use `math`, `numpy`, `scipy`, `trimesh` already imported |
+| Add module-level `_local_edge_bisector(a_surf, b_surf, p, fallback=None)` | yes | `pipeline/lib/hole_patch.py:613` returns `-(s/ns)` from normalized `surface_gradient` sum; near-zero gradient/sum (`<1e-12`) returns fallback or normalized `-(n_a+n_b)` |
+| Store `corner_point2` / `corner_tangent2` in `chord_infos` | yes | `pipeline/lib/hole_patch.py:1951` (with `corner_point1`/`corner_tangent1` at 1949-1950) |
+| `_profile_near(entry_vertex, fit, corner_pt, corner_tan)` resolves own `q_e` and `t_e` | yes | `pipeline/lib/hole_patch.py:2069-2097`: corner point/tangent, quadric intersection/cross-gradient fallback, line_anchor/line_dir fallback, oriented along `ch["points"][-1]-ch["points"][0]` |
+| Local entry bisector for filtering, root offsets, `q_s` | yes | `pipeline/lib/hole_patch.py:2098-2123` uses `bis_e`, `n_sum_e=-bis_e`, `_offset_root_along(..., bis_e)`, `q_s=p-d*bis_e` |
+| Lateral `s` from that entry's own `(q_e, t_e)` line | yes | `pipeline/lib/hole_patch.py:2120-2123` computes `w=q_s-q_e`, `w_perp=w-dot(w,t_e)*t_e`, `s=||w_perp||` |
+| Endpoint fallback depth `d0_ent` and 3-tuple return | yes | `pipeline/lib/hole_patch.py:2127-2131`: `d0_ent = clip(min(vals0), 0, 3)` or `0.0`; returns `(_build_profile(prof_samples), len(prof_samples), d0_ent)` |
+| Call `_profile_near` with entry-1 and entry-2 corner frames | yes | `pipeline/lib/hole_patch.py:2132-2139` passes `corner_point1`/`corner_tangent1` and `corner_point2`/`corner_tangent2` |
+| Empty-profile handling | yes | `pipeline/lib/hole_patch.py:2140-2146`: copy non-empty profile when the other is empty; both empty use `max(0.0, d0*(1-s/2))` lambdas |
+| Step 7 vertex shift uses local `bis_cur` | yes | `pipeline/lib/hole_patch.py:2163-2170` computes `bis_cur`, uses it for `da_cur`/`db_cur`, and sets `Vd[vid] = pcur + delta_depth * bis_cur` |
+| Add test `test_local_edge_bisector_tracks_curved_gradients` | yes | `pipeline/tests/test_hole_patch.py:1570` |
+| Add test `test_curved_worn_edge_hole_both_entries_stay_on_fillet` | yes | `pipeline/tests/test_hole_patch.py:1639` |
+| Add test `test_curved_varying_wear_edge_hole_tracks_local_profiles` | yes | `pipeline/tests/test_hole_patch.py:1663` |
+| 38 existing + 3 new = 41 tests pass, exit 0 | yes | See test summary below |
+
+### Test summary
+
+- Targeted new tests: `python -m unittest pipeline.tests.test_hole_patch.HolePatchTests.test_local_edge_bisector_tracks_curved_gradients pipeline.tests.test_hole_patch.HolePatchTests.test_curved_worn_edge_hole_both_entries_stay_on_fillet pipeline.tests.test_hole_patch.HolePatchTests.test_curved_varying_wear_edge_hole_tracks_local_profiles -v` -> `Ran 3 tests in 30.915s`, `OK`, exit code `0`.
+- Targeted existing edge tests before new tests: worn / varying-wear / curved quadric edge tests -> `Ran 3 tests in 68.814s`, `OK`, exit code `0`.
+- Full suite: `python -m unittest discover -s pipeline/tests -v` -> `Ran 41 tests in 218.953s`, `OK`, exit code `0`, all 41 `test_*` names listed as `ok`.
+
+### Edge cases observed
+
+- New curved-worn shell fixture uses `R=45 mm`, `thickness=12 mm`, `step=1.25`, `hole_radius=8.0`; loop span `15.04 mm` and estimated entry-tangent lateral drift `2.48 mm > 2.0 mm`.
+- Varying-wear fixture needed fixed cross-section point counts per theta section (outer/top/inner counts independent of local `rfun(theta)`) so the extruded mesh stayed topologically uniform while the fillet radius changed smoothly across `0.5..2.0 mm`.
+- Empty-profile fallback branches (`n_A == 0`, `n_B == 0`) were implemented as specified; they were not specifically forced by the new passing tests.
+
+### Lead verification (2026-12-22)
+
+- `verified: accept.py H1_scope_and_config -> allowed=['.scratch/clamp-hole-patch/issues/36-fix-curved-worn-edge-profile.md', 'pipeline/lib/hole_patch.py', 'pipeline/tests/test_hole_patch.py'], enabled=false`
+- `verified: accept.py H2_local_edge_bisector -> flat err=0.00e+00, curved rotation=19.75 deg`
+- `verified: accept.py H3_independent_curved_worn_edge -> n_new=15 p95_out=-0.0011 mm max_dist=0.0057 mm`
+- `verified: accept.py H4_py39_and_no_forbidden_imports -> py39 AST clean, no PIL/rtree imports`
+- `verified: accept.py H5_full_pipeline_tests -> Ran 41 tests in 214.826s OK`
+- `verified: worktree 04 snapshot -> untouched at 1897bc7`
