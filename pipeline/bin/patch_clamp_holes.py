@@ -63,6 +63,17 @@ LIMIT_TYPES = {
     "closed_patch_rms_mult": float,
     "closed_patch_min_rms_mm": float,
     "smoothness_radius_mm": float,
+    "seed_mode": str,
+    "magenta_cluster_radius_mm": float,
+    "magenta_min_seed_faces": int,
+    "magenta_min_seed_faces_no_ref": int,
+    "magenta_min_seed_span_mm": float,
+    "magenta_max_seed_span_mm": float,
+    "magenta_max_seed_elong": float,
+    "magenta_min_bump_height_mm": float,
+    "magenta_skirt_max_dist_mm": float,
+    "magenta_skirt_min_height_mm": float,
+    "magenta_skirt_max_fold_deg": float,
 }
 
 
@@ -84,7 +95,18 @@ def parse_args(argv=None):
     ap.add_argument("--masks-dir", default=None, help="Surface mask directory (masks_measure/openmvs).")
     ap.add_argument("--colmap-mm-per-unit", type=float, default=None,
                     help="Millimetres per COLMAP model unit (explicit frame conversion).")
+    ap.add_argument("--seed-mode", dest="seed_mode", type=str,
+                    choices=["auto", "texture_magenta", "visibility", "geometry"],
+                    default=None, help="Override config seed_mode.")
+    ap.add_argument("--textured-obj", default=None,
+                    help="OpenMVS TextureMesh OBJ with magenta unseen triangles.")
+    ap.add_argument("--textured-atlas", default=None,
+                    help="Texture atlas image for --textured-obj (auto-discovered if omitted).")
+    ap.add_argument("--textured-mm-per-unit", type=float, default=1.0,
+                    help="Millimetres per textured-OBJ coordinate unit (default 1.0).")
     for key, typ in LIMIT_TYPES.items():
+        if key == "seed_mode":
+            continue
         arg = "--" + key.replace("_", "-")
         ap.add_argument(arg, dest="limit_" + key, type=typ, default=None,
                         help="Override config limit %s." % key)
@@ -133,13 +155,47 @@ def main(argv=None):
         print("ERROR: cannot read config %s: %s" % (args.config, exc), file=sys.stderr)
         return 2
     for key in LIMIT_TYPES:
-        val = getattr(args, "limit_" + key, None)
+        if key == "seed_mode":
+            val = getattr(args, "seed_mode", None)
+        else:
+            val = getattr(args, "limit_" + key, None)
         if val is not None:
             cfg[key] = val
     # Fill defaults for any missing keys.
     for key, val in hp.DEFAULTS.items():
         if key not in cfg or cfg[key] is None:
             cfg[key] = val
+
+    # Pre-output validation of textured inputs and seed mode.
+    if args.textured_obj is not None and not Path(args.textured_obj).is_file():
+        print("ERROR: --textured-obj is not an existing file: %s" % args.textured_obj, file=sys.stderr)
+        return 2
+    if args.textured_atlas is not None and not Path(args.textured_atlas).is_file():
+        print("ERROR: --textured-atlas is not an existing file: %s" % args.textured_atlas, file=sys.stderr)
+        return 2
+    if (args.textured_mm_per_unit is None
+            or not math.isfinite(float(args.textured_mm_per_unit))
+            or float(args.textured_mm_per_unit) <= 0):
+        print("ERROR: --textured-mm-per-unit must be finite and positive", file=sys.stderr)
+        return 2
+    req_mode = str(cfg.get("seed_mode", "auto")).strip().lower()
+    if req_mode == "texture_magenta" and args.textured_obj is None:
+        print("ERROR: --seed-mode texture_magenta requires --textured-obj", file=sys.stderr)
+        return 2
+
+    V_src = None
+    F_src = None
+    src_mag_mask = None
+    V_src_mm = None
+    if args.textured_obj is not None:
+        try:
+            V_src, F_src, src_mag_mask = dd.extract_magenta_face_mask_from_textured_obj(
+                args.textured_obj, atlas_path=args.textured_atlas
+            )
+        except Exception as exc:
+            print("ERROR: cannot read textured OBJ %s: %s" % (args.textured_obj, exc), file=sys.stderr)
+            return 2
+        V_src_mm = V_src * float(args.textured_mm_per_unit)
 
     out_dir.mkdir(parents=True, exist_ok=True)
     in_pls = sorted(in_dir.glob(args.glob))
@@ -156,25 +212,38 @@ def main(argv=None):
             return 1
         existing_n_views = vattrs.get("n_views") if "n_views" in vattrs else None
         sidecar_mm = _sidecar_mm_per_unit(in_ply)
+        mag_mask = None
+        use_magenta = (
+            req_mode == "texture_magenta"
+            or (req_mode == "auto" and src_mag_mask is not None)
+        )
         vis = None
-        try:
-            if existing_n_views is not None:
-                vis = dd.compute_visibility(V=V, F=F, existing_n_views=existing_n_views)
-            elif args.colmap_sparse and args.masks_dir:
-                vis = dd.compute_visibility(
-                    V=V, F=F,
-                    colmap_sparse=args.colmap_sparse,
-                    masks_dir=args.masks_dir,
-                    mm_per_unit=float(args.mm_per_unit),
-                    colmap_mm_per_unit=args.colmap_mm_per_unit,
-                    sidecar_mm_per_unit=sidecar_mm,
-                    visibility_max_incidence_deg=float(cfg["visibility_max_incidence_deg"]),
-                    visibility_max_views=int(cfg["visibility_max_views"]),
-                    min_observed_views=int(cfg["min_observed_views"]),
-                )
-        except Exception as exc:
-            print("ERROR: visibility failed for %s: %s" % (in_ply.name, exc), file=sys.stderr)
-            return 1
+        if use_magenta:
+            mag_mask = dd.map_magenta_faces_to_mesh(
+                V * float(args.mm_per_unit), F,
+                V_src_mm, F_src, src_mag_mask,
+            )
+        elif req_mode == "geometry":
+            vis = None
+        else:
+            try:
+                if existing_n_views is not None:
+                    vis = dd.compute_visibility(V=V, F=F, existing_n_views=existing_n_views)
+                elif args.colmap_sparse and args.masks_dir:
+                    vis = dd.compute_visibility(
+                        V=V, F=F,
+                        colmap_sparse=args.colmap_sparse,
+                        masks_dir=args.masks_dir,
+                        mm_per_unit=float(args.mm_per_unit),
+                        colmap_mm_per_unit=args.colmap_mm_per_unit,
+                        sidecar_mm_per_unit=sidecar_mm,
+                        visibility_max_incidence_deg=float(cfg["visibility_max_incidence_deg"]),
+                        visibility_max_views=int(cfg["visibility_max_views"]),
+                        min_observed_views=int(cfg["min_observed_views"]),
+                    )
+            except Exception as exc:
+                print("ERROR: visibility failed for %s: %s" % (in_ply.name, exc), file=sys.stderr)
+                return 1
         try:
             result = hp.repair_mesh(
                 V, F,
@@ -182,6 +251,7 @@ def main(argv=None):
                 cfg=cfg,
                 visibility_result=vis,
                 input_path=str(in_ply),
+                magenta_face_mask=mag_mask,
             )
         except Exception as exc:
             print("ERROR: repair failed for %s: %s" % (in_ply.name, exc), file=sys.stderr)
