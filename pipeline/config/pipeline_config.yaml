@@ -229,7 +229,7 @@ maskbuild:
     bbox_tolerance: 0.1             # 10% bbox shrinkage OK
     distance_tolerance: 0.05        # 5% distance error OK
 patch_clamp_holes:
-  enabled: false                  # clamp-hole / stub / closed-patch repair (ticket 03; off until ticket 04 signs off)
+  enabled: true                   # clamp-hole / stub / closed-patch repair (ticket 03; switched on 2026-12-23 after ticket 04 conservator sign-off)
   mm_per_unit: null               # millimetres per split-mesh coordinate unit; required when enabled
   group_spread_deg: 45.0          # normal group accepted when all members lie within this of mean
   surface_split_deg: 60.0         # two groups are separate surfaces if means differ by more than this
