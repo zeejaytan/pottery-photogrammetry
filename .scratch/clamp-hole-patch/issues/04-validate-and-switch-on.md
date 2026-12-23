@@ -9,8 +9,8 @@ contact sheet the conservator signs off.
 
 **Blocked by:** None (tickets 01, 03, 05 resolved)
 
-**Status:** in-progress
-**Working in:** chat on Thinkbook16 (2026-12-19)
+**Status:** resolved
+**Working in:** closed 2026-12-23 (conservator sign-off: `patch_clamp_holes.enabled: true`, `seed_mode: auto`)
 **Branch:** 04-validate-and-switch-on, in /c/PR/worktrees/pottery-photogrammetry/04
 **Worker:** opencode-go/deepseek-v4.1-flash
 
@@ -273,3 +273,5 @@ This dispatch builds the offline-testable validation suite, Slurm batch scripts,
       - `Pot_R_Piece_04` (`D04_sherd_03`): `Bl0` `192` vs `192`, `oo_p95=0.557-0.901 mm`, `far_p95=0.585-0.881 mm`, `rim_new=[0,0,0]`; `Bl1` `180-191` vs `180-192`, `oo_p95=0.619-0.913 mm`, `far_p95=0.629-0.791 mm`, `rim_new=[0,0,0]`.
     - Visually inspected `d05_d04_sfs_overview.png` and `d05_d04_sfs_closeups.png` (`artifacts/clamp-hole-patch/04/sfs-real-d04-d05/`): all interior clamp bumps smoothed flush, zero spurious breakline loops on any sherd, `Pot_R_Piece_03` `d0` bevel patch sits flush on the broken edge (1-pt resampled shift), minor coarse fan facets visible on `Pot_R_Piece_02` `d1` near the bottom edge with `Bl0` still tracing the edge cleanly below it. `GEOMETRY_DELETED.txt` written on Spartan.
     - `verified: artifacts/clamp-hole-patch/04/sfs-real-d04-d05/sfs_real_summary.json -> sacct 37466279 COMPLETED 0:0 (00:40:05), 24/24 builds OK`
+- 2026-12-23 conservator sign-off (`"1"`):
+  - Switched `patch_clamp_holes.enabled: true` in `pipeline/config/pipeline_config.yaml` (keeping `seed_mode: auto`, using `texture_magenta` when a textured OBJ is supplied and falling back cleanly otherwise). Ticket 04 resolved and merged to `main`.
