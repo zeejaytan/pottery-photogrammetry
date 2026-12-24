@@ -1075,7 +1075,8 @@ DEFAULTS = {
     "large_span_mm": 8.0,
     "max_bulge_mm": 0.1,
     "rim_trim_mm": 0.0,
-    "edge_entry_tol_mm": 0.5,
+    "edge_entry_tol_mm": 1.0,
+    "edge_max_surface_rms_mm": 0.60,
     "min_observed_views": 3,
     "visibility_max_incidence_deg": 70.0,
     "visibility_out_of_mask_frac": 0.5,
@@ -1098,6 +1099,8 @@ DEFAULTS = {
     "magenta_min_seed_span_mm": 5.0,
     "magenta_max_seed_span_mm": 25.0,
     "magenta_max_seed_elong": 2.8,
+    "magenta_max_seed_elong_bump": 4.0,
+    "magenta_elong_bump_min_height_mm": 0.8,
     "magenta_min_bump_height_mm": 0.35,
     "magenta_skirt_max_dist_mm": 3.5,
     "magenta_skirt_min_height_mm": 0.20,
@@ -1406,6 +1409,8 @@ def repair_mesh(
             min_seed_span_mm=float(cfg["magenta_min_seed_span_mm"]),
             max_seed_span_mm=float(cfg["magenta_max_seed_span_mm"]),
             max_seed_elong=float(cfg["magenta_max_seed_elong"]),
+            max_seed_elong_bump=float(cfg["magenta_max_seed_elong_bump"]),
+            elong_bump_min_height_mm=float(cfg["magenta_elong_bump_min_height_mm"]),
             min_bump_height_mm=float(cfg["magenta_min_bump_height_mm"]),
             skirt_max_dist_mm=float(cfg["magenta_skirt_max_dist_mm"]),
             skirt_min_height_mm=float(cfg["magenta_skirt_min_height_mm"]),
@@ -1546,9 +1551,10 @@ def repair_mesh(
     any_failed = False
     defect_id = 0
 
-    # Track global trim removed stats for mesh totals.
+    # Track global trim removed stats for mesh totals and rolled-back carved faces.
     total_removed_faces = removed_face_count
     total_removed_vertices = 0
+    restored_orig_faces = set()
 
     # We process boundary loops; rim trim could alter loops, handled locally.
     pending_loops = list(loops)
@@ -1609,7 +1615,10 @@ def repair_mesh(
             continue
         comp_ids = _loop_components(loop)
         kind = _primary_kind(comp_ids, removed_components)
-        # Snapshot local mesh state so a failed defect adds nothing.
+        # Snapshot before any rim trim or fill so a failed defect restores its
+        # carved original faces and never leaves an open hole behind.
+        Fw_before_defect = Fw.copy()
+        face_origin_before_defect = face_origin.copy()
         Vd = Vw.copy()
         Fd = Fw.copy()
         face_origin_d = face_origin.copy()
@@ -1660,11 +1669,25 @@ def repair_mesh(
         center = Vd[np.asarray(loop, dtype=np.int64)].mean(axis=0)
 
         def _finish_failed(reason, surfaces=None, surface_kind=None, method=None):
-            nonlocal defect_id, any_failed, Fw, face_origin, Vw
-            # Commit ONLY the pre-fill snapshot (which includes trim edits if any);
-            # never mutated Fd / face_origin_d from a partial fill.
-            Fw = Fd_pre_fill
-            face_origin = face_origin_pre_fill
+            nonlocal defect_id, any_failed, Fw, face_origin, Vw, total_removed_faces
+            # Revert any rim trim/partial fill for this defect and restore all
+            # original carved faces belonging to its removed components so a
+            # refused defect never leaves an open hole in the mesh.
+            restore_fids = sorted(
+                fi for ci in comp_ids
+                for fi in removed_components[ci]["faces"]
+                if fi not in restored_orig_faces
+            )
+            Fw = Fw_before_defect
+            face_origin = face_origin_before_defect
+            if restore_fids:
+                Fw = np.vstack([Fw, F[np.asarray(restore_fids, dtype=np.int64)]])
+                face_origin = np.concatenate([
+                    face_origin,
+                    np.zeros(len(restore_fids), dtype=np.uint8),
+                ])
+                restored_orig_faces.update(restore_fids)
+                total_removed_faces = max(0, total_removed_faces - len(restore_fids))
             assert len(Fw) == 0 or int(Fw.max()) < len(Vw)
             rec = _base_defect_record(
                 defect_id, kind, center, loop, Vd, rim_count, "failed: " + reason,
@@ -1672,7 +1695,12 @@ def repair_mesh(
                 surfaces=surfaces, surface_kind=surface_kind, method=method,
             )
             rec.update(agg)
-            if trim_stats["faces"]:
+            if restore_fids:
+                rec["rolled_back"] = True
+                rec["n_faces_removed"] = 0
+                rec["n_vertices_removed"] = 0
+                rec["removed_area_mm2"] = 0.0
+            if trim_stats["faces"] and not restore_fids:
                 rec["rim_trim"] = trim_stats
                 rec["rim_trim_faces"] = int(trim_stats["faces"])
                 rec["rim_trim_vertices"] = int(trim_stats["vertices"])
@@ -1867,10 +1895,13 @@ def repair_mesh(
                 fold_cur = dd.compute_vertex_fold_deg(Vd, Fd)
                 # candidate scanned edge vertices: real original vertices in ring_all
                 candidate_edge_vertices = [v for v in ring_all if v < n_orig]
+                orig_tree_edge = cKDTree(Vd[:min(n_orig, len(Vd))])
                 chord_infos = []
                 for ch in chords:
                     a_surf = surfaces[ch["pair"][0]]
                     b_surf = surfaces[ch["pair"][1]]
+                    if max(float(a_surf.get("rms", 0.0)), float(b_surf.get("rms", 0.0))) > float(cfg["edge_max_surface_rms_mm"]):
+                        raise RuntimeError("edge-does-not-continue")
                     e1 = ch["entries"][0]
                     e2 = ch["entries"][1]
                     # Quadric intersection point and corner tangent at each entry.
@@ -1915,16 +1946,20 @@ def repair_mesh(
                         dist_line = float(np.linalg.norm(perp))
                         wear_depth = 0.0
                         ent_p = Vd[int(ent["vertex"])]
-                        for vv in candidate_edge_vertices:
-                            if int(vv) == int(ent["vertex"]):
+                        n_sum_w = -bis
+                        for vv in orig_tree_edge.query_ball_point(ent_p, 5.0):
+                            vv = int(vv)
+                            if vv == int(ent["vertex"]):
                                 continue
-                            if float(np.linalg.norm(Vd[int(vv)] - ent_p)) > 5.0:
+                            if float(np.linalg.norm(Vd[vv] - ent_p)) > 5.0:
                                 continue
-                            pp = _lateral_distance_to_line(Vd[int(vv)], fit["line_anchor"], fit["line_dir"])
+                            if float(np.dot(normals_cur[vv], n_sum_w)) < 0.0:
+                                continue
+                            pp = _lateral_distance_to_line(Vd[vv], fit["line_anchor"], fit["line_dir"])
                             if float(np.linalg.norm(pp)) > 2.5:
                                 continue
-                            da = _offset_root_along(a_surf, Vd[int(vv)], bis)
-                            dbv = _offset_root_along(b_surf, Vd[int(vv)], bis)
+                            da = _offset_root_along(a_surf, Vd[vv], bis)
+                            dbv = _offset_root_along(b_surf, Vd[vv], bis)
                             vals = [x for x in (da, dbv) if x is not None]
                             if vals:
                                 wear_depth = max(wear_depth, min(vals))
@@ -2079,7 +2114,9 @@ def repair_mesh(
                 fixed_vertices.update(ring2)
                 for ch in chord_infos:
                     fixed_vertices.update(ch["chord_indices"])
-                # Fill parts in order.
+                # Fill parts in order; fair each part isolated from sibling parts
+                # across the chord so C1 fairing follows only its own surface.
+                defect_part_faces = []
                 for lab, outline in outlines:
                     pts = Vd[np.asarray(outline, dtype=np.int64)]
                     T_local = cg.fill_polyline(pts)
@@ -2107,10 +2144,20 @@ def repair_mesh(
                         face_origin_d = np.concatenate([face_origin_d, np.ones(len(Fd) - len(face_origin_d), dtype=np.uint8)])
                     defect_new_vertices.update(int(x) for x in nv_ids)
                     defect_new_faces.update(int(x) for x in nf_ids)
-                    # Fair new interior vertices (not fixed).
+                    this_part_faces = set(int(x) for x in part_new_faces) | set(int(x) for x in nf_ids)
+                    # Fair new interior vertices (not fixed), excluding sibling parts.
                     targets = [int(x) for x in nv_ids if int(x) not in fixed_vertices]
                     if targets:
-                        Vfair = cg.fair(Vd, Fd, targets, continuity=1)
+                        if defect_part_faces:
+                            other_part_faces = set().union(*defect_part_faces)
+                            keep_fair = np.ones(len(Fd), dtype=bool)
+                            other_idx = [fi for fi in other_part_faces if 0 <= fi < len(Fd)]
+                            if other_idx:
+                                keep_fair[np.asarray(other_idx, dtype=np.int64)] = False
+                            Fd_fair = Fd[keep_fair]
+                        else:
+                            Fd_fair = Fd
+                        Vfair = cg.fair(Vd, Fd_fair, targets, continuity=1)
                         # CGAL fairing can drift flat-surface vertices far along the
                         # surface; reject such a move and keep the refined position so
                         # the Step 8 envelope guard still means something.
@@ -2121,6 +2168,7 @@ def repair_mesh(
                                 if float(np.linalg.norm(Vfair[vid] - rim_center)) > env_limit:
                                     Vfair[vid] = Vd[vid]
                         Vd = Vfair
+                    defect_part_faces.append(this_part_faces)
                 # Step 7: cross-section profiles and moving patch vertices near edge lines.
                 profile_orig_tree = cKDTree(Vd[:min(n_orig, len(Vd))])
                 for ch in chord_infos:
@@ -2233,15 +2281,19 @@ def repair_mesh(
                     # recompute chord length after movement for inferred-edge record
                     poly2 = Vd[np.asarray(ch["chord_indices"], dtype=np.int64)]
                     inferred_edge_length += float(np.sum(np.linalg.norm(poly2[1:] - poly2[:-1], axis=1)))
-                # Mark inferred_edge = 1 for patch vertices within 0.5 mm of any edge line.
+                # Mark inferred_edge = 1 for chord vertices and patch vertices within 0.25 mm
+                # of any inferred edge line (avoids tagging adjacent face-interior vertices
+                # introduced by refinement).
                 for ch in chord_infos:
+                    chord_v = [int(v) for v in ch["chord_indices"] if int(v) >= n_orig and int(v) < len(Vd)]
+                    inferred_d.update(chord_v)
                     poly = Vd[np.asarray(ch["chord_indices"], dtype=np.int64)]
                     patch_ids = [int(v) for v in defect_new_vertices if int(v) >= n_orig and int(v) < len(Vd)]
                     if patch_ids:
                         Ppatch = Vd[np.asarray(patch_ids, dtype=np.int64)]
                         dists, _, _ = _polyline_project(Ppatch, poly)
                         for pi, vid in enumerate(patch_ids):
-                            if dists[pi] <= 0.5:
+                            if dists[pi] <= 0.25:
                                 inferred_d.add(int(vid))
                 # Step 8: bulge clamp against all surfaces
                 b_before, b_after, d_ip = _clamp_bulge(

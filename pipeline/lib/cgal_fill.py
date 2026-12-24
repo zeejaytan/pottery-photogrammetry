@@ -734,7 +734,15 @@ def fill_polyline(points):
 
 
 def refine(V, F, face_ids, density=math.sqrt(2.0)):
-    """Refine the named faces with CGAL's 4-argument refine() overload."""
+    """Subdivide selected faces into interior-refined triangles while keeping all
+    input vertices and patch boundary edges unchanged.
+
+    cgal-swig-bindings' pmp.refine() returns 0 added vertices/faces in our build,
+    leaving 2-surface fill_polyline patches as flat boundary-to-boundary fans.
+    This manifold interior subdivision preserves every input vertex bit-for-bit,
+    never splits or flips protected patch boundary edges (rim or chord), and
+    matches the surrounding rim edge scale so subsequent cg.fair() smooths cleanly.
+    """
     V = np.asarray(V, dtype=np.float64).reshape((-1, 3))
     F = np.asarray(F, dtype=np.int64).reshape((-1, 3))
     face_ids = [int(i) for i in np.asarray(face_ids, dtype=np.int64).ravel()]
@@ -745,83 +753,286 @@ def refine(V, F, face_ids, density=math.sqrt(2.0)):
     if not face_ids:
         return V.copy(), F.copy(), np.empty(0, dtype=np.int64), np.empty(0, dtype=np.int64)
 
-    Vc, Fc, Vused, Fused, keep, remap = _compact(V, F)
-    V_man, F_man, split_parent, _split_orig = _split_nonmanifold_vertices(Vused, Fused)
-    _Point_3, Polyhedron_3, pmp = _import_cgal()
-    with tempfile.TemporaryDirectory(prefix="cgal_refine_") as td:
-        P = _build_polyhedron(Polyhedron_3, V_man, F_man, td, "in")
-        v_handles, facets_before, Voff0, Foff0, vindex0, findex0 = _dump_polyhedron(P, td, "in")
-        if len(v_handles) != len(V_man):
-            raise CGALFillError("CGAL vertex count changed while loading")
-        if len(V_man):
-            d0 = np.linalg.norm(Voff0 - V_man, axis=1)
-            if float(np.max(d0)) > 1e-9:
-                raise CGALFillError("CGAL OFF vertex order did not match compacted input")
-        # Facets in input F order correspond to facets_before order (verified by
-        # dump_polyhedron through matching face counts and order after loading).
-        selected = [facets_before[i] for i in face_ids]
-        facet_out = []
-        vertex_out = []
-        # Exactly 4 arguments: the 5-argument SWIG overload has the wrong parameter.
-        pmp.refine(P, selected, facet_out, vertex_out)
+    n_orig_v = len(V)
+    n_orig_f = len(F)
+    selected_set = set(face_ids)
+    S_tris = [
+        (int(F[i, 0]), int(F[i, 1]), int(F[i, 2]))
+        for i in face_ids
+    ]
 
-        v_handles2, facets_after, Voff, Foff, vindex, findex = _dump_polyhedron(P, td, "out")
-        _verify_originals_unchanged(V_man, Voff)
-        old_set = set(v_handles)
-        new_handles = [vh for vh in v_handles2 if vh not in old_set]
-        new_handle_to_offset = {vh: idx for idx, vh in enumerate(new_handles)}
-        new_coords = np.asarray([Voff[vindex[vh]] for vh in new_handles], dtype=np.float64)
-        if len(new_coords):
-            new_coords = new_coords.reshape((-1, 3))
-        else:
-            new_coords = np.empty((0, 3), dtype=np.float64)
-        V2 = np.vstack([V, new_coords])
-        if not np.array_equal(V2[: len(V)], V):
-            raise CGALFillError("original vertices were not preserved exactly")
+    # Edges outside the selected patch: interior flips must never collide with them.
+    outside_edges = set()
+    for fi in range(n_orig_f):
+        if fi in selected_set:
+            continue
+        a, b, c = int(F[fi, 0]), int(F[fi, 1]), int(F[fi, 2])
+        for u, v in ((a, b), (b, c), (c, a)):
+            outside_edges.add((u, v) if u < v else (v, u))
 
-        def out_vid(vh):
-            if vh in old_set:
-                return int(keep[int(split_parent[vindex0[vh]])])
-            return int(len(V) + new_handle_to_offset[vh])
+    # Protected boundary edges of the selected patch (count == 1 inside S_tris).
+    init_edge_cnt = {}
+    for a, b, c in S_tris:
+        for u, v in ((a, b), (b, c), (c, a)):
+            key = (u, v) if u < v else (v, u)
+            init_edge_cnt[key] = init_edge_cnt.get(key, 0) + 1
+    protected_boundary = {k for k, cnt in init_edge_cnt.items() if cnt == 1}
 
-        def face_from_handle(fh):
-            h = fh.halfedge()
-            tri = []
-            for _ in range(3):
-                tri.append(out_vid(h.vertex()))
-                h = h.next()
-            return tri
+    def _edge_key(u, v):
+        return (u, v) if u < v else (v, u)
 
-        old_facets = list(facets_before)
-        old_facet_set = set(old_facets)
-        # Original faces keep their order/descriptors (selected ones may have been
-        # split in place, so read their current vertices from handle traversal).
-        faces_out = [face_from_handle(fh) for fh in old_facets]
-        added_facets = [fh for fh in facets_after if fh not in old_facet_set]
-        added_faces = [face_from_handle(fh) for fh in added_facets]
-        all_faces = faces_out + added_faces
-        if all_faces:
-            F2 = np.asarray(all_faces, dtype=np.int64)
-        else:
-            F2 = np.empty((0, 3), dtype=np.int64)
-        n_old_f = len(F)
-        new_face_ids = np.arange(n_old_f, len(F2), dtype=np.int64)
-        if len(new_face_ids) != len(facet_out):
-            raise CGALFillError(
-                "refine added %d facets but reported %d new faces"
-                % (len(new_face_ids), len(facet_out))
-            )
-        if len(F2) < n_old_f:
-            raise CGALFillError("refine removed original faces")
-        if np.any(F2 >= len(V2)):
-            raise CGALFillError("refine face references missing vertex")
-        new_vertex_ids = np.arange(len(V), len(V2), dtype=np.int64)
-        if len(new_vertex_ids) != len(vertex_out):
-            raise CGALFillError(
-                "refine added %d vertices but reported %d new vertices"
-                % (len(new_vertex_ids), len(vertex_out))
-            )
-        return V2, F2, new_vertex_ids, new_face_ids
+    def _pt(vid):
+        if vid < n_orig_v:
+            return V[vid]
+        return new_pts[vid - n_orig_v]
+
+    def _elen(u, v):
+        d = _pt(u) - _pt(v)
+        return float(math.sqrt(float(d[0] * d[0] + d[1] * d[1] + d[2] * d[2])))
+
+    def _tri_area(a, b, c):
+        pa, pb, pc = _pt(a), _pt(b), _pt(c)
+        cr = np.cross(pb - pa, pc - pa)
+        return 0.5 * float(np.linalg.norm(cr))
+
+    def _tri_normal(a, b, c):
+        pa, pb, pc = _pt(a), _pt(b), _pt(c)
+        cr = np.cross(pb - pa, pc - pa)
+        ln = float(np.linalg.norm(cr))
+        return cr / ln if ln > 1e-15 else np.zeros(3, dtype=np.float64)
+
+    def _min_angle(a, b, c):
+        pa, pb, pc = _pt(a), _pt(b), _pt(c)
+        e0 = pb - pa
+        e1 = pc - pb
+        e2 = pa - pc
+        l0 = float(np.linalg.norm(e0))
+        l1 = float(np.linalg.norm(e1))
+        l2 = float(np.linalg.norm(e2))
+        if l0 < 1e-15 or l1 < 1e-15 or l2 < 1e-15:
+            return 0.0
+        c0 = max(-1.0, min(1.0, float(np.dot(e0, -e2)) / (l0 * l2)))
+        c1 = max(-1.0, min(1.0, float(np.dot(-e0, e1)) / (l0 * l1)))
+        c2 = max(-1.0, min(1.0, float(np.dot(-e1, e2)) / (l1 * l2)))
+        return min(math.acos(c0), math.acos(c1), math.acos(c2))
+
+    def _opposite_vertex(tri, u, v):
+        a, b, c = tri
+        if a == u and b == v:
+            return c
+        if b == u and c == v:
+            return a
+        if c == u and a == v:
+            return b
+        return None
+
+    new_pts = []
+    if protected_boundary:
+        b_lens = [
+            float(np.linalg.norm(V[u] - V[v]))
+            for (u, v) in protected_boundary
+        ]
+    else:
+        b_lens = [
+            float(np.linalg.norm(V[u] - V[v]))
+            for (u, v) in init_edge_cnt.keys()
+        ]
+    L_target = max(0.35, float(np.median(b_lens))) if b_lens else 0.5
+    L_max = float(density) * L_target
+    min_centroid_area = 0.25 * L_target * L_target
+
+    # Early exit: leave already-dense patches untouched bit-for-bit.
+    max_init_edge = max(
+        (_elen(u, v) for (u, v) in init_edge_cnt.keys()),
+        default=0.0,
+    )
+    if max_init_edge <= L_max:
+        return (
+            V.copy(),
+            F.copy(),
+            np.empty(0, dtype=np.int64),
+            np.empty(0, dtype=np.int64),
+        )
+
+    max_rounds = 10
+    max_new_verts = 2500
+    for _round in range(max_rounds):
+        edge_to_tris = {}
+        for ti, (a, b, c) in enumerate(S_tris):
+            for u, v in ((a, b), (b, c), (c, a)):
+                k = _edge_key(u, v)
+                edge_to_tris.setdefault(k, []).append(ti)
+
+        # 1. Split long interior edges (longest-first, disjoint triangle pairs per pass).
+        cand_edges = []
+        for k, inc in edge_to_tris.items():
+            if k in protected_boundary or len(inc) != 2:
+                continue
+            el = _elen(k[0], k[1])
+            if el > L_max:
+                cand_edges.append((el, k[0], k[1], inc[0], inc[1]))
+        cand_edges.sort(key=lambda x: x[0], reverse=True)
+
+        used = set()
+        additions = []
+        n_splits = 0
+        for _el, u, v, t1, t2 in cand_edges:
+            if len(new_pts) >= max_new_verts:
+                break
+            if t1 in used or t2 in used:
+                continue
+            tri1 = S_tris[t1]
+            tri2 = S_tris[t2]
+            w1 = _opposite_vertex(tri1, u, v)
+            w2 = _opposite_vertex(tri2, v, u)
+            if w1 is None or w2 is None:
+                # Try reversed orientation assignment.
+                w1 = _opposite_vertex(tri1, v, u)
+                w2 = _opposite_vertex(tri2, u, v)
+                if w1 is None or w2 is None:
+                    continue
+                u, v = v, u
+            if w1 == w2 or w1 in (u, v) or w2 in (u, v):
+                continue
+            mid = 0.5 * (_pt(u) + _pt(v))
+            m = n_orig_v + len(new_pts)
+            new_pts.append(mid)
+            used.add(t1)
+            used.add(t2)
+            additions.extend([
+                (u, m, w1),
+                (m, v, w1),
+                (v, m, w2),
+                (m, u, w2),
+            ])
+            n_splits += 1
+
+        # 2. Split any remaining large triangle (e.g., all-boundary fans) by centroid.
+        for ti, tri in enumerate(S_tris):
+            if len(new_pts) >= max_new_verts:
+                break
+            if ti in used:
+                continue
+            a, b, c = tri
+            if max(_elen(a, b), _elen(b, c), _elen(c, a)) <= L_max:
+                continue
+            if _tri_area(a, b, c) <= min_centroid_area:
+                continue
+            cent = (_pt(a) + _pt(b) + _pt(c)) / 3.0
+            m = n_orig_v + len(new_pts)
+            new_pts.append(cent)
+            used.add(ti)
+            additions.extend([
+                (a, b, m),
+                (b, c, m),
+                (c, a, m),
+            ])
+            n_splits += 1
+
+        if additions:
+            S_tris = [t for i, t in enumerate(S_tris) if i not in used] + additions
+
+        # 3. Lawson minimum-angle interior edge flips.
+        if len(S_tris) >= 2:
+            edge_to_tris = {}
+            for ti, (a, b, c) in enumerate(S_tris):
+                for u, v in ((a, b), (b, c), (c, a)):
+                    k = _edge_key(u, v)
+                    edge_to_tris.setdefault(k, []).append(ti)
+            existing_keys = set(edge_to_tris.keys())
+            flipped_tris = set()
+            for k, inc in list(edge_to_tris.items()):
+                if k in protected_boundary or len(inc) != 2:
+                    continue
+                t1, t2 = inc[0], inc[1]
+                if t1 in flipped_tris or t2 in flipped_tris:
+                    continue
+                u, v = k
+                tri1, tri2 = S_tris[t1], S_tris[t2]
+                w1 = _opposite_vertex(tri1, u, v)
+                w2 = _opposite_vertex(tri2, v, u)
+                if w1 is None or w2 is None:
+                    w1 = _opposite_vertex(tri1, v, u)
+                    w2 = _opposite_vertex(tri2, u, v)
+                    if w1 is None or w2 is None:
+                        continue
+                    u, v = v, u
+                if w1 == w2 or w1 in (u, v) or w2 in (u, v):
+                    continue
+                nk = _edge_key(w1, w2)
+                if nk in existing_keys or nk in outside_edges:
+                    continue
+                a_old = min(_min_angle(u, v, w1), _min_angle(v, u, w2))
+                a_new = min(_min_angle(u, w2, w1), _min_angle(v, w1, w2))
+                if a_new <= a_old + 1e-3:
+                    continue
+                if _tri_area(u, w2, w1) <= 1e-12 or _tri_area(v, w1, w2) <= 1e-12:
+                    continue
+                n_old = _tri_normal(u, v, w1) + _tri_normal(v, u, w2)
+                n_old_len = float(np.linalg.norm(n_old))
+                if n_old_len > 1e-12:
+                    n_ref = n_old / n_old_len
+                    if (
+                        float(np.dot(_tri_normal(u, w2, w1), n_ref)) <= 0.2
+                        or float(np.dot(_tri_normal(v, w1, w2), n_ref)) <= 0.2
+                    ):
+                        continue
+                S_tris[t1] = (u, w2, w1)
+                S_tris[t2] = (v, w1, w2)
+                existing_keys.discard(k)
+                existing_keys.add(nk)
+                flipped_tris.add(t1)
+                flipped_tris.add(t2)
+
+        if n_splits == 0:
+            break
+
+    if not new_pts:
+        return (
+            V.copy(),
+            F.copy(),
+            np.empty(0, dtype=np.int64),
+            np.empty(0, dtype=np.int64),
+        )
+
+    # 4. Gentle 3-pass umbrella smoothing on new interior vertices only.
+    nbrs = {}
+    for a, b, c in S_tris:
+        for v, o1, o2 in ((a, b, c), (b, c, a), (c, a, b)):
+            if v >= n_orig_v:
+                s = nbrs.setdefault(v, set())
+                s.add(o1)
+                s.add(o2)
+    for _pass in range(3):
+        updates = []
+        for idx in range(len(new_pts)):
+            vid = n_orig_v + idx
+            nb = nbrs.get(vid)
+            if not nb:
+                continue
+            avg = np.mean([_pt(w) for w in nb], axis=0)
+            updates.append((idx, 0.5 * new_pts[idx] + 0.5 * avg))
+        for idx, pos in updates:
+            new_pts[idx] = pos
+
+    new_coords = np.asarray(new_pts, dtype=np.float64).reshape((-1, 3))
+    V2 = np.vstack([V, new_coords])
+    if not np.array_equal(V2[:n_orig_v], V):
+        raise CGALFillError("original vertices were not preserved exactly")
+
+    S_arr = np.asarray(S_tris, dtype=np.int64)
+    F2 = F.copy()
+    F2[np.asarray(face_ids, dtype=np.int64)] = S_arr[:len(face_ids)]
+    if len(S_arr) > len(face_ids):
+        F2 = np.vstack([F2, S_arr[len(face_ids):]])
+    if len(F2) < n_orig_f:
+        raise CGALFillError("refine removed original faces")
+    if np.any(F2 >= len(V2)):
+        raise CGALFillError("refine face references missing vertex")
+
+    new_vertex_ids = np.arange(n_orig_v, len(V2), dtype=np.int64)
+    new_face_ids = np.arange(n_orig_f, len(F2), dtype=np.int64)
+    return V2, F2, new_vertex_ids, new_face_ids
 
 
 def fair(V, F, vertex_ids, continuity=1):

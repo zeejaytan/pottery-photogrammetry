@@ -1929,6 +1929,129 @@ class HolePatchTests(unittest.TestCase):
             self.assertEqual(proc3.returncode, 2, proc3.stdout + "\n" + proc3.stderr)
             self.assertFalse(out_ply3.exists())
 
+    def test_cgal_refine_subdivides_coarse_patch_and_preserves_boundary(self):
+        nx, ny = 24, 16
+        verts = []
+        idx_map = {}
+        for j in range(ny + 1):
+            for i in range(nx + 1):
+                idx_map[(i, j)] = len(verts)
+                verts.append([i * 0.5, j * 0.5, 0.0])
+        V_s = np.asarray(verts, dtype=np.float64)
+        faces = []
+        for j in range(ny):
+            for i in range(nx):
+                if 2 <= i < nx - 2 and 2 <= j < ny - 2:
+                    continue
+                a, b, c, d = idx_map[(i, j)], idx_map[(i + 1, j)], idx_map[(i + 1, j + 1)], idx_map[(i, j + 1)]
+                faces.append([a, b, c])
+                faces.append([a, c, d])
+        F_s = np.asarray(faces, dtype=np.int64)
+        inner = min(hp.find_boundary_loops(F_s), key=len)
+        T_glb = hp._orient_patch_faces(
+            F_s, np.asarray(inner, dtype=np.int64)[cg.fill_polyline(V_s[inner])]
+        )
+        n0 = len(F_s)
+        Fb = np.vstack([F_s, T_glb])
+        fids = list(range(n0, len(Fb)))
+        V2, F2, nv_ids, nf_ids = cg.refine(V_s, Fb, fids)
+        self.assertGreater(len(nv_ids), 20)
+        self.assertTrue(np.array_equal(V2[:len(V_s)], V_s))
+        self.assertTrue(np.array_equal(F2[:n0], F_s))
+        patch_tris = F2[np.concatenate([np.asarray(fids, dtype=np.int64), nf_ids])]
+        e_lens = np.concatenate([
+            np.linalg.norm(V2[patch_tris[:, 0]] - V2[patch_tris[:, 1]], axis=1),
+            np.linalg.norm(V2[patch_tris[:, 1]] - V2[patch_tris[:, 2]], axis=1),
+            np.linalg.norm(V2[patch_tris[:, 2]] - V2[patch_tris[:, 0]], axis=1),
+        ])
+        self.assertLess(float(e_lens.max()), 1.5)
+        edge_cnt = {}
+        for tri in F2:
+            a, b, c = int(tri[0]), int(tri[1]), int(tri[2])
+            for u, v in ((a, b), (b, c), (c, a)):
+                k = (u, v) if u < v else (v, u)
+                edge_cnt[k] = edge_cnt.get(k, 0) + 1
+        self.assertTrue(all(cnt <= 2 for cnt in edge_cnt.values()))
+
+    def test_failed_magenta_defect_rolls_back_and_stays_watertight(self):
+        from unittest import mock
+
+        V0, F = box_surface(60.0, 40.0, 8.0, 1.0)
+        V = V0.copy()
+        top_mask = V0[:, 2] > 3.5
+        bump_xy = np.array([-8.0, -5.0])
+        r2 = (V0[:, 0] - bump_xy[0]) ** 2 + (V0[:, 1] - bump_xy[1]) ** 2
+        V[top_mask, 2] += 1.5 * np.exp(-0.5 * r2[top_mask] / (2.5 ** 2))
+        cent = V0[F].mean(axis=1)
+        top_face = np.all(np.abs(V0[F, 2] - 4.0) < 1e-9, axis=1)
+        mag_seed = np.nonzero(top_face & (np.linalg.norm(cent[:, :2] - bump_xy, axis=1) < 3.0))[0]
+        mag_mask = np.zeros(len(F), dtype=bool)
+        mag_mask[mag_seed] = True
+        with mock.patch.object(cg, "fill_hole", side_effect=cg.CGALFillError("boom")):
+            res = hp.repair_mesh(V, F, mm_per_unit=1.0, cfg={}, magenta_face_mask=mag_mask)
+        self.assertTrue(res["failed"])
+        self.assertEqual(hp.find_boundary_loops(res["F"]), [])
+        self.assertEqual(len(res["F"]), len(F))
+        self.assertTrue(any(d.get("rolled_back") for d in res["record"]["defects"]))
+
+    def test_magenta_outward_elongated_bump_accepted_while_groove_skipped(self):
+        V0, F = box_surface(60.0, 40.0, 8.0, 1.0)
+        V = V0.copy()
+        top_mask = V0[:, 2] > 3.5
+        # Elongated outward clamp bump (~3.2:1 aspect, +1.5 mm high, span ~8 mm).
+        bc = np.array([-10.0, -8.0])
+        dx = V0[:, 0] - bc[0]
+        dy = V0[:, 1] - bc[1]
+        V[top_mask, 2] += 1.5 * np.exp(-0.5 * ((dx[top_mask] / 3.0) ** 2 + (dy[top_mask] / 0.9) ** 2))
+        # Elongated inward groove (-0.8 mm).
+        gc = np.array([10.0, 8.0])
+        gdx = V0[:, 0] - gc[0]
+        gdy = V0[:, 1] - gc[1]
+        groove_mask = top_mask & (np.abs(gdy) <= 1.0) & (np.abs(gdx) <= 6.0)
+        V[groove_mask, 2] -= 0.8
+        cent = V0[F].mean(axis=1)
+        top_face = np.all(np.abs(V0[F, 2] - 4.0) < 1e-9, axis=1)
+        bump_seed = np.nonzero(
+            top_face
+            & (np.abs(cent[:, 0] - bc[0]) <= 4.0)
+            & (np.abs(cent[:, 1] - bc[1]) <= 1.2)
+        )[0]
+        groove_seed = np.nonzero(
+            top_face
+            & (np.abs(cent[:, 0] - gc[0]) <= 6.0)
+            & (np.abs(cent[:, 1] - gc[1]) <= 1.0)
+        )[0]
+        mag_mask = np.zeros(len(F), dtype=bool)
+        mag_mask[bump_seed] = True
+        mag_mask[groove_seed] = True
+        det = dd.detect_magenta_seeded_patches(V, F, mag_mask)
+        # Verify the outward bump was accepted (even if elong > 2.8) and groove was skipped.
+        self.assertEqual(len(det["patches"]), 1)
+        self.assertGreater(det["patches"][0]["center_mm"][0], -20.0)
+        self.assertLess(det["patches"][0]["center_mm"][0], 0.0)
+        self.assertGreaterEqual(len(det["skipped"]), 1)
+        self.assertTrue(any(s["center_mm"][0] > 0.0 and s["reason"] == "elongated" for s in det["skipped"]))
+
+    def test_two_surface_edge_fill_adds_interior_vertices_and_fairs_smoothly(self):
+        V, F = curved_thin_shell(R=85.0, thickness=6.0, span_x=90.0, span_y=70.0, step=1.5, noise=0.02, seed=11)
+        F_cut = cut_faces_near(V, F, (85.0, 0.0, 35.0), 7.0)
+        res = hp.repair_mesh(V, F_cut, mm_per_unit=1.0, cfg={})
+        self.assertEqual(res["record"]["failed_defects"], 0)
+        self.assertEqual(hp.find_boundary_loops(res["F"]), [])
+        v_orig = res["vertex_attrs"]["origin"]
+        v_inf = res["vertex_attrs"]["inferred_edge"]
+        f_orig = res["face_attrs"]["origin"]
+        interior_v = int(((v_orig == 1) & (v_inf == 0)).sum())
+        self.assertGreater(interior_v, 0)
+        nf = res["F"][f_orig == 1]
+        Vout = res["V"]
+        e_new = np.concatenate([
+            np.linalg.norm(Vout[nf[:, 0]] - Vout[nf[:, 1]], axis=1),
+            np.linalg.norm(Vout[nf[:, 1]] - Vout[nf[:, 2]], axis=1),
+            np.linalg.norm(Vout[nf[:, 2]] - Vout[nf[:, 0]], axis=1),
+        ])
+        self.assertLess(float(np.percentile(e_new, 90)), 2.5)
+
 
 if __name__ == "__main__":
     unittest.main()

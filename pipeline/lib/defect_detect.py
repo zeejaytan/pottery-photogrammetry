@@ -1733,6 +1733,8 @@ def detect_magenta_seeded_patches(
     min_seed_span_mm=5.0,
     max_seed_span_mm=25.0,
     max_seed_elong=2.8,
+    max_seed_elong_bump=4.0,
+    elong_bump_min_height_mm=0.8,
     min_bump_height_mm=0.35,
     skirt_max_dist_mm=3.5,
     skirt_min_height_mm=0.20,
@@ -1814,9 +1816,11 @@ def detect_magenta_seeded_patches(
         if ref is not None:
             h_ref = _height_above_reference(V, ref)
             h_abs_max = float(np.max(np.abs(h_ref[seed_arr]))) if len(seed_arr) else 0.0
+            h_pos_max = float(np.max(h_ref[seed_arr])) if len(seed_arr) else 0.0
         else:
             h_ref = None
             h_abs_max = float("nan")
+            h_pos_max = float("nan")
         seed_center = pts_seed.mean(axis=0)
         skipped_rec = {
             "reason": None,
@@ -1824,6 +1828,7 @@ def detect_magenta_seeded_patches(
             "span_seed_mm": float(span_seed),
             "elong": float(elong),
             "h_abs_max_mm": float(h_abs_max) if np.isfinite(h_abs_max) else None,
+            "h_pos_max_mm": float(h_pos_max) if np.isfinite(h_pos_max) else None,
             "has_ref": bool(ref is not None),
             "center_mm": [float(x) for x in seed_center],
         }
@@ -1831,7 +1836,13 @@ def detect_magenta_seeded_patches(
         if span_seed > float(max_seed_span_mm):
             reason = "seed-too-long"
         elif elong > float(max_seed_elong):
-            reason = "elongated"
+            if not (
+                ref is not None
+                and np.isfinite(h_pos_max)
+                and h_pos_max >= float(elong_bump_min_height_mm)
+                and elong <= float(max_seed_elong_bump)
+            ):
+                reason = "elongated"
         elif ref is not None:
             if (not np.isfinite(h_abs_max)) or h_abs_max < float(min_bump_height_mm):
                 reason = "flat-no-bump"
