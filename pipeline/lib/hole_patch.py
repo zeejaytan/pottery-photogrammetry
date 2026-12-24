@@ -812,7 +812,7 @@ def _polyline_project(points, poly):
 
 
 def _build_profile(prof_samples, bin_mm=0.25):
-    """Median depth per 0.25 mm s bin -> interpolator function."""
+    """Monotone non-increasing, slope-bounded median depth per 0.25 mm s bin."""
     if not prof_samples:
         return lambda s: 0.0
     bins = defaultdict(list)
@@ -830,8 +830,32 @@ def _build_profile(prof_samples, bin_mm=0.25):
         vals.append(float(np.median(bins[b])))
     centers = np.asarray(centers, dtype=np.float64)
     vals = np.asarray(vals, dtype=np.float64)
-    # Make sure depth profiles end at zero beyond the measured support.
-    last_support = centers[-1] + bin_mm
+    # PAVA monotone non-increasing regression so noisy scanned vertices cannot
+    # create upward ridges away from the corner (leaves smooth fillets intact).
+    if len(vals) >= 2:
+        blocks = [[float(v), 1] for v in vals]
+        i = 0
+        while i < len(blocks) - 1:
+            if blocks[i][0] < blocks[i + 1][0]:
+                w = blocks[i][1] + blocks[i + 1][1]
+                blocks[i] = [(blocks[i][0] * blocks[i][1] + blocks[i + 1][0] * blocks[i + 1][1]) / w, w]
+                blocks.pop(i + 1)
+                if i > 0:
+                    i -= 1
+            else:
+                i += 1
+        mono = []
+        for v, w in blocks:
+            mono.extend([v] * w)
+        vals = np.asarray(mono, dtype=np.float64)
+        # Right-to-left slope bound (<= 1.0 preserves circular fillets while
+        # preventing overhang cliffs that fold triangles during Step 7).
+        for i in range(len(vals) - 2, -1, -1):
+            max_step = 1.0 * (centers[i + 1] - centers[i])
+            if vals[i] - vals[i + 1] > max_step:
+                vals[i] = vals[i + 1] + max_step
+    # Decay smoothly to zero beyond the measured support instead of a cliff.
+    last_support = centers[-1] + max(bin_mm, float(vals[-1]) / 0.85)
     def interp(s):
         s = float(s)
         if s <= centers[0]:
@@ -839,7 +863,6 @@ def _build_profile(prof_samples, bin_mm=0.25):
         if s >= last_support:
             return 0.0
         if s > centers[-1]:
-            # linearly fall to 0 at last_support
             frac = (s - centers[-1]) / max(last_support - centers[-1], 1e-9)
             return float(vals[-1] * (1.0 - frac))
         return float(np.interp(s, centers, vals))
@@ -2279,6 +2302,88 @@ def repair_mesh(
                             delta_depth = float(np.clip(target_depth - cur_depth, -3.0, 3.0))
                             Vd[vid] = pcur + delta_depth * bis_cur
                     # recompute chord length after movement for inferred-edge record
+                    poly2 = Vd[np.asarray(ch["chord_indices"], dtype=np.int64)]
+                    inferred_edge_length += float(np.sum(np.linalg.norm(poly2[1:] - poly2[:-1], axis=1)))
+                # Smooth inferred chord ridges (2 passes) and smooth Step-7-displaced
+                # interior vertices (4 passes) plus targeted unfolding of any folded
+                # (> 60 deg) patch edges so noisy profiles never leave a sawtooth zipper.
+                displaced_set = set()
+                for ch in chord_infos:
+                    cids = [int(v) for v in ch["chord_indices"]]
+                    if len(cids) >= 3:
+                        for _pass in range(2):
+                            updates = []
+                            for ci_k in range(1, len(cids) - 1):
+                                vp, vc, vn = cids[ci_k - 1], cids[ci_k], cids[ci_k + 1]
+                                if vc >= n_orig and vc < len(Vd):
+                                    updates.append((vc, 0.25 * Vd[vp] + 0.50 * Vd[vc] + 0.25 * Vd[vn]))
+                            for vc, pos in updates:
+                                Vd[vc] = pos
+                    poly_sm = Vd[np.asarray(cids, dtype=np.int64)]
+                    patch_ids_sm = [int(v) for v in defect_new_vertices if int(v) >= n_orig and int(v) < len(Vd)]
+                    if patch_ids_sm:
+                        d_sm, _, _ = _polyline_project(Vd[np.asarray(patch_ids_sm, dtype=np.int64)], poly_sm)
+                        for pi, vid in enumerate(patch_ids_sm):
+                            if d_sm[pi] <= 3.5:
+                                displaced_set.add(int(vid))
+                movable = [
+                    int(v) for v in defect_new_vertices
+                    if int(v) >= n_orig and int(v) < len(Vd) and int(v) not in fixed_vertices
+                ]
+                if movable:
+                    movable_set = set(movable)
+                    patch_f_list = [int(fi) for fi in defect_new_faces if 0 <= int(fi) < len(Fd)]
+                    p_nbrs = defaultdict(set)
+                    p_ef = defaultdict(list)
+                    for fi_p in patch_f_list:
+                        a_p, b_p, c_p = int(Fd[fi_p, 0]), int(Fd[fi_p, 1]), int(Fd[fi_p, 2])
+                        for v_p, o1_p, o2_p in ((a_p, b_p, c_p), (b_p, c_p, a_p), (c_p, a_p, b_p)):
+                            if v_p in movable_set:
+                                p_nbrs[v_p].add(o1_p)
+                                p_nbrs[v_p].add(o2_p)
+                        for u_p, v_p in ((a_p, b_p), (b_p, c_p), (c_p, a_p)):
+                            p_ef[(u_p, v_p) if u_p < v_p else (v_p, u_p)].append(fi_p)
+                    disp_mov = [v for v in movable if v in displaced_set]
+                    if disp_mov:
+                        for _pass in range(4):
+                            updates = []
+                            for v_p in disp_mov:
+                                nb = p_nbrs.get(v_p)
+                                if nb:
+                                    avg = Vd[np.asarray(sorted(nb), dtype=np.int64)].mean(axis=0)
+                                    updates.append((v_p, 0.65 * Vd[v_p] + 0.35 * avg))
+                            for v_p, pos in updates:
+                                Vd[v_p] = pos
+                    def _patch_tri_normal(fi_p):
+                        a_p, b_p, c_p = Fd[fi_p]
+                        cr = np.cross(Vd[b_p] - Vd[a_p], Vd[c_p] - Vd[a_p])
+                        ln = float(np.linalg.norm(cr))
+                        return cr / ln if ln > 1e-15 else np.zeros(3, dtype=np.float64)
+                    for _pass in range(6):
+                        folded_verts = set()
+                        for (u_p, v_p), fl in p_ef.items():
+                            if len(fl) != 2:
+                                continue
+                            n1 = _patch_tri_normal(fl[0])
+                            n2 = _patch_tri_normal(fl[1])
+                            if float(np.dot(n1, n2)) < 0.5:  # > 60 deg fold
+                                if u_p in movable_set:
+                                    folded_verts.add(u_p)
+                                if v_p in movable_set:
+                                    folded_verts.add(v_p)
+                        if not folded_verts:
+                            break
+                        updates = []
+                        for v_p in sorted(folded_verts):
+                            nb = p_nbrs.get(v_p)
+                            if nb:
+                                avg = Vd[np.asarray(sorted(nb), dtype=np.int64)].mean(axis=0)
+                                updates.append((v_p, 0.50 * Vd[v_p] + 0.50 * avg))
+                        for v_p, pos in updates:
+                            Vd[v_p] = pos
+                # Recompute chord lengths after smoothing.
+                inferred_edge_length = 0.0
+                for ch in chord_infos:
                     poly2 = Vd[np.asarray(ch["chord_indices"], dtype=np.int64)]
                     inferred_edge_length += float(np.sum(np.linalg.norm(poly2[1:] - poly2[:-1], axis=1)))
                 # Mark inferred_edge = 1 for chord vertices and patch vertices within 0.25 mm

@@ -2052,6 +2052,35 @@ class HolePatchTests(unittest.TestCase):
         ])
         self.assertLess(float(np.percentile(e_new, 90)), 2.5)
 
+    def test_two_surface_edge_fill_no_folded_crease_triangles(self):
+        V, F = curved_thin_shell(R=85.0, thickness=6.0, span_x=90.0, span_y=70.0, step=1.5, noise=0.12, seed=23)
+        F_cut = cut_faces_near(V, F, (85.0, 0.0, 35.0), 7.0)
+        res = hp.repair_mesh(V, F_cut, mm_per_unit=1.0, cfg={})
+        self.assertEqual(res["record"]["failed_defects"], 0)
+        self.assertEqual(hp.find_boundary_loops(res["F"]), [])
+        Vout = res["V"]
+        Fout = res["F"]
+        fo = res["face_attrs"]["origin"]
+        ef = {}
+        for fi, tri in enumerate(Fout):
+            a, b, c = int(tri[0]), int(tri[1]), int(tri[2])
+            for u, v in ((a, b), (b, c), (c, a)):
+                k = (u, v) if u < v else (v, u)
+                ef.setdefault(k, []).append(fi)
+        def _fn(fi):
+            a, b, c = Fout[fi]
+            cr = np.cross(Vout[b] - Vout[a], Vout[c] - Vout[a])
+            ln = float(np.linalg.norm(cr))
+            return cr / ln if ln > 1e-15 else np.zeros(3, dtype=np.float64)
+        angs = []
+        for fl in ef.values():
+            if len(fl) == 2 and fo[fl[0]] == 1 and fo[fl[1]] == 1:
+                d = max(-1.0, min(1.0, float(np.dot(_fn(fl[0]), _fn(fl[1])))))
+                angs.append(math.degrees(math.acos(d)))
+        self.assertGreater(len(angs), 0)
+        self.assertEqual(sum(1 for a in angs if a > 120.0), 0)
+        self.assertLess(float(np.percentile(angs, 90)), 25.0)
+
 
 if __name__ == "__main__":
     unittest.main()
