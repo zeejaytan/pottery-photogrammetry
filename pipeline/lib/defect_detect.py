@@ -1692,13 +1692,41 @@ def extract_magenta_face_mask_from_textured_obj(
     tri_uv = UV[FT_arr[valid]]
     cu = tri_uv[:, :, 0].mean(axis=1)
     cv = tri_uv[:, :, 1].mean(axis=1)
-    xs = np.clip(np.round(cu * (W - 1)).astype(np.int64), 0, W - 1)
-    ys = np.clip(np.round((1.0 - cv) * (H - 1)).astype(np.int64), 0, H - 1)
+    # OpenMVS TextureMesh encodes pixel coordinates as col / W and 1 - row / H.
+    xs = np.clip(np.round(cu * W).astype(np.int64), 0, W - 1)
+    ys = np.clip(np.round((1.0 - cv) * H).astype(np.int64), 0, H - 1)
     px = img[ys, xs]
     B = px[:, 0].astype(np.float64)
     G = px[:, 1].astype(np.float64)
     R = px[:, 2].astype(np.float64)
     flags = (B > float(b_min)) & (R > float(r_min)) & (G < float(g_max))
+    # For degenerate-UV empty-color triangles, JPEG 4:2:0 chroma bleed can damp
+    # a border pixel slightly below strict magenta thresholds; accept it only
+    # when strongly purple-magenta and directly adjacent to a strict magenta pixel.
+    uv_span = np.max(tri_uv.max(axis=1) - tri_uv.min(axis=1), axis=1)
+    is_degen = uv_span < 1e-6
+    near_mag = (
+        is_degen
+        & (~flags)
+        & (B > 120.0)
+        & (R > 120.0)
+        & (G < 100.0)
+        & ((B - G) > 60.0)
+        & ((R - G) > 60.0)
+    )
+    if np.any(near_mag):
+        strict_img = (
+            (img[:, :, 0].astype(np.float64) > float(b_min))
+            & (img[:, :, 2].astype(np.float64) > float(r_min))
+            & (img[:, :, 1].astype(np.float64) < float(g_max))
+        )
+        for idx in np.nonzero(near_mag)[0]:
+            x0 = max(0, int(xs[idx]) - 1)
+            x1 = min(W, int(xs[idx]) + 2)
+            y0 = max(0, int(ys[idx]) - 1)
+            y1 = min(H, int(ys[idx]) + 2)
+            if np.any(strict_img[y0:y1, x0:x1]):
+                flags[idx] = True
     mag[np.nonzero(valid)[0]] = flags
     return V_arr, F_arr, mag
 

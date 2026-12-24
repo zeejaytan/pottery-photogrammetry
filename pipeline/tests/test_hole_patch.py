@@ -1762,6 +1762,50 @@ class HolePatchTests(unittest.TestCase):
             )
             self.assertFalse(bool(empty.any()))
 
+    def test_magenta_extract_openmvs_uv_and_jpeg_bleed(self):
+        # 64x64 atlas with right-edge OpenMVS empty-color patch at y=2..4, x=62..63
+        # and a JPEG 4:2:0-damped purple-magenta pixel at (y=2, x=61) next to clay.
+        size = 64
+        img = np.full((size, size, 3), (80, 90, 100), dtype=np.uint8)
+        img[2:5, 62:64] = (255, 0, 255)
+        img[2, 61] = (167, 48, 177)
+        with tempfile.TemporaryDirectory() as td:
+            td = Path(td)
+            atlas_path = td / "atlas_map_Kd.png"
+            cv2.imwrite(str(atlas_path), img)
+            obj_path = td / "openmvs_uv.obj"
+            # 6 triangles sharing simple valid vertex coordinates:
+            # f0: degen UV at (62/64, 1-2/64) -> (W-1) lands on x=61 (bleed), W lands on x=62 (magenta)
+            # f1: degen UV at (61/64, 1-2/64) -> damped purple adjacent to strict magenta -> True
+            # f2: non-degen UV whose centroid lands at (61/64, 1-2/64) -> must stay False
+            # f3: degen UV at (61/64, 1-3/64) -> clay pixel adjacent to strict magenta -> False
+            # f4: degen UV at (60/64, 1-2/64) -> clay pixel -> False
+            lines = [
+                "v 0 0 0", "v 1 0 0", "v 0 1 0",
+                # vt 1: right-edge empty-color corner (x=62, y=2)
+                f"vt {62.0 / size:.9f} {1.0 - 2.0 / size:.9f}",
+                # vt 2: damped purple border pixel (x=61, y=2)
+                f"vt {61.0 / size:.9f} {1.0 - 2.0 / size:.9f}",
+                # vt 3,4,5: non-degenerate triangle averaging to vt 2
+                f"vt {61.0 / size - 0.01:.9f} {1.0 - 2.0 / size:.9f}",
+                f"vt {61.0 / size + 0.01:.9f} {1.0 - 2.0 / size:.9f}",
+                f"vt {61.0 / size:.9f} {1.0 - 2.0 / size:.9f}",
+                # vt 6: clay directly adjacent to magenta (x=61, y=3)
+                f"vt {61.0 / size:.9f} {1.0 - 3.0 / size:.9f}",
+                # vt 7: clay (x=60, y=2)
+                f"vt {60.0 / size:.9f} {1.0 - 2.0 / size:.9f}",
+                "f 1/1 2/1 3/1",
+                "f 1/2 2/2 3/2",
+                "f 1/3 2/4 3/5",
+                "f 1/6 2/6 3/6",
+                "f 1/7 2/7 3/7",
+            ]
+            obj_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+            _, _, mask = dd.extract_magenta_face_mask_from_textured_obj(
+                str(obj_path), atlas_path=str(atlas_path)
+            )
+            self.assertEqual(mask.tolist(), [True, True, False, False, False])
+
     def test_magenta_seeded_catches_grazed_bump_and_skips_flat_or_crease(self):
         from unittest import mock
         V0, F = box_surface(40.0, 30.0, 8.0, 1.0)
