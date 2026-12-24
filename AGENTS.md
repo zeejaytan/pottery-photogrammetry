@@ -11,6 +11,8 @@ meshes. This is the primary reconstruction route for the project.
 **Route chosen 2026-09-02** over MILo for surface accuracy (one capture, seven sherds:
 `../MILo/docs/notes/A02_MESH_METHOD_COMPARISON.md`).
 
+- **Grog3D (mesh from a few photographs) was tried and set aside, 2026-12-25:** no break edge on any of
+  seven A02 sherds. [docs/notes/GROG3D_TRIAL.md](docs/notes/GROG3D_TRIAL.md).
 - **Check break edges sherd by sherd before feeding any mesh downstream.** On sherd SH5 no method
   produced a fracture edge, and a median across sherds hides that.
 - **Judge fold by connected runs, not total length** (`scripts/experiments/measure_fold.py`):
