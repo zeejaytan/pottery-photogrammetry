@@ -1764,8 +1764,8 @@ def detect_magenta_seeded_patches(
     max_seed_elong_bump=4.0,
     elong_bump_min_height_mm=0.8,
     min_bump_height_mm=0.35,
-    skirt_max_dist_mm=3.5,
-    skirt_min_height_mm=0.20,
+    skirt_max_dist_mm=6.0,
+    skirt_min_height_mm=0.12,
     skirt_max_fold_deg=35.0,
     max_area_frac=0.15,
     max_hole_perimeter_mm=150.0,
@@ -1887,11 +1887,14 @@ def detect_magenta_seeded_patches(
         if h_ref is not None:
             seed_tree = cKDTree(pts_seed)
             d_seed, _ = seed_tree.query(V, k=1)
-            ok = (
-                (fold <= float(skirt_max_fold_deg))
-                & (np.abs(h_ref) >= float(skirt_min_height_mm))
-                & (d_seed <= float(skirt_max_dist_mm))
+            n_unit = normals / np.maximum(np.linalg.norm(normals, axis=1, keepdims=True), 1e-15)
+            n_dot = n_unit @ ref["n"]
+            height_ok = (
+                ((d_seed <= 3.5) & (np.abs(h_ref) >= float(skirt_min_height_mm)))
+                | ((d_seed > 3.5) & (d_seed <= float(skirt_max_dist_mm)) & (h_ref >= float(skirt_min_height_mm)))
             )
+            fold_ok = (fold <= float(skirt_max_fold_deg)) | ((h_ref >= 0.25) & (n_dot > 0.35))
+            ok = height_ok & fold_ok & (d_seed <= float(skirt_max_dist_mm))
             q = deque(sorted(seed_v_set))
             while q:
                 v = q.popleft()
@@ -1904,6 +1907,29 @@ def detect_magenta_seeded_patches(
                         q.append(w)
         for v in list(expanded_v):
             expanded_v.update(int(w) for w in adj[v])
+        # Conditional rim-foot cleanup (up to 2 passes): absorb adjacent outer-slope
+        # vertices if the current boundary still sits above clean clay.
+        if h_ref is not None:
+            for _cleanup_pass in range(2):
+                add_foot = set()
+                for v in expanded_v:
+                    if not (h_ref[v] > float(skirt_min_height_mm)
+                            and (fold[v] <= float(skirt_max_fold_deg) or h_ref[v] >= 0.25)):
+                        continue
+                    is_bnd = any(int(w) not in expanded_v for w in adj[v])
+                    if not is_bnd:
+                        continue
+                    for w in adj[v]:
+                        w = int(w)
+                        if w in expanded_v:
+                            continue
+                        if (d_seed[w] <= float(skirt_max_dist_mm) + 2.0
+                                and n_dot[w] > 0.50
+                                and (fold[w] <= float(skirt_max_fold_deg) or h_ref[w] >= 0.25)):
+                            add_foot.add(w)
+                if not add_foot:
+                    break
+                expanded_v.update(add_foot)
         face_idx = _region_face_positions(F, expanded_v)
         if not face_idx:
             continue

@@ -237,7 +237,8 @@ patch_clamp_holes:
   large_span_mm: 8.0              # larger holes/stubs get the large flag (repaired anyway)
   max_bulge_mm: 0.1               # max outward offset of any patched vertex above a fitted surface
   rim_trim_mm: 0.0                # width trimmed round each rim before filling
-  edge_entry_tol_mm: 0.5          # max gap between quadric intersection and scanned edge at entry
+  edge_entry_tol_mm: 1.0          # max gap between quadric intersection and scanned edge at entry
+  edge_max_surface_rms_mm: 0.60   # reject rough non-clamp corners when continuing edges
   min_observed_views: 3           # min unoccluded in-mask views within visibility_max_incidence_deg
   visibility_max_incidence_deg: 70.0
   visibility_out_of_mask_frac: 0.5
@@ -260,9 +261,11 @@ patch_clamp_holes:
   magenta_min_seed_span_mm: 5.0
   magenta_max_seed_span_mm: 25.0
   magenta_max_seed_elong: 2.8
+  magenta_max_seed_elong_bump: 4.0
+  magenta_elong_bump_min_height_mm: 0.8
   magenta_min_bump_height_mm: 0.35
-  magenta_skirt_max_dist_mm: 3.5
-  magenta_skirt_min_height_mm: 0.20
+  magenta_skirt_max_dist_mm: 6.0
+  magenta_skirt_min_height_mm: 0.12
   magenta_skirt_max_fold_deg: 35.0
 slurm:
   account: punim2657

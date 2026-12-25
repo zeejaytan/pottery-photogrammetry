@@ -2125,6 +2125,79 @@ class HolePatchTests(unittest.TestCase):
         self.assertEqual(sum(1 for a in angs if a > 120.0), 0)
         self.assertLess(float(np.percentile(angs, 90)), 25.0)
 
+    def test_magenta_skirt_absorbs_wide_outer_rise_and_steep_bump_peak(self):
+        # Wide ~12 mm clamp bump on a flat sherd face with only a 3 mm magenta core
+        # and a steep >35 deg peak/ridge sitting ~4.5 mm from the magenta core.
+        V0, F = box_surface(60.0, 50.0, 10.0, 1.0)
+        V = V0.copy()
+        top_mask = V0[:, 2] > 4.5
+        r_main = np.hypot(V0[:, 0], V0[:, 1])
+        bump = 1.6 * np.exp(-0.5 * (r_main / 3.2) ** 2)
+        # Steep secondary outward ridge/peak at x=5.0 mm (fold > 35 deg)
+        r_peak = np.hypot(V0[:, 0] - 5.0, V0[:, 1])
+        peak = 0.65 * np.exp(-0.5 * (r_peak / 0.9) ** 2)
+        V[top_mask, 2] += bump[top_mask] + peak[top_mask]
+        cent = V0[F].mean(axis=1)
+        top_face = np.all(np.abs(V0[F, 2] - 5.0) < 1e-9, axis=1)
+        mag_mask = top_face & (np.hypot(cent[:, 0], cent[:, 1]) <= 1.6)
+        det = dd.detect_magenta_seeded_patches(V, F, mag_mask)
+        self.assertEqual(len(det["patches"]), 1)
+        removed_v = set(det["patches"][0]["vertices"])
+        peak_v = np.nonzero(top_mask & (r_peak <= 1.0))[0]
+        self.assertGreater(len(peak_v), 0)
+        self.assertTrue(all(int(v) in removed_v for v in peak_v))
+        res = hp.repair_mesh(V, F, mm_per_unit=1.0, cfg={}, magenta_face_mask=mag_mask)
+        self.assertEqual(res["record"]["failed_defects"], 0)
+        self.assertEqual(hp.find_boundary_loops(res["F"]), [])
+        d = res["record"]["defects"][0]
+        self.assertLessEqual(float(d["bulge_after_mm"]), 0.10 + 1e-6)
+        self.assertLessEqual(float(d["dip_mm"]), 0.08 + 1e-6)
+        Vout = res["V"]
+        vo = res["vertex_attrs"]["origin"]
+        # No surviving original peak vertex should remain > 0.20 mm above flat clay.
+        orig_near = (vo == 0) & (Vout[:, 2] > 0.0) & (np.hypot(Vout[:, 0], Vout[:, 1]) <= 8.0)
+        self.assertLessEqual(float(np.max(Vout[orig_near, 2] - 5.0)), 0.20 + 1e-6)
+
+    def test_face_fill_eliminates_saucer_dip_and_rim_cliff(self):
+        # Curved sherd face with a broad clamp bump whose rim leaves tilted/high shoulders.
+        V, F = sphere(5, 60.0)
+        r_xy = np.hypot(V[:, 0], V[:, 1])
+        top = V[:, 2] > 30.0
+        # Add outward clamp bump + slight tilted shoulder on one side
+        V[top, 2] += 1.4 * np.exp(-0.5 * (r_xy[top] / 4.2) ** 2)
+        V[top, 2] += 0.35 * np.exp(-0.5 * (np.hypot(V[top, 0] - 5.0, V[top, 1]) / 1.5) ** 2)
+        cent = V[F].mean(axis=1)
+        top_f = cent[:, 2] > 30.0
+        mag_mask = top_f & (np.hypot(cent[:, 0], cent[:, 1]) <= 3.5)
+        res = hp.repair_mesh(V, F, mm_per_unit=1.0, cfg={}, magenta_face_mask=mag_mask)
+        self.assertEqual(res["record"]["failed_defects"], 0)
+        self.assertEqual(hp.find_boundary_loops(res["F"]), [])
+        self.assertGreaterEqual(len(res["record"]["defects"]), 1)
+        d = res["record"]["defects"][0]
+        self.assertLessEqual(float(d["bulge_after_mm"]), 0.10 + 1e-6)
+        self.assertLessEqual(float(d["dip_mm"]), 0.08 + 1e-6)
+        Vout = res["V"]
+        Fout = res["F"]
+        fo = res["face_attrs"]["origin"]
+        ef = {}
+        for fi, tri in enumerate(Fout):
+            a, b, c = int(tri[0]), int(tri[1]), int(tri[2])
+            for u, v in ((a, b), (b, c), (c, a)):
+                k = (u, v) if u < v else (v, u)
+                ef.setdefault(k, []).append(fi)
+        def _fn(fi):
+            a, b, c = Fout[fi]
+            cr = np.cross(Vout[b] - Vout[a], Vout[c] - Vout[a])
+            ln = float(np.linalg.norm(cr))
+            return cr / ln if ln > 1e-15 else np.zeros(3, dtype=np.float64)
+        rim_angs = []
+        for fl in ef.values():
+            if len(fl) == 2 and fo[fl[0]] != fo[fl[1]]:
+                dot = max(-1.0, min(1.0, float(np.dot(_fn(fl[0]), _fn(fl[1])))))
+                rim_angs.append(math.degrees(math.acos(dot)))
+        self.assertGreater(len(rim_angs), 0)
+        self.assertLess(float(np.percentile(rim_angs, 90)), 20.0)
+
 
 if __name__ == "__main__":
     unittest.main()

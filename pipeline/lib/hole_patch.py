@@ -1125,8 +1125,8 @@ DEFAULTS = {
     "magenta_max_seed_elong_bump": 4.0,
     "magenta_elong_bump_min_height_mm": 0.8,
     "magenta_min_bump_height_mm": 0.35,
-    "magenta_skirt_max_dist_mm": 3.5,
-    "magenta_skirt_min_height_mm": 0.20,
+    "magenta_skirt_max_dist_mm": 6.0,
+    "magenta_skirt_min_height_mm": 0.12,
     "magenta_skirt_max_fold_deg": 35.0,
 }
 
@@ -1135,6 +1135,49 @@ def _defect_face_area(V, F, face_ids):
     if not face_ids:
         return 0.0
     return float(dd.face_areas(V, F[np.asarray(list(face_ids), dtype=np.int64)]).sum())
+
+
+def _smooth_patch_offsets(Vd, Fd, movable_ids, fixed_ids, surf, n_passes=6, omega=0.50):
+    """Harmonic relaxation of signed normal offsets above surf (preserves curvature)."""
+    mov = sorted(int(v) for v in movable_ids if 0 <= int(v) < len(Vd))
+    if not mov:
+        return
+    mov_set = set(mov)
+    nbrs = defaultdict(set)
+    for tri in Fd:
+        a, b, c = int(tri[0]), int(tri[1]), int(tri[2])
+        if a in mov_set or b in mov_set or c in mov_set:
+            if a in mov_set:
+                nbrs[a].add(b); nbrs[a].add(c)
+            if b in mov_set:
+                nbrs[b].add(c); nbrs[b].add(a)
+            if c in mov_set:
+                nbrs[c].add(a); nbrs[c].add(b)
+    all_vs = set(mov)
+    for v in mov:
+        all_vs.update(nbrs[v])
+    h = {v: float(surface_offset(surf, Vd[v])) for v in all_vs}
+    h_init = {v: h[v] for v in mov}
+    fixed_set = set(int(v) for v in fixed_ids)
+    n_vec = surf["n"]
+    for _ in range(int(n_passes)):
+        updates = {}
+        for v in mov:
+            if v in fixed_set:
+                continue
+            nb = nbrs.get(v)
+            if not nb:
+                continue
+            avg = sum(h[w] for w in nb) / float(len(nb))
+            updates[v] = (1.0 - float(omega)) * h[v] + float(omega) * avg
+        if not updates:
+            break
+        h.update(updates)
+    for v in mov:
+        if v not in fixed_set:
+            dh = h[v] - h_init[v]
+            if abs(dh) > 1e-12:
+                Vd[v] = Vd[v] + dh * n_vec
 
 
 def _clamp_bulge(Vw, new_vertex_ids, surfaces, max_bulge_mm):
@@ -1887,8 +1930,31 @@ def repair_mesh(
                     face_origin_d = np.concatenate([face_origin_d, fo_new])
                 defect_new_vertices.update(int(x) for x in new_v)
                 defect_new_faces.update(int(x) for x in new_f)
-                # Step 8 bulge clamp against the single fitted surface
+                # Step 8 bulge clamp against the single fitted surface, plus soft dip
+                # floor and curvature-preserving offset smoothing to avoid saucer sag
+                # or clamp cliffs at the rim.
                 b_before, b_after, d_ip = _clamp_bulge(Vd, list(defect_new_vertices), face_fill_surfaces, float(cfg["max_bulge_mm"]))
+                s_face = face_fill_surfaces[0]
+                max_dip = 0.06
+                adjusted = False
+                loop_pts_arr = Vd[np.asarray(loop, dtype=np.int64)]
+                loop_tree_f = cKDTree(loop_pts_arr) if len(loop_pts_arr) else None
+                for vid in defect_new_vertices:
+                    vid = int(vid)
+                    if 0 <= vid < len(Vd):
+                        off = float(surface_offset(s_face, Vd[vid]))
+                        if off < -max_dip:
+                            d_rim = float(loop_tree_f.query(Vd[vid], k=1)[0]) if loop_tree_f is not None else 1.5
+                            w_lift = min(1.0, d_rim / 1.5)
+                            if w_lift > 1e-9:
+                                Vd[vid] = Vd[vid] + w_lift * (-max_dip - off) * s_face["n"]
+                                adjusted = True
+                if b_before > float(cfg["max_bulge_mm"]) + 1e-9 or adjusted:
+                    _smooth_patch_offsets(
+                        Vd, Fd, defect_new_vertices, set(int(x) for x in loop),
+                        s_face, n_passes=6, omega=0.50,
+                    )
+                    _, b_after, d_ip = _clamp_bulge(Vd, list(defect_new_vertices), face_fill_surfaces, float(cfg["max_bulge_mm"]))
                 _check_patch_envelope(Vd, loop, defect_new_vertices, span)
                 bulge_before, bulge_after, dip = b_before, b_after, d_ip
                 inferred_d = set(x for x in inferred_d if x < len(Vd))
@@ -2140,6 +2206,7 @@ def repair_mesh(
                 # Fill parts in order; fair each part isolated from sibling parts
                 # across the chord so C1 fairing follows only its own surface.
                 defect_part_faces = []
+                defect_part_interiors = []
                 for lab, outline in outlines:
                     pts = Vd[np.asarray(outline, dtype=np.int64)]
                     T_local = cg.fill_polyline(pts)
@@ -2192,6 +2259,7 @@ def repair_mesh(
                                     Vfair[vid] = Vd[vid]
                         Vd = Vfair
                     defect_part_faces.append(this_part_faces)
+                    defect_part_interiors.append((int(lab), set(int(x) for x in nv_ids) - fixed_vertices))
                 # Step 7: cross-section profiles and moving patch vertices near edge lines.
                 profile_orig_tree = cKDTree(Vd[:min(n_orig, len(Vd))])
                 for ch in chord_infos:
@@ -2400,10 +2468,21 @@ def repair_mesh(
                         for pi, vid in enumerate(patch_ids):
                             if dists[pi] <= 0.25:
                                 inferred_d.add(int(vid))
-                # Step 8: bulge clamp against all surfaces
+                # Step 8: bulge clamp against all surfaces; smooth per-part offsets if
+                # clamping moved vertices so sharp rim cliffs are softened without flattening.
                 b_before, b_after, d_ip = _clamp_bulge(
                     Vd, list(defect_new_vertices), surfaces, float(cfg["max_bulge_mm"])
                 )
+                if b_before > float(cfg["max_bulge_mm"]) + 1e-9:
+                    for part_lab, part_mov in defect_part_interiors:
+                        if part_mov and 0 <= part_lab < len(surfaces):
+                            _smooth_patch_offsets(
+                                Vd, Fd, part_mov, fixed_vertices,
+                                surfaces[part_lab], n_passes=4, omega=0.45,
+                            )
+                    _, b_after, d_ip = _clamp_bulge(
+                        Vd, list(defect_new_vertices), surfaces, float(cfg["max_bulge_mm"])
+                    )
                 _check_patch_envelope(Vd, loop, defect_new_vertices, span)
                 bulge_before, bulge_after, dip = b_before, b_after, d_ip
 
