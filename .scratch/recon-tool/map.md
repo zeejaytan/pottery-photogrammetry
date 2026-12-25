@@ -1,0 +1,49 @@
+# Recon Tool — Unified Photogrammetry CLI & Local Web UI
+
+**Answers:** U16
+
+**Prior work searched:** GitHub "colmap openmvs local web UI slurm", "Meshroom WebODM COLMAP GUI". Found: https://github.com/yeicor/colmap-openmvs-app (local COLMAP+OpenMVS web app, no Slurm/SAM3/clamp-patch), https://github.com/alicevision/meshroom (desktop node-graph GUI, AliceVision engine), https://github.com/OpenDroneMap/WebODM (Docker aerial-drone web UI), https://github.com/14931236/runjob (Slurm command wrapper); locally checked `C:/PR/visual-qa` (shared `viser` 3D eye-instrument), `C:/PR/MILo/scripts/run_tree.sh`, and `C:/PR/pottery-photogrammetry/pipeline/bin/pipeline_main.sh`. None covers our Spartan Slurm + SAM 3 strict binary mask + seasonal plate scale + magenta TextureMesh + clamp-hole patch + Hard Rule 1 (no Spartan daemon) workflow.
+
+## Destination
+
+A Stage 3 specification in `pottery-photogrammetry/.scratch/recon-tool/spec.md` for a polished laptop-first CLI + local web UI (`localhost`) + agent skill wrapper that runs the full modern photogrammetry route by default with zero remembered flags, exposes optional stages (MILo 3DGS, COLMAP Delaunay/Poisson mesh, unmasked baseline, overrides) behind `--advanced` / an Advanced UI toggle, and locks its auto-detection and handoff gates after folding in the `M04`/`N01`/`D05` Spartan smoke-test findings.
+
+## Notes
+
+- **Round 1 decisions settled (2026-12-26):**
+  1. **Repo home:** `pottery-photogrammetry` owns the unified tool. `MILo/scripts/run_tree.sh` and `pipeline/bin/pipeline_main.sh` stay untouched until parity is reached, then are retired or turned into thin wrappers.
+  2. **UI scope (Option A alongside Option C from day one):** Design and build the local web UI (`localhost`) alongside the unified CLI and agent skill wrapper, sharing one backend and structured JSON run/QA contract.
+  3. **Where invoked:** Laptop-first CLI + local web UI talking to Spartan strictly via one-shot SSH + Slurm (Hard Rule 1: zero daemons, agents, or always-on connections on Spartan), backed by a single Spartan-side runner module inside `pottery-photogrammetry`.
+  4. **Default vs `--advanced` stages:**
+     - Default (zero switches): `SAM 3 strict binary masks → COLMAP SfM + turntable gate → OpenMVS dense/refine → auto-detected seasonal plate/board scale → CPU magenta TextureMesh → split sherds → clamp-hole patch → watertight/manifold gate + visual QA renders`.
+     - Behind `--advanced` / Advanced UI toggle: `--with-milo` (3DGS), `--with-colmap-mesh` (Delaunay/Poisson), `--unmasked` (baseline only), plus explicit overrides (`--plate blue|grey|board`, `--tag <name>`, `--from <stage>`, `--dry-run`).
+  5. **Intent link:** `Answers: U16` (`C:/PR/intent/U16-shortest-route-to-one-reassembled-pot.md`), owning Thesis Aim 1 (field-ready pipeline) and stage-to-stage handoff checks.
+- **Hard rules every ticket obeys:**
+  - No Claude session, runner, daemon, or always-on connection on Spartan (`AGENTS.md` Hard Rule 1).
+  - Spartan only fetches (`git pull --ff-only`), never edits or commits in a checkout (Hard Rule 2).
+  - Nothing deleted without a read-back record (Hard Rule 3); runs are non-destructive under dated/tagged paths.
+  - Heavy data (meshes, HDF5, captures, checkpoints) stays on Spartan, never in git (Hard Rule 5).
+  - `95%` file-quota stop stays in `new_run.sh` (Hard Rule 4).
+- **Workflow & related docs:** Follows `docs/agents/workflow.md` (Stage 2 Wayfinder → Stage 3 `/to-spec`) and `docs/agents/issue-tracker.md` ("Wayfinding operations"). Reuse `visual-qa/` conventions (`docs/agents/visual-qa.md`) for optional 3D orbit/overlay inspection rather than building a second 3D viewer.
+- **Queued smoke tests feeding this map (submitted 2026-12-25):**
+  - `03072025/M04` (2025 static marker strips, blue plate): `37606215`..`37606219`
+  - `03072025/N01` (2025 circular marker disc, blue plate): `37606220`..`37606224`
+  - `18062026/D05` (2026 light-box rig, grey metal plate, marker disc): `37606225`..`37606229`
+
+## Decisions so far
+
+<!-- one line per resolved decision ticket -->
+
+## Not yet specified
+
+- Exact cutover and deprecation schedule for `MILo/scripts/run_tree.sh`, `pipeline/bin/pipeline_main.sh`, and per-run ad-hoc `04_post.py` scripts once parity is verified.
+- Batch queue UX, concurrency caps, and punim2657 file-quota guardrails when submitting multiple captures at once.
+- Laptop installation and packaging UX (Windows PowerShell entrypoint, `pipx`/venv, single-click launcher for the local web UI, SSH config pre-flight checks).
+- Exact Antigravity/Claude skill wrapper shape and how agents invoke the CLI cleanly without duplicating documentation.
+
+## Out of scope
+
+- Any persistent daemon, runner, web server, or always-on connection on Spartan (Hard Rule 1).
+- Modifying core reconstruction/patching algorithms (COLMAP, OpenMVS, SAM 3, `hole_patch.py` geometry logic).
+- Cloud hosting, remote multi-user authentication, or public deployment.
+- Downstream sherd reassembly (SfS++, GARF, TORA, agent assembly).
