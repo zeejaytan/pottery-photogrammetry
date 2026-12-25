@@ -1764,7 +1764,7 @@ def detect_magenta_seeded_patches(
     max_seed_elong_bump=4.0,
     elong_bump_min_height_mm=0.8,
     min_bump_height_mm=0.35,
-    skirt_max_dist_mm=6.0,
+    skirt_max_dist_mm=5.0,
     skirt_min_height_mm=0.12,
     skirt_max_fold_deg=35.0,
     max_area_frac=0.15,
@@ -1907,10 +1907,10 @@ def detect_magenta_seeded_patches(
                         q.append(w)
         for v in list(expanded_v):
             expanded_v.update(int(w) for w in adj[v])
-        # Conditional rim-foot cleanup (up to 2 passes): absorb adjacent outer-slope
+        # Conditional rim-foot cleanup (1 pass): absorb adjacent outer-slope
         # vertices if the current boundary still sits above clean clay.
         if h_ref is not None:
-            for _cleanup_pass in range(2):
+            for _cleanup_pass in range(1):
                 add_foot = set()
                 for v in expanded_v:
                     if not (h_ref[v] > float(skirt_min_height_mm)
@@ -1923,7 +1923,7 @@ def detect_magenta_seeded_patches(
                         w = int(w)
                         if w in expanded_v:
                             continue
-                        if (d_seed[w] <= float(skirt_max_dist_mm) + 2.0
+                        if (d_seed[w] <= float(skirt_max_dist_mm) + 1.0
                                 and n_dot[w] > 0.50
                                 and (fold[w] <= float(skirt_max_fold_deg) or h_ref[w] >= 0.25)):
                             add_foot.add(w)

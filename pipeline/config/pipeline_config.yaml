@@ -264,7 +264,7 @@ patch_clamp_holes:
   magenta_max_seed_elong_bump: 4.0
   magenta_elong_bump_min_height_mm: 0.8
   magenta_min_bump_height_mm: 0.35
-  magenta_skirt_max_dist_mm: 6.0
+  magenta_skirt_max_dist_mm: 5.0
   magenta_skirt_min_height_mm: 0.12
   magenta_skirt_max_fold_deg: 35.0
 slurm:

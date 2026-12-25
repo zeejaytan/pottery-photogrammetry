@@ -2198,6 +2198,65 @@ class HolePatchTests(unittest.TestCase):
         self.assertGreater(len(rim_angs), 0)
         self.assertLess(float(np.percentile(rim_angs, 90)), 20.0)
 
+    def test_rough_wavy_face_rim_has_no_clamp_crater_cliff(self):
+        # Wavy/ridged sherd wall with a +0.8 mm clay ridge running straight across the hole rim.
+        V0, F = box_surface(60.0, 50.0, 10.0, 1.0)
+        V = V0.copy()
+        top_mask = V0[:, 2] > 4.5
+        # Smooth natural clay ridge across the rim (not a clamp bump)
+        ridge = 0.8 * np.exp(-0.5 * ((V0[:, 1] - 0.0) / 5.0) ** 2)
+        V[top_mask, 2] += ridge[top_mask]
+        # Cut a hole directly through the ridge (mimicking a carved clamp bump on rough clay)
+        F_cut = cut_faces_near(V, F, (0.0, 0.0, 5.8), 6.0)
+        res = hp.repair_mesh(V, F_cut, mm_per_unit=1.0, cfg={})
+        self.assertEqual(res["record"]["failed_defects"], 0)
+        self.assertEqual(hp.find_boundary_loops(res["F"]), [])
+        Vout = res["V"]; Fout = res["F"]; fo = res["face_attrs"]["origin"]
+        ef = {}
+        for fi, tri in enumerate(Fout):
+            a, b, c = int(tri[0]), int(tri[1]), int(tri[2])
+            for u, v in ((a, b), (b, c), (c, a)):
+                ef.setdefault((u, v) if u < v else (v, u), []).append(fi)
+        def _fn(fi):
+            a, b, c = Fout[fi]
+            cr = np.cross(Vout[b] - Vout[a], Vout[c] - Vout[a])
+            ln = float(np.linalg.norm(cr))
+            return cr / ln if ln > 1e-15 else np.zeros(3, dtype=np.float64)
+        rim_angs = [
+            math.degrees(math.acos(max(-1.0, min(1.0, float(np.dot(_fn(fl[0]), _fn(fl[1])))))))
+            for fl in ef.values() if len(fl) == 2 and fo[fl[0]] != fo[fl[1]]
+        ]
+        self.assertGreater(len(rim_angs), 0)
+        self.assertLess(float(np.percentile(rim_angs, 90)), 25.0)
+        self.assertLess(float(max(rim_angs)), 55.0)
+        self.assertEqual(sum(1 for a in rim_angs if a > 60.0), 0)
+
+    def test_narrow_edge_patch_rolling_stays_flush_at_side_rim(self):
+        # Worn-edge hole with a relatively heavy rounded fillet close to side rims.
+        V, F = rounded_slab(lambda x: 2.2, 0.5)
+        F_cut = cut_faces_near(V, F, (0.0, -20.0, 4.0), 5.0)
+        res = hp.repair_mesh(V, F_cut, mm_per_unit=1.0, cfg={})
+        self.assertEqual(res["record"]["failed_defects"], 0)
+        self.assertEqual(hp.find_boundary_loops(res["F"]), [])
+        Vout = res["V"]; Fout = res["F"]; fo = res["face_attrs"]["origin"]
+        ef = {}
+        for fi, tri in enumerate(Fout):
+            a, b, c = int(tri[0]), int(tri[1]), int(tri[2])
+            for u, v in ((a, b), (b, c), (c, a)):
+                ef.setdefault((u, v) if u < v else (v, u), []).append(fi)
+        def _fn(fi):
+            a, b, c = Fout[fi]
+            cr = np.cross(Vout[b] - Vout[a], Vout[c] - Vout[a])
+            ln = float(np.linalg.norm(cr))
+            return cr / ln if ln > 1e-15 else np.zeros(3, dtype=np.float64)
+        rim_angs = [
+            math.degrees(math.acos(max(-1.0, min(1.0, float(np.dot(_fn(fl[0]), _fn(fl[1])))))))
+            for fl in ef.values() if len(fl) == 2 and fo[fl[0]] != fo[fl[1]]
+        ]
+        self.assertGreater(len(rim_angs), 0)
+        self.assertLess(float(np.percentile(rim_angs, 90)), 30.0)
+        self.assertEqual(sum(1 for a in rim_angs if a > 120.0), 0)
+
 
 if __name__ == "__main__":
     unittest.main()
