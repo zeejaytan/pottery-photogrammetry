@@ -32,7 +32,7 @@ A Stage 3 specification in `pottery-photogrammetry/.scratch/recon-tool/spec.md` 
 
 ## Decisions so far
 
-<!-- one line per resolved decision ticket -->
+- **01 — Audited stages, binaries, env vars, and drift (2026-12-26):** Promote the buried CPU-only OpenMVS 2.4.0 `InterfaceCOLMAP`/`TextureMesh` (5.2 MB, `OpenMVS_USE_CUDA=OFF`, `RPATH=tools/sfm-4.2.1/lib`) to `tools/openmvs-2.4.0-colmap4.2.1-cpu/bin/`; consolidate orchestration, strict binary-mask/arc gates, and `04_post*.py` into one runner in `pottery-photogrammetry`; keep `MILo` 3DGS, HF SAM 3 cache, and seasonal-plate release read-only; reconcile 17 drifting switches (incl. `MILo` laptop `82b2851` vs Spartan `2320f16` skew, broken `seasonal-plates-4a2563a` baseline gate, `pipeline_main.sh` omitting `--textured-obj`, and `sfm` 4.1.1 vs `sfm-4.2.1` defaults). Unblocks Ticket 03. ([01-audit-existing-stages-binaries-and-paths.md](issues/01-audit-existing-stages-binaries-and-paths.md))
 
 ## Not yet specified
 
