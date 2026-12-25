@@ -1669,6 +1669,29 @@ def repair_mesh(
                     comp_ids.add(ci)
         return comp_ids
 
+    def _loop_removed_faces(loop_verts):
+        visited = set()
+        queue = []
+        n = len(loop_verts)
+        for i in range(n):
+            u, v = int(loop_verts[i]), int(loop_verts[(i + 1) % n])
+            key = (u, v) if u < v else (v, u)
+            for fi in removed_edge_faces.get(key, []):
+                if fi not in visited:
+                    visited.add(fi)
+                    queue.append(fi)
+        while queue:
+            fi = queue.pop()
+            tri = F[fi]
+            a, b, c = int(tri[0]), int(tri[1]), int(tri[2])
+            for u, v in ((a, b), (b, c), (c, a)):
+                key = (u, v) if u < v else (v, u)
+                for nfi in removed_edge_faces.get(key, []):
+                    if nfi not in visited:
+                        visited.add(nfi)
+                        queue.append(nfi)
+        return visited
+
     face_removed_any = removed_face_count > 0 or cfg["rim_trim_mm"] > 0
     defects = []
     defect_samples = []  # parallel to defects: working vertex ids for smoothness
@@ -1739,6 +1762,7 @@ def repair_mesh(
             defect_id += 1
             continue
         comp_ids = _loop_components(loop)
+        loop_before_trim = list(loop)
         kind = _primary_kind(comp_ids, removed_components)
         # Snapshot before any rim trim or fill so a failed defect restores its
         # carved original faces and never leaves an open hole behind.
@@ -1798,10 +1822,20 @@ def repair_mesh(
             # Revert any rim trim/partial fill for this defect and restore all
             # original carved faces belonging to its removed components so a
             # refused defect never leaves an open hole in the mesh.
+            cand_fids = _loop_removed_faces(loop_before_trim)
+            if not cand_fids and comp_ids:
+                cand_fids = {
+                    fi for ci in comp_ids
+                    for fi in removed_components[ci]["faces"]
+                }
+            existing_tri_keys = {
+                tuple(sorted((int(t[0]), int(t[1]), int(t[2]))))
+                for t in Fw_before_defect
+            }
             restore_fids = sorted(
-                fi for ci in comp_ids
-                for fi in removed_components[ci]["faces"]
+                fi for fi in cand_fids
                 if fi not in restored_orig_faces
+                and tuple(sorted((int(F[fi, 0]), int(F[fi, 1]), int(F[fi, 2])))) not in existing_tri_keys
             )
             Fw = Fw_before_defect
             face_origin = face_origin_before_defect

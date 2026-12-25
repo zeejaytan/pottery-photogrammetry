@@ -2257,6 +2257,65 @@ class HolePatchTests(unittest.TestCase):
         self.assertLess(float(np.percentile(rim_angs, 90)), 30.0)
         self.assertEqual(sum(1 for a in rim_angs if a > 120.0), 0)
 
+    def test_rollback_overlapping_removed_components_deduplicates_faces(self):
+        from unittest import mock
+
+        V, F = box_surface(60.0, 40.0, 8.0, 1.0)
+        cent = V[F].mean(axis=1)
+        m1 = np.linalg.norm(cent - np.array([-2.0, -20.0, 4.0]), axis=1) <= 5.5
+        m2 = np.linalg.norm(cent - np.array([2.0, -20.0, 4.0]), axis=1) <= 5.5
+        fids1 = sorted(int(i) for i in np.nonzero(m1)[0])
+        fids2 = sorted(int(i) for i in np.nonzero(m2)[0])
+        self.assertGreater(len(set(fids1).intersection(fids2)), 0)
+        union_mask = m1 | m2
+
+        def _make_rec(fids):
+            verts = set(int(v) for v in F[np.asarray(fids, dtype=np.int64)].ravel())
+            return {
+                "face_indices": fids,
+                "n_faces_removed": len(fids),
+                "vertices": verts,
+                "n_vertices_removed": len(verts),
+                "removed_area_mm2": float(dd.face_areas(V, F[np.asarray(fids, dtype=np.int64)]).sum()),
+            }
+
+        fake_closed = {
+            "face_mask": union_mask,
+            "patches": [_make_rec(fids1), _make_rec(fids2)],
+            "skipped": [],
+        }
+
+        orig_q = hp._quadric_intersection_nearest
+
+        def far_along_edge(anchor, sa, sb):
+            q = orig_q(anchor, sa, sb)
+            if q is None:
+                return None
+            return np.asarray(q, dtype=np.float64) + np.array([20.0, 0.0, 0.0])
+
+        with mock.patch.object(dd, "detect_magenta_seeded_patches", return_value=fake_closed), \
+             mock.patch.object(hp, "_quadric_intersection_nearest", side_effect=far_along_edge):
+            res = hp.repair_mesh(V, F, mm_per_unit=1.0, cfg={}, magenta_face_mask=union_mask)
+
+        self.assertEqual(len(res["record"]["defects"]), 1)
+        d = res["record"]["defects"][0]
+        self.assertTrue(d["failed"])
+        self.assertTrue(d["rolled_back"])
+        self.assertEqual(d["reason"], "edge-does-not-continue")
+        Fout = res["F"]
+        unique_tris = {tuple(sorted((int(t[0]), int(t[1]), int(t[2])))) for t in Fout}
+        self.assertEqual(len(unique_tris), len(Fout))
+        self.assertEqual(len(Fout), len(F))
+        self.assertEqual(hp.find_boundary_loops(Fout), [])
+        edge_cnt = {}
+        for tri in Fout:
+            a, b, c = int(tri[0]), int(tri[1]), int(tri[2])
+            for u, v in ((a, b), (b, c), (c, a)):
+                k = (u, v) if u < v else (v, u)
+                edge_cnt[k] = edge_cnt.get(k, 0) + 1
+        self.assertTrue(all(cnt == 2 for cnt in edge_cnt.values()))
+        self.assertEqual(res["record"]["removed_faces_total"], 0)
+
 
 if __name__ == "__main__":
     unittest.main()
