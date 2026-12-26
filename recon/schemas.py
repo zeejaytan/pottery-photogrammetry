@@ -263,6 +263,61 @@ def atomic_write_json(path: str | os.PathLike[str], data: Any) -> Path:
     return target
 
 
+class StagePlan(BaseModel):
+    """One Slurm stage in a run/resume plan."""
+
+    name: str
+    job_key: str = ""
+    script: str = ""
+    resource: str = ""
+    mem: str = ""
+    time: str = ""
+    partition: str = ""
+    cpus: int = 8
+    gpus: int = 0
+    depends_on: list[str] = Field(default_factory=list)
+    description: str = ""
+
+
+class RunPlan(BaseModel):
+    """Dry-run plan / submit contract for recon run and recon resume."""
+
+    schema_version: Literal["1.0"] = SCHEMA_VERSION
+    kind: Literal["run", "resume"] = "run"
+    dry_run: bool = True
+    run_id: str = ""
+    capture: str = ""
+    tag: str = "default"
+    plate: str = "auto"
+    plate_mode: str = "auto"
+    from_stage: str = "masks"
+    created_utc: str = ""
+    command: str = ""
+    new_run_command: str = ""
+    new_run_sh: str = ""
+    new_run_args: list[str] = Field(default_factory=list)
+    submit_script: str = ""
+    new_run_script: str = ""
+    scripts: dict[str, str] = Field(default_factory=dict)
+    stage_scripts: dict[str, str] = Field(default_factory=dict)
+    stages: list[StagePlan] = Field(default_factory=list)
+    stage_map: dict[str, StagePlan] = Field(default_factory=dict)
+    slurm_chain: list[dict[str, Any]] = Field(default_factory=list)
+    slurm: list[dict[str, Any]] = Field(default_factory=list)
+    resources: dict[str, Any] = Field(default_factory=dict)
+    resource_table: dict[str, Any] = Field(default_factory=dict)
+    inode_quota: dict[str, Any] = Field(default_factory=dict)
+    inode_quota_pct: float | None = None
+    ticket: TicketRef = Field(default_factory=TicketRef)
+    spartan_ticket: str = ""
+    capture_ticket: str = ""
+    options: RunOptions = Field(default_factory=RunOptions)
+    run_summary: RunSummary | None = None
+    archive_dir: str | None = None
+    script_dir: str = ""
+    notes: list[str] = Field(default_factory=list)
+
+
 # Field-compatible aliases used by earlier notes.
 GitInfo = GitProvenance
 TicketInfo = TicketRef
@@ -273,7 +328,7 @@ __all__ = [
     "SCHEMA_VERSION",
     "GitProvenance", "GitInfo", "TicketRef", "TicketInfo", "RunPaths", "PathsInfo",
     "RunOptions", "OptionsInfo", "StageState", "ScaleProvenance", "DefectSummary",
-    "RunSummary", "PatchQuality", "SherdRenders", "SherdQA", "SceneRenders",
+    "RunSummary", "StagePlan", "RunPlan", "PatchQuality", "SherdRenders", "SherdQA", "SceneRenders",
     "QAManifest", "QAReview", "DoctorCheck", "DoctorReport", "CaptureInfo",
     "CapturesReport", "atomic_write_json",
 ]
