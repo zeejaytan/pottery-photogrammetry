@@ -6,9 +6,11 @@
 
 **Blocked by:** 07, 08
 
-**Status:** ready-for-agent
+**Status:** in-progress
+**Working in:** chat on Thinkbook16 (2026-12-26)
+**Branch:** 09-spartan-runner-handoff-gates-run-and-resume, in /c/PR/worktrees/pottery-photogrammetry/09
+**Worker:** DeepSeek
 
-**Worker:** unassigned
 
 **Budget:** 8
 
