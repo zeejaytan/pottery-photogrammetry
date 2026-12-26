@@ -6,9 +6,11 @@
 
 **Blocked by:** 08, 09, 11
 
-**Status:** ready-for-agent
+**Status:** in-progress
+**Working in:** chat on Thinkbook16 (2026-12-26)
+**Branch:** 12-local-web-ui-launcher-and-agent-skill, in /c/PR/worktrees/pottery-photogrammetry/12
+**Worker:** DeepSeek
 
-**Worker:** unassigned
 
 **Budget:** 8
 
