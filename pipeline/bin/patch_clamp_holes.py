@@ -70,6 +70,8 @@ LIMIT_TYPES = {
     "magenta_min_seed_span_mm": float,
     "magenta_max_seed_span_mm": float,
     "magenta_max_seed_elong": float,
+    "magenta_max_seed_elong_bump": float,
+    "magenta_elong_bump_min_height_mm": float,
     "magenta_min_bump_height_mm": float,
     "magenta_skirt_max_dist_mm": float,
     "magenta_skirt_min_height_mm": float,
