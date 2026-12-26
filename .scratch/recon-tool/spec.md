@@ -224,5 +224,7 @@ All three verification seams agreed in Ticket 06 are required before calling v1 
 ## Further Notes
 
 - **Hard Rules:** All work obeys `C:/PR/AGENTS.md` Hard Rules 1–12 (no Spartan daemon, Spartan pull-only, nothing deleted without a read-back record, `95%` inode stop stays, heavy data never in git, no secrets, never edit over uncommitted work, no force-push).
-- **Stage 4 handoff:** Next step is `/to-tickets` to slice this spec into single-context vertical tickets under `pottery-photogrammetry/.scratch/recon-tool/issues/` (numbered after `06`, or cleanly in a build subfolder / sequence), run `python C:/PR/scripts/check_intent_links.py`, and perform the staffing pass (`Hand-over:` lines).
+- **Stage 4 tickets & staffing pass (2026-12-26):** Sliced into 7 vertical tickets under `issues/` (`07`–`13`). No repeating cross-ticket lane is needed; tickets are one-shot hand-overs:
+  - `07`–`12` (local code + unit/mocked-SSH tests): `DeepSeek` (DSH Baton) with a per-ticket hidden acceptance check under `C:/PR/artifacts/dsh-handover/recon-tool-<NN>/accept.py` written before each hand-over (`07` & `08` open at the frontier in parallel).
+  - `13` (CPU OpenMVS copy, 1 blue + 1 grey live Spartan capture, `recon ui` conservator eye-check, `U16` write-back): `Lead` (Seams 2 & 3).
 - **Closing the loop:** Once Seams 1–3 pass on the 1 blue-plate and 1 grey-plate live Spartan captures, record the run IDs, wall times, and conservator eye-check verdict back into `C:/PR/intent/U16-shortest-route-to-one-reassembled-pot.md`.
