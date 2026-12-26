@@ -114,6 +114,44 @@ def register_resume(subparsers: Any) -> argparse.ArgumentParser:
     return parser
 
 
+def register_status(subparsers: Any) -> argparse.ArgumentParser:
+    parser = subparsers.add_parser(
+        "status", help="show one run's live Slurm state and stage cards (defaults to latest)"
+    )
+    parser.add_argument("run_id", nargs="?", default=None, help="run id under Photogrammetry/runs/")
+    parser.add_argument("--json", action="store_true", dest="json", help="emit schema_version 1.0 JSON")
+    parser.set_defaults(handler=cmd_status, command_name="status")
+    return parser
+
+
+def register_fetch(subparsers: Any) -> argparse.ArgumentParser:
+    parser = subparsers.add_parser(
+        "fetch", help="fetch one run's out/ and sherd meshes into artifacts/recon/<run_id>/"
+    )
+    parser.add_argument("run_id", help="run id under Photogrammetry/runs/")
+    parser.add_argument("--json", action="store_true", dest="json", help="emit schema_version 1.0 JSON")
+    parser.set_defaults(handler=cmd_fetch, command_name="fetch")
+    return parser
+
+
+def register_review(subparsers: Any) -> argparse.ArgumentParser:
+    parser = subparsers.add_parser(
+        "review", help="inspect a fetched run, save local qa_review.json and opt-in sync"
+    )
+    parser.add_argument("run_id", help="run id under artifacts/recon/")
+    parser.add_argument("--open-folder", action="store_true", dest="open_folder", help="open artifacts/recon/<run_id>/ in explorer.exe")
+    parser.add_argument("--visual-qa", action="store_true", dest="visual_qa", help="stage a single/before-after view via stage_pair.py on demand")
+    parser.add_argument("--sherd", default=None, help="sherd id for --visual-qa")
+    parser.add_argument("--verdict", choices=["accept", "needs-rerun", "reject"], default=None)
+    parser.add_argument("--note", default=None, help="human note for qa_review.json")
+    parser.add_argument("--sherd-note", action="append", default=None, metavar="SHERD_ID=TEXT")
+    parser.add_argument("--role-override", action="append", default=None, metavar="SHERD_ID=PLATE|SHERD")
+    parser.add_argument("--sync-index", action="store_true", dest="sync_index", help="explicitly sync verdict and human_note to Spartan runs/index.tsv")
+    parser.add_argument("--json", action="store_true", dest="json", help="emit schema_version 1.0 JSON")
+    parser.set_defaults(handler=cmd_review, command_name="review")
+    return parser
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="recon",
@@ -123,12 +161,147 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--json", action="store_true", dest="json_global", help="emit JSON")
     parser.add_argument("--dry-run", action="store_true", dest="dry_run_global", help="print plan; never submit")
     parser.add_argument("--verbose", action="store_true", help="verbose diagnostics")
-    subparsers = parser.add_subparsers(dest="command", metavar="{doctor,captures,run,resume}")
+    subparsers = parser.add_subparsers(dest="command", metavar="{doctor,captures,run,resume,status,fetch,review}")
     register_doctor(subparsers)
     register_captures(subparsers)
     register_run(subparsers)
     register_resume(subparsers)
+    register_status(subparsers)
+    register_fetch(subparsers)
+    register_review(subparsers)
     return parser
+
+
+def cmd_status(args: argparse.Namespace) -> int:
+    from . import status as status_mod
+
+    try:
+        report = _resolve_maybe_async(status_mod.get_status(getattr(args, "run_id", None)))
+    except Exception as exc:  # noqa: BLE001
+        return _emit_error(args, exc, command="status")
+    if _want_json(args):
+        print(json.dumps(report.model_dump(mode="json"), indent=2))
+    else:
+        print(status_mod.format_status_report(report))
+    if report.error and (not report.found or report.rate_limited):
+        return 1
+    return 0
+
+
+def cmd_fetch(args: argparse.Namespace) -> int:
+    from . import fetch as fetch_mod
+
+    try:
+        result = _resolve_maybe_async(fetch_mod.fetch_run(getattr(args, "run_id", "")))
+    except Exception as exc:  # noqa: BLE001
+        return _emit_error(args, exc, command="fetch")
+    if _want_json(args):
+        print(json.dumps(result, indent=2))
+    else:
+        skipped = len(result.get("skipped") or [])
+        print(
+            f"fetched {result.get('run_id')} -> {result.get('dest')} "
+            f"({result.get('file_count', 0)} files"
+            + (f", skipped {skipped}" if skipped else "")
+            + ")"
+        )
+    return 0 if result.get("ok") else 1
+
+
+def _parse_key_value(
+    raw: str,
+    *,
+    what: str,
+    allowed: Sequence[str] | None = None,
+) -> tuple[str, str]:
+    if "=" not in raw:
+        raise ValueError(f"{what} must be <key>=<value>; got {raw!r}")
+    key, value = raw.split("=", 1)
+    key = key.strip()
+    if not key:
+        raise ValueError(f"{what} has an empty key: {raw!r}")
+    if allowed is not None:
+        value = value.strip().upper()
+        if value not in allowed:
+            raise ValueError(f"{what} for {key!r} must be one of {', '.join(allowed)}")
+    return key, value
+
+
+def cmd_review(args: argparse.Namespace) -> int:
+    from . import review as review_mod
+
+    run_id = getattr(args, "run_id", "")
+    try:
+        current = review_mod.load_review(run_id)
+        changed = False
+        if getattr(args, "verdict", None) is not None:
+            current.verdict = args.verdict
+            changed = True
+        if getattr(args, "note", None) is not None:
+            current.human_note = args.note
+            changed = True
+        for raw in getattr(args, "sherd_note", None) or []:
+            key, value = _parse_key_value(raw, what="--sherd-note")
+            current.sherd_notes[key] = value
+            changed = True
+        for raw in getattr(args, "role_override", None) or []:
+            key, value = _parse_key_value(
+                raw, what="--role-override", allowed=("PLATE", "SHERD")
+            )
+            current.role_overrides[key] = value
+            changed = True
+        if changed:
+            current = review_mod.save_review(current)
+        actions: dict[str, Any] = {"saved": changed}
+        if getattr(args, "open_folder", False):
+            actions["folder"] = review_mod.open_run_folder(run_id)
+        if getattr(args, "visual_qa", False):
+            actions["visual_qa"] = review_mod.stage_visual_qa(
+                run_id, sherd=getattr(args, "sherd", None)
+            )
+        rc = 0
+        if getattr(args, "sync_index", False):
+            sync_result = review_mod.sync_verdict_to_index(run_id)
+            actions["sync_index"] = sync_result
+            if not sync_result.get("ok"):
+                rc = 1
+    except Exception as exc:  # noqa: BLE001
+        return _emit_error(args, exc, command="review")
+    payload = {
+        "schema_version": "1.0",
+        "run_id": run_id,
+        "ok": rc == 0,
+        "review": current.model_dump(mode="json"),
+        "actions": actions,
+    }
+    if _want_json(args):
+        print(json.dumps(payload, indent=2))
+    else:
+        lines = [
+            f"recon review - {current.run_id}",
+            f"verdict: {current.verdict or '(none)'}",
+            f"note: {current.human_note}",
+        ]
+        if current.sherd_notes:
+            for sid, note in current.sherd_notes.items():
+                lines.append(f"sherd {sid}: {note}")
+        if current.role_overrides:
+            for sid, role in current.role_overrides.items():
+                lines.append(f"role {sid}: {role}")
+        if current.synced_to_index_utc:
+            lines.append(f"synced_to_index_utc: {current.synced_to_index_utc}")
+        if actions.get("folder"):
+            lines.append(f"opened folder: {actions['folder']}")
+        if actions.get("visual_qa"):
+            vq = actions["visual_qa"]
+            lines.append(f"visual-qa staged: {vq.get('desc')} (ok={vq.get('ok')})")
+        if actions.get("sync_index"):
+            sy = actions["sync_index"]
+            lines.append(f"index sync: ok={sy.get('ok')} rc={sy.get('returncode')}")
+            if not sy.get("ok") and sy.get("error"):
+                lines.append(f"  {sy['error']}")
+        print("\n".join(lines))
+    return rc
 
 
 def _doctor_failure(exc: BaseException) -> DoctorReport:
