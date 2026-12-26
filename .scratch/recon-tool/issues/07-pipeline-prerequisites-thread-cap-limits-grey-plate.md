@@ -6,9 +6,11 @@
 
 **Blocked by:** None (can start immediately)
 
-**Status:** ready-for-agent
+**Status:** in-progress
+**Working in:** chat on Thinkbook16 (2026-12-26)
+**Branch:** 07-pipeline-prerequisites-thread-cap-limits-grey-plate, in /c/PR/worktrees/pottery-photogrammetry/07
+**Worker:** DeepSeek
 
-**Worker:** unassigned
 
 **Budget:** 3
 
