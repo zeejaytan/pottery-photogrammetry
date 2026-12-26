@@ -152,6 +152,37 @@ def register_review(subparsers: Any) -> argparse.ArgumentParser:
     return parser
 
 
+def register_ui(subparsers: Any) -> argparse.ArgumentParser:
+    parser = subparsers.add_parser(
+        "ui", help="launch the local-only web UI bound strictly to 127.0.0.1"
+    )
+    parser.add_argument(
+        "--port", type=int, default=8765, help="local port on 127.0.0.1 (default: 8765)"
+    )
+    parser.add_argument(
+        "--no-open", action="store_true", dest="no_open", help="do not open the browser"
+    )
+    parser.set_defaults(handler=cmd_ui, command_name="ui")
+    return parser
+
+
+def cmd_ui(args: argparse.Namespace) -> int:
+    from .ui import server as ui_server
+
+    try:
+        return int(
+            ui_server.run_ui(
+                port=int(getattr(args, "port", 8765)),
+                no_open=bool(getattr(args, "no_open", False)),
+            )
+        )
+    except KeyboardInterrupt:
+        return 0
+    except Exception as exc:  # noqa: BLE001
+        print(f"recon ui: {type(exc).__name__}: {exc}", file=sys.stderr)
+        return 1
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="recon",
@@ -161,7 +192,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--json", action="store_true", dest="json_global", help="emit JSON")
     parser.add_argument("--dry-run", action="store_true", dest="dry_run_global", help="print plan; never submit")
     parser.add_argument("--verbose", action="store_true", help="verbose diagnostics")
-    subparsers = parser.add_subparsers(dest="command", metavar="{doctor,captures,run,resume,status,fetch,review}")
+    subparsers = parser.add_subparsers(dest="command", metavar="{doctor,captures,run,resume,status,fetch,review,ui}")
     register_doctor(subparsers)
     register_captures(subparsers)
     register_run(subparsers)
@@ -169,6 +200,7 @@ def build_parser() -> argparse.ArgumentParser:
     register_status(subparsers)
     register_fetch(subparsers)
     register_review(subparsers)
+    register_ui(subparsers)
     return parser
 
 
