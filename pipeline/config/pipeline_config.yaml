@@ -71,6 +71,7 @@ colmap:
     max_num_features: 16000          # Increased from 12000 for better matching
     domain_size_pooling: 1           # GPU-safe pooling for smooth surfaces
     estimate_affine_shape: 1         # affine-covariant SIFT for edge-on foreshortened sherds (MILo reconstruct_group.slurm:76-81,259); slower extraction
+    num_threads: 8                   # Cap feature-extraction CPU threads (MILo 2611ac9); prevents high-core OOM spikes
   exhaustive_matcher:                # Exhaustive ensures cross-ring connections
     gpu_index: 0
     use_gpu: 1

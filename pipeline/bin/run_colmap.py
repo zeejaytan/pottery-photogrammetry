@@ -227,6 +227,18 @@ def main() -> int:
     if run_feature:
         # Step 1: Feature Extraction
         feature_cfg = colmap_cfg.get("feature_extractor", {}) or {}
+        num_threads_raw = feature_cfg.get("num_threads")
+        if num_threads_raw is None:
+            num_threads_raw = os.environ.get("SLURM_CPUS_PER_TASK")
+        if num_threads_raw is None:
+            num_threads_raw = "8"
+        num_threads_text = str(num_threads_raw).strip()
+        if (not (num_threads_text.isascii() and num_threads_text.isdigit())
+                or int(num_threads_text) <= 0):
+            raise PipelineError(
+                "colmap.feature_extractor.num_threads must be a positive integer, "
+                f"got {num_threads_raw!r}")
+        num_threads = int(num_threads_text)
         feature_cmd = [
             colmap_exec,
             "feature_extractor",
@@ -265,6 +277,9 @@ def main() -> int:
             feature_cmd.extend(
                 [f"--{opt['feature_generic']}.max_image_size", str(feature_cfg["max_image_size"])]
             )
+        feature_cmd.extend(
+            [f"--{opt['feature_generic']}.num_threads", str(num_threads)]
+        )
         if "max_num_features" in feature_cfg:
             feature_cmd.extend(
                 [f"--{opt['feature_sift']}.max_num_features", str(feature_cfg["max_num_features"])]
