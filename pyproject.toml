@@ -1,0 +1,22 @@
+[build-system]
+requires = ["setuptools>=64"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "recon"
+version = "0.1.0"
+description = "Unified laptop-first photogrammetry CLI for Rabati sherd reconstructions"
+requires-python = ">=3.10"
+dependencies = [
+  "pydantic>=2",
+  "pyyaml",
+  "fastapi",
+  "uvicorn",
+]
+
+[project.scripts]
+recon = "recon.cli:main"
+
+[tool.setuptools.packages.find]
+include = ["recon*"]
+exclude = ["pipeline*", "scripts*", "docs*"]
