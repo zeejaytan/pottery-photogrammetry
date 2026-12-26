@@ -6,9 +6,11 @@
 
 **Blocked by:** 07, 09
 
-**Status:** ready-for-agent
+**Status:** in-progress
+**Working in:** chat on Thinkbook16 (2026-12-26)
+**Branch:** 10-consolidated-post-processing-runner-and-cleanup, in /c/PR/worktrees/pottery-photogrammetry/10
+**Worker:** DeepSeek
 
-**Worker:** unassigned
 
 **Budget:** 5
 
