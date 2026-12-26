@@ -6,9 +6,11 @@
 
 **Blocked by:** None (can start immediately)
 
-**Status:** ready-for-agent
+**Status:** in-progress
+**Working in:** chat on Thinkbook16 (2026-12-26)
+**Branch:** 08-package-scaffold-schemas-ssh-client-doctor-captures, in /c/PR/worktrees/pottery-photogrammetry/08
+**Worker:** DeepSeek
 
-**Worker:** unassigned
 
 **Budget:** 5
 
