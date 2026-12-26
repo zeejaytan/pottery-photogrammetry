@@ -6,7 +6,7 @@
 
 **Blocked by:** 10, 11, 12
 
-**Status:** ready-for-agent
+**Status:** in-progress
 
 **Worker:** unassigned
 
@@ -34,11 +34,22 @@
    - Record both run IDs, `sacct` states, per-stage wall times, and conservator eye-check verdicts in `C:/PR/intent/U16-shortest-route-to-one-reassembled-pot.md` (and note v1 parity achieved for future v2 deprecation planning).
    - Run `python C:/PR/scripts/check_intent_links.py` and confirm 0 errors and 0 warnings on `recon-tool`.
 
-- [ ] CPU OpenMVS `2.4.0` (`5811720`) copied to `tools/openmvs-2.4.0-colmap4.2.1-cpu/bin/` with `BUILD_INFO.txt`, clean `ldd`, and Dec 20 run untouched.
-- [ ] `recon doctor` passes on laptop against live Spartan (`MILo >= 2611ac9`, quota `<95%`).
+- [x] CPU OpenMVS `2.4.0` (`5811720`) copied to `tools/openmvs-2.4.0-colmap4.2.1-cpu/bin/` with `BUILD_INFO.txt`, clean `ldd`, and Dec 20 run untouched.
+- [x] `recon doctor` passes on laptop against live Spartan (`MILo >= 2611ac9`, quota `<95%`).
 - [ ] 1 blue-plate (2025) capture passes end to end through zero-flag `recon run` with `sacct` & wall times recorded and depth maps cleaned.
 - [ ] 1 grey-plate (2026) capture passes end to end through zero-flag `recon run` with `is_plate_guess=True` on the grey plate, `sacct` & wall times recorded, and depth maps cleaned.
 - [ ] Both runs fetched via `recon fetch`, visually witnessed with conservator in `recon ui`, local `qa_review.json` saved, opt-in `runs/index.tsv` sync verified, and on-demand `visual-qa` staging spot-checked.
 - [ ] `U16` updated with run IDs, wall times, and conservator eye-check verdicts; `check_intent_links.py` reports 0 errors and 0 warnings on `recon-tool`.
 
 ## Comments
+
+### 2026-12-27 — Pre-flight complete & live runs submitted (Lead)
+
+- Pre-flight fixes committed on `main` at `02f3909` (`--capture` for `MILo/repo/scripts/sam3_masks.py`, `MILo/repo/scripts/{measure_base,scale_mesh}.py` with seasonal `--plate`/`--views`/`--seg-side`, `#SBATCH` header on `submit.sbatch`, syncing `run_summary.json` `run_id`/`paths` to actual `$RUN_DIR`, and gitignoring Spartan's 3 untracked Nov-3 `colmap.tar.gz*` files). Local suites: `95/95` `OK`.
+- CPU OpenMVS `2.4.0` (`5811720`) copied (not moved) to `/data/gpfs/projects/punim2657/tools/openmvs-2.4.0-colmap4.2.1-cpu/bin/` with `BUILD_INFO.txt`; `cmp` matched; `ldd` clean (no missing libs, no `libcuda`); Dec 20 `D01` source run intact.
+- Spartan `Photogrammetry` fast-forwarded `f2cd852..02f3909` (`git status --porcelain` empty). Additively installed `pydantic 2.13.5`, `eval-type-backport 0.4.0`, `pillow 11.3.0`, and `matplotlib 3.9.4` into `envs/pipeline` (`numpy==1.26.4` intact; `SPARTAN_ENV_OK`).
+- `recon doctor --json`: 11/11 `PASS` (`MILo 2611ac97e6f1bb936c1704ec096890ab80cfab3b >= 2611ac9`, promoted CPU OpenMVS OK, `punim2657` inode quota `51.0%`).
+- Zero-flag live runs submitted (kept on `gpu-a100-short` per conservator choice `1`, 2026-12-27):
+  - **Blue-plate (2025) `17062025/A04` (160 JPGs):** `20261227-0125_02f3909_default`, controller `37652890` (`COMPLETED 0:0`, `00:00:04`), stages `masks` `37652936` -> `sfm_mvs` `37652937` -> `scale` `37652938` -> `post` `37652939` (est. start `2026-12-27T15:40:00`).
+  - **Grey-plate (2026) `17062026/D04` (165 JPGs):** `20261227-0126_02f3909_default`, controller `37652954` (`COMPLETED 0:0`, `00:00:04`), stages `masks` `37652978` -> `sfm_mvs` `37652979` -> `scale` `37652980` -> `post` `37652981` (est. start `2026-12-27T16:20:00`).
+- **Next:** Monitor all 8 stage jobs to terminal state; fetch both completed runs via `recon fetch`; inspect key renders and present to conservator for live `recon ui` eye-check, `qa_review.json` verdicts, opt-in `runs/index.tsv` sync, `visual-qa` spot-check, and `U16` write-back.
