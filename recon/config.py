@@ -3,12 +3,17 @@
 from __future__ import annotations
 
 import os
+import re
 from pathlib import Path
 
 # Local checkout / artifacts (gitignored).
 REPO_ROOT = Path(__file__).resolve().parent.parent
 LOCAL_ARTIFACTS_ROOT = REPO_ROOT / "artifacts" / "recon"
 LOCAL_CACHE_DIR = LOCAL_ARTIFACTS_ROOT / ".cache"
+
+# Shared visual-qa viewer (laptop-only; staging is strictly on demand).
+VISUAL_QA_ROOT = Path("C:/PR/visual-qa")
+STAGE_PAIR_SCRIPT = VISUAL_QA_ROOT / "viewer" / "stage_pair.py"
 
 # Spartan paths (spec sections 2 and 7).
 PROJECT_ROOT = "/data/gpfs/projects/punim2657"
@@ -86,6 +91,22 @@ def cache_file(name: str) -> Path:
 def normalise_capture(capture: str) -> str:
     """Canonical capture path without leading/trailing slashes."""
     return capture.strip().replace("\\", "/").strip("/")
+
+
+_RUN_ID_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*\Z")
+
+
+def validate_run_id(run_id: str) -> str:
+    """Reject traversal or separator characters in a run id."""
+    if not isinstance(run_id, str) or not run_id:
+        raise ValueError("run_id must be a non-empty string")
+    if ".." in run_id or "/" in run_id or "\\" in run_id or "\x00" in run_id:
+        raise ValueError(f"invalid run_id {run_id!r}: path separators and .. are not allowed")
+    if not _RUN_ID_RE.fullmatch(run_id):
+        raise ValueError(
+            f"invalid run_id {run_id!r}: use only letters, digits, dot, dash and underscore"
+        )
+    return run_id
 
 
 def detect_plate(capture: str) -> str:
