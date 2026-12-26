@@ -73,3 +73,8 @@ CLAUDE.local.md
 /envs/
 /runs/
 /attic/
+
+# Archived Spartan COLMAP bundle (kept on disk, never tracked)
+/colmap.tar.gz
+/colmap.tar.gz.INDEX.txt
+/colmap.tar.gz.MANIFEST.tsv.gz
