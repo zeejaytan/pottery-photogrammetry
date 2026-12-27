@@ -143,3 +143,7 @@
   `build_sfm_tools.slurm` writes over `tools/sfm` (ENV_PREFIX hard-coded), so it needs a
   ticket before it can go into a side-by-side env.
 
+
+- **2026-12-27: the superseded 18 December chains for D01 and D05 (37194054, 066, 067, 068, 070 and 37194103, 104, 106, 107,
+  112) were cancelled** at the conservator's choice; they had been held and never ran. verified: sacct -> CANCELLED, 00:00:00.
+  The depth maps of these sets are on the weekly cleanup list (pr-workspace weekly-cleanup 02); meshes, photographs and cameras stay.
