@@ -748,6 +748,35 @@ def render_sherd_plots(
 
 
 # --------------------------------------------------------------------------- helpers
+def _stage_texture_images(dense: Path, images_dir: Path) -> None:
+    """Stage dense images and OpenMVS *.mask.png side-by-side for TextureMesh."""
+    if images_dir.is_symlink():
+        images_dir.unlink()
+    images_dir.mkdir(parents=True, exist_ok=True)
+    sources: list[Path] = []
+    if (dense / "images").is_dir():
+        sources.extend(sorted(p for p in (dense / "images").iterdir() if p.is_file()))
+    openmvs_masks = dense / "masks" / "openmvs"
+    if openmvs_masks.is_dir():
+        sources.extend(sorted(p for p in openmvs_masks.glob("*.mask.png") if p.is_file()))
+    for src in sources:
+        dst = images_dir / src.name
+        target = src.resolve()
+        if dst.is_symlink():
+            try:
+                if dst.resolve() == target:
+                    continue
+            except OSError:
+                pass
+            dst.unlink()
+        elif dst.exists():
+            continue
+        try:
+            os.symlink(str(target), str(dst))
+        except OSError:
+            shutil.copy2(str(src), str(dst))
+
+
 def _relpath(path: Path, root: Path) -> str:
     try:
         return str(path.relative_to(root)).replace("\\", "/")
@@ -1017,13 +1046,7 @@ def run_postprocess(
             renders_dir.mkdir(parents=True, exist_ok=True)
             records_dir.mkdir(parents=True, exist_ok=True)
             images_link = texture_work / "images"
-            if not images_link.exists() and (dense / "images").is_dir():
-                try:
-                    os.symlink(str(dense / "images"), str(images_link), target_is_directory=True)
-                except OSError:
-                    images_link.mkdir(parents=True, exist_ok=True)
-            elif not images_link.exists():
-                images_link.mkdir(parents=True, exist_ok=True)
+            _stage_texture_images(dense, images_link)
             interface_cmd = [
                 tools["interface_colmap"], "-w", str(texture_work), "-i", str(dense),
                 "-o", str(texture_work / "cameras.mvs"),

@@ -509,6 +509,33 @@ class PostprocessTests(unittest.TestCase):
             cmd = captured["cmd"]
             self.assertEqual(cmd[cmd.index("--mm-per-unit") + 1], "2.5")
 
+    def test_stage_texture_images_replaces_dir_symlink_and_stages_masks(self):
+        import os
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            dense = root / "dense"
+            (dense / "images").mkdir(parents=True)
+            (dense / "masks" / "openmvs").mkdir(parents=True)
+            img = dense / "images" / "DSC_0001.JPG"
+            msk = dense / "masks" / "openmvs" / "DSC_0001.mask.png"
+            img.write_bytes(b"jpg")
+            msk.write_bytes(b"png")
+            tex_images = root / "texture_cpu_work" / "images"
+            tex_images.parent.mkdir(parents=True)
+            # Simulate stale directory symlink from failed earlier runs.
+            try:
+                os.symlink(str(dense / "images"), str(tex_images), target_is_directory=True)
+            except OSError:
+                tex_images.mkdir(parents=True)
+            postprocess._stage_texture_images(dense, tex_images)
+            self.assertFalse(tex_images.is_symlink())
+            self.assertTrue((tex_images / "DSC_0001.JPG").is_file())
+            self.assertTrue((tex_images / "DSC_0001.mask.png").is_file())
+            # Calling a second time is idempotent.
+            postprocess._stage_texture_images(dense, tex_images)
+            self.assertTrue((tex_images / "DSC_0001.JPG").is_file())
+            self.assertTrue((tex_images / "DSC_0001.mask.png").is_file())
+
 
 if __name__ == "__main__":
     unittest.main()
