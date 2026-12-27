@@ -369,10 +369,11 @@ def check_raw_sam_masks(
 
 # --------------------------------------------------------------------------- undistorted masks
 def _image_size(path: Path) -> tuple[int, int] | None:
+    """Return stored (height, width) to match numpy arr.shape in _frame_stats."""
     _, Image = _import_image_libs()
     try:
         with Image.open(path) as im:
-            return im.size
+            return (int(im.height), int(im.width))
     except Exception:
         return None
 

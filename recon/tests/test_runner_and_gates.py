@@ -120,6 +120,16 @@ class GateTests(unittest.TestCase):
                 gates.check_undistorted_masks(masks, images_dir=images, expected_count=2).status,
                 "FAIL",
             )
+            # Non-square images: numpy mask shape (H, W) must match PIL image (height, width).
+            ns_masks = root / "openmvs_ns"
+            ns_images = root / "images_ns"
+            ns_images.mkdir()
+            ns_arr = np.zeros((37, 55), dtype=np.uint8)
+            ns_arr[:5, :5] = 255
+            _write_png(ns_masks / "ns_0.mask.png", ns_arr)
+            Image.new("RGB", (55, 37)).save(ns_images / "ns_0.JPG")
+            ns_res = gates.check_undistorted_masks(ns_masks, images_dir=ns_images, expected_count=1)
+            self.assertEqual(ns_res.status, "PASS", ns_res.messages)
 
     def test_sfm_arc_gate_and_allow_bent(self):
         base = dict(registered=18, total=20, verified_pairs=100, points3d=1000)
