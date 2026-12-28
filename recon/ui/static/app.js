@@ -648,6 +648,18 @@ function renderSherdCard(sherd, review, runId, localFetched) {
   stageBtn.textContent = "Stage in visual-qa";
   stageBtn.onclick = () => stageVisualQa(sherd.sherd_id);
   buttons.push(stageBtn);
+  const needsIsolate = !isPlateSherd(sherd, review) && (
+    badge === "NEEDS_EYE" || badge === "FAIL" || !sherd.watertight_after ||
+    (sherd.badge_reasons || []).some((r) => String(r).includes("suspected_wing_mismatch"))
+  );
+  if (needsIsolate) {
+    const isoBtn = document.createElement("button");
+    isoBtn.className = "btn btn-secondary btn-sm";
+    isoBtn.type = "button";
+    isoBtn.textContent = "Isolate & rematch";
+    isoBtn.onclick = () => isolateSherd(sherd.sherd_id);
+    buttons.push(isoBtn);
+  }
   buttons.forEach((b) => actions.appendChild(b));
   return card;
 }
@@ -723,6 +735,35 @@ async function stageVisualQa(sherdId) {
     });
     openInfo("Stage in visual-qa (" + (sherdId || "run") + ")", (res.command ? res.command.join(" ") + "\n\n" : "") + JSON.stringify(res, null, 2));
   } catch (err) { showToast("visual-qa staging failed: " + err.message); }
+}
+
+async function isolateSherd(sherdId) {
+  if (!state.activeRunId) return showToast("Select a run first.");
+  const rawEx = window.prompt(
+    "Isolate & rematch " + sherdId + " on Spartan.\nOptional: comma-separated hand-occluded frame names to exclude (leave blank for none):",
+    ""
+  );
+  if (rawEx === null) return;
+  const excludeFrames = rawEx.split(",").map((s) => s.trim()).filter(Boolean);
+  try {
+    const res = await fetchJson("/api/runs/" + encodeURIComponent(state.activeRunId) + "/isolate", {
+      method: "POST",
+      body: JSON.stringify({
+        sherd: sherdId,
+        exclude_frames: excludeFrames,
+        swap_into_parent: true,
+        partition: "auto",
+        dry_run: false,
+      }),
+    });
+    if (res.rate_limited) {
+      showToast("Rate limited; retry in " + (res.retry_after_s || 15) + " s");
+    } else if (res.ok) {
+      showToast("Submitted isolate " + sherdId + ": Stage A " + (res.job_a || "?") + ", Stage B " + (res.job_b || "?"));
+    } else {
+      showToast("Isolate failed: " + (res.error || res.stderr || "unknown error"));
+    }
+  } catch (err) { showToast("Isolate failed: " + err.message); }
 }
 
 async function saveLocalReview() {

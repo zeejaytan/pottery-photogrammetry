@@ -601,6 +601,31 @@ class PostprocessTests(unittest.TestCase):
             self.assertEqual(s2.badge, "PASS")
             self.assertEqual(manifest.overall_badge, "WARN")
 
+    def test_non_watertight_rolled_back_sherd_flags_suspected_wing_mismatch(self):
+        with tempfile.TemporaryDirectory() as td:
+            run = Path(td) / "run"
+            make_scale(run)
+            make_dense(run)
+            make_textured_box(run, atlas_rgb=(175, 115, 75))
+            make_split_and_patch(run, 1, describe=lambda stem, i: {
+                "failed_defects": 2,
+                "n_rolled_back": 2,
+                "defects": [
+                    {"id": 0, "kind": "hole", "failed": True, "rolled_back": True, "outcome": "failed: edge-does-not-continue"},
+                    {"id": 1, "kind": "hole", "failed": True, "rolled_back": True, "outcome": "failed: edge-does-not-continue"},
+                ],
+            })
+            # Overwrite patched tetra with open non-watertight faces (clay-sized)
+            clay_v = [(0, 0, 0), (40, 0, 0), (40, 40, 0), (0, 40, 0), (0, 0, 12), (40, 0, 12), (40, 40, 12), (0, 40, 12)]
+            write_ascii_ply(run / "work" / "patched" / "sherd_01_comp000_patched.ply", clay_v, BOX_F_OPEN)
+            with mock.patch.object(postprocess.subprocess, "run", return_value=SimpleNamespace(returncode=3, stdout="", stderr="")):
+                rc = postprocess.main(["--run-dir", str(run), "--from", "patch", "--capture", "17062026/D04"])
+            self.assertEqual(rc, 0)
+            manifest = QAManifest.model_validate(json.loads((run / "out" / "qa_manifest.json").read_text(encoding="utf-8")))
+            s1 = manifest.sherds[0]
+            self.assertEqual(s1.badge, "NEEDS_EYE")
+            self.assertTrue(any("suspected_wing_mismatch" in r and "recon isolate" in r for r in s1.badge_reasons))
+
 
 if __name__ == "__main__":
     unittest.main()

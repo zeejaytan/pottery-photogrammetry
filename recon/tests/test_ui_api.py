@@ -540,13 +540,13 @@ class UiApiTests(unittest.TestCase):
         self.assertEqual(resp.json().get("retry_after_s"), 15)
 
     # ---- 12. CLI verbs and ui help
-    def test_cli_registers_eight_verbs_and_ui_help(self):
+    def test_cli_registers_nine_verbs_and_ui_help(self):
         parser = cli.build_parser()
         sub = next(action for action in parser._actions if action.dest == "command")
         names = set(sub.choices.keys())
         self.assertEqual(
             names,
-            {"doctor", "captures", "run", "resume", "status", "fetch", "review", "ui"},
+            {"doctor", "captures", "run", "resume", "status", "fetch", "review", "isolate", "ui"},
         )
         proc = subprocess.run(
             [sys.executable, "-m", "recon", "ui", "--help"],
@@ -737,6 +737,49 @@ class UiApiTests(unittest.TestCase):
         app_js = (REPO_ROOT / "recon" / "ui" / "static" / "app.js").read_text(encoding="utf-8")
         self.assertIn("syncRunSelectors", app_js)
         self.assertIn("local_fetched", app_js)
+        self.assertIn("Isolate & rematch", app_js)
+
+    # ---- 16. isolate route dry-run, submit, and validation
+    def test_isolate_route_dry_run_and_submit(self):
+        submitted = []
+
+        def fake_submit(plan, client=None):
+            submitted.append((plan.parent_run_id, plan.sherd_id, plan.exclude_frames))
+            return {
+                "ok": True,
+                "parent_run_id": plan.parent_run_id,
+                "sherd_id": plan.sherd_id,
+                "isolate_run_id": "20261228-1900_abc_isolate-sherd02",
+                "job_a": "9001",
+                "job_b": "9002",
+            }
+
+        app = server.create_app(artifacts_root=self.artifacts, isolate_submit=fake_submit)
+        client = TestClient(app)
+
+        # Invalid sherd rejected with 400
+        bad = client.post("/api/runs/20261227-0126_02f3909_default/isolate", json={"sherd": "bad;rm"})
+        self.assertEqual(bad.status_code, 400)
+
+        # Dry-run never calls submit
+        dr = client.post(
+            "/api/runs/20261227-0126_02f3909_default/isolate",
+            json={"sherd": "sherd_02", "exclude_frames": ["DSC_7116.JPG"], "dry_run": True},
+        )
+        self.assertEqual(dr.status_code, 200)
+        self.assertTrue(dr.json()["dry_run"])
+        self.assertEqual(len(submitted), 0)
+
+        # Live submit forwards plan cleanly
+        ok = client.post(
+            "/api/runs/20261227-0126_02f3909_default/isolate",
+            json={"sherd": "sherd_02", "exclude_frames": ["DSC_7116.JPG"], "dry_run": False},
+        )
+        self.assertEqual(ok.status_code, 200)
+        self.assertTrue(ok.json()["ok"])
+        self.assertEqual(ok.json()["job_a"], "9001")
+        self.assertEqual(ok.json()["job_b"], "9002")
+        self.assertEqual(submitted, [("20261227-0126_02f3909_default", "sherd_02", ["DSC_7116.JPG"])])
 
 
 if __name__ == "__main__":

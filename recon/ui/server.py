@@ -611,6 +611,8 @@ def create_app(
         "build_resume_plan": build_resume_plan or registry.get("build_resume_plan") or registry.get("resume") or registry.get("resume_plan_func"),
         "open_folder": open_folder or open_run_folder or registry.get("open") or registry.get("open_folder_func"),
         "stage_visual_qa": stage_visual_qa or registry.get("stage") or registry.get("stage_visual_qa_func"),
+        "isolate_plan": registry.get("isolate_plan") or extra.get("isolate_plan"),
+        "isolate_submit": registry.get("isolate_submit") or extra.get("isolate_submit"),
         "load_review": load_review,
         "save_review": save_review or registry.get("save_review") or registry.get("save_review_func"),
         "sync_verdict": sync_verdict or sync_verdict_to_index or registry.get("sync") or registry.get("sync_verdict_to_index") or registry.get("sync_verdict_func"),
@@ -1204,6 +1206,53 @@ def create_app(
                     data["retry_after_s"] = adapter.last_result.retry_after_s
                 data["ok"] = False
             return _json_response(data)
+        except Exception as exc:  # noqa: BLE001
+            return _exception_response(exc, run_id=run_id)
+
+    # ---- isolate & rematch one moved/winged sherd
+    @app.post("/api/runs/{run_id}/isolate")
+    async def api_isolate_sherd(run_id: str, request: Request) -> Any:
+        from .. import isolate as iso_mod  # noqa: PLC0415
+
+        valid, err = _validate_run_id(run_id)
+        if err is not None:
+            return err
+        _reset_ssh(deps)
+        try:
+            payload = await _read_json_body(request)
+            raw_sherd = str(payload.get("sherd") or payload.get("sherd_id") or "").strip()
+            sherd_id = iso_mod.validate_sherd_id(raw_sherd)
+            dry_run = _as_bool(payload.get("dry_run"), False)
+            plan_fn = deps.get("isolate_plan") or iso_mod.build_isolate_plan
+            plan = await _call(
+                plan_fn,
+                run_id=run_id,
+                sherd_id=sherd_id,
+                exclude_frames=payload.get("exclude_frames") or [],
+                rotated_frames=payload.get("rotated_frames") or [],
+                swap_into_parent=_as_bool(payload.get("swap_into_parent"), True),
+                partition=str(payload.get("partition") or "auto"),
+                ticket=payload.get("ticket") or None,
+                tag=payload.get("tag") or None,
+            )
+            if dry_run:
+                pdata = _as_json(plan)
+                if not isinstance(pdata, dict):
+                    pdata = {"plan": pdata}
+                pdata.setdefault("schema_version", "1.0")
+                pdata.setdefault("ok", True)
+                pdata["dry_run"] = True
+                return _json_response(pdata)
+            submit_fn = deps.get("isolate_submit") or iso_mod.submit_isolate_plan
+            result = await _call(submit_fn, plan=plan, client=_ssh_client())
+            data = _as_json(result)
+            if not isinstance(data, dict):
+                data = {"result": data}
+            data.setdefault("schema_version", "1.0")
+            data.setdefault("parent_run_id", run_id)
+            data.setdefault("sherd_id", sherd_id)
+            data.setdefault("ok", False)
+            return _json_response(_augment_rate_limit(deps, data))
         except Exception as exc:  # noqa: BLE001
             return _exception_response(exc, run_id=run_id)
 

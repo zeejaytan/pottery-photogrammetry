@@ -561,6 +561,7 @@ def mesh_stats(path: str | os.PathLike[str]) -> dict[str, Any]:
         edges = np.sort(edges, axis=1)
         _, counts = np.unique(edges, axis=0, return_counts=True)
         stats["non_manifold_edges"] = int(np.sum(counts != 2))
+        stats["boundary_edges"] = int(np.sum(counts == 1))
         stats["watertight"] = bool(len(counts) > 0 and np.all(counts == 2))
     return stats
 
@@ -1541,6 +1542,13 @@ def run_postprocess(
                     badge = "NEEDS_EYE"
                 elif int(after_stats.get("duplicate_faces", 0)) > 0 or int(pdata.get("n_fallback", 0)) > 0:
                     badge = "WARN"
+                from .isolate import detect_suspected_wing_mismatch  # noqa: PLC0415
+
+                is_wing, _wing_why = detect_suspected_wing_mismatch(after_stats, pdata)
+                if is_wing:
+                    rid_hint = _run_id_from_selected(run_root, before_files)
+                    reasons.append(f"suspected_wing_mismatch (try: recon isolate {rid_hint} {sherd_id})")
+                    badge = "NEEDS_EYE"
             # Per-sherd renders: show patched mesh when available so repaired holes show 0 open edges.
             render_stats = after_stats if patched_ply.is_file() else before_stats
             renders = render_sherd_plots(

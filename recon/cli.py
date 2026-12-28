@@ -152,6 +152,25 @@ def register_review(subparsers: Any) -> argparse.ArgumentParser:
     return parser
 
 
+def register_isolate(subparsers: Any) -> argparse.ArgumentParser:
+    parser = subparsers.add_parser(
+        "isolate",
+        help="isolate one winged/moved sherd, rematch with moved views, and optionally swap back",
+    )
+    parser.add_argument("run_id", help="parent run id under Photogrammetry/runs/")
+    parser.add_argument("sherd_id", help="target sherd id, e.g. sherd_02")
+    parser.add_argument("--exclude", default="", help="comma-separated hand-occluded frame names to exclude")
+    parser.add_argument("--rotated", default="", help="comma-separated rotated frame names (auto-detected if omitted)")
+    parser.add_argument("--no-swap", action="store_true", dest="no_swap", help="keep isolated output standalone (do not swap into parent)")
+    parser.add_argument("--partition", choices=["auto", "gpu-a100-mig", "gpu-a100", "gpu-a100-short"], default="auto")
+    parser.add_argument("--ticket", default=None, help="explicit PR_SPARTAN_TICKET value")
+    parser.add_argument("--tag", default=None, help="run tag suffix")
+    parser.add_argument("--dry-run", action="store_true", dest="dry_run", help="print plan without submitting")
+    parser.add_argument("--json", action="store_true", dest="json", help="emit schema_version 1.0 JSON")
+    parser.set_defaults(handler=cmd_isolate, command_name="isolate")
+    return parser
+
+
 def register_ui(subparsers: Any) -> argparse.ArgumentParser:
     parser = subparsers.add_parser(
         "ui", help="launch the local-only web UI bound strictly to 127.0.0.1"
@@ -192,7 +211,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--json", action="store_true", dest="json_global", help="emit JSON")
     parser.add_argument("--dry-run", action="store_true", dest="dry_run_global", help="print plan; never submit")
     parser.add_argument("--verbose", action="store_true", help="verbose diagnostics")
-    subparsers = parser.add_subparsers(dest="command", metavar="{doctor,captures,run,resume,status,fetch,review,ui}")
+    subparsers = parser.add_subparsers(dest="command", metavar="{doctor,captures,run,resume,status,fetch,review,isolate,ui}")
     register_doctor(subparsers)
     register_captures(subparsers)
     register_run(subparsers)
@@ -200,6 +219,7 @@ def build_parser() -> argparse.ArgumentParser:
     register_status(subparsers)
     register_fetch(subparsers)
     register_review(subparsers)
+    register_isolate(subparsers)
     register_ui(subparsers)
     return parser
 
@@ -504,6 +524,41 @@ def cmd_resume(args: argparse.Namespace) -> int:
         print(json.dumps(payload, indent=2))
     else:
         print(payload.get("stdout") or format_plan(plan))
+    return 0 if result.get("ok") else 1
+
+
+def cmd_isolate(args: argparse.Namespace) -> int:
+    from . import isolate as iso_mod
+
+    dry_run = _want_dry_run(args)
+    try:
+        plan = iso_mod.build_isolate_plan(
+            getattr(args, "run_id", ""),
+            getattr(args, "sherd_id", ""),
+            exclude_frames=getattr(args, "exclude", ""),
+            rotated_frames=getattr(args, "rotated", ""),
+            swap_into_parent=not bool(getattr(args, "no_swap", False)),
+            partition=getattr(args, "partition", "auto"),
+            ticket=getattr(args, "ticket", None),
+            tag=getattr(args, "tag", None),
+        )
+    except Exception as exc:  # noqa: BLE001
+        return _emit_error(args, exc, command="isolate")
+    if dry_run:
+        if _want_json(args):
+            print(json.dumps({"schema_version": "1.0", "command": "isolate", "dry_run": True, **plan.model_dump(mode="json")}, indent=2))
+        else:
+            print(iso_mod.format_isolate_plan(plan))
+        return 0
+    try:
+        result = iso_mod.submit_isolate_plan(plan)
+    except Exception as exc:  # noqa: BLE001
+        return _emit_error(args, exc, command="isolate")
+    payload = {"schema_version": "1.0", "command": "isolate", **result}
+    if _want_json(args):
+        print(json.dumps(payload, indent=2))
+    else:
+        print(payload.get("stdout") or iso_mod.format_isolate_plan(plan))
     return 0 if result.get("ok") else 1
 
 
