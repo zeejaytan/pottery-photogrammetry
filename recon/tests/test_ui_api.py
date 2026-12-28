@@ -654,6 +654,90 @@ class UiApiTests(unittest.TestCase):
         for label in ("Run default pipeline", "Dry-run preview", "Fetch sherds", "Open folder (MeshLab)", "Stage in visual-qa"):
             self.assertIn(label, html)
 
+    # ---- 15. newest-first ordering, local_fetched and rate-limit QA preservation
+    def test_runs_and_captures_ordered_newest_first_and_rate_limit_keeps_local_qa(self):
+        from recon.schemas import CaptureInfo, CapturesReport
+        for rid, cap in [
+            ("20261225-1000_aaa_old", "17062025/A01"),
+            ("20261227-0126_bbb_new", "17062026/D04"),
+            ("20261227-0125_ccc_mid", "17062025/A04"),
+        ]:
+            rdir = self.artifacts / rid / "out"
+            (rdir / "renders").mkdir(parents=True, exist_ok=True)
+            (rdir / "run_summary.json").write_text(
+                json.dumps({
+                    "schema_version": "1.0", "run_id": rid, "capture": cap,
+                    "tag": "default", "created_utc": "2026-12-27T00:00:00Z",
+                    "updated_utc": "2026-12-27T00:00:00Z", "overall_status": "PASS",
+                    "paths": {"run_dir": str(rdir.parent), "work_dir": "", "images_dir": "", "records_dir": "", "renders_dir": str(rdir / "renders"), "sherds_dir": ""},
+                    "stages": {},
+                }),
+                encoding="utf-8",
+            )
+            (rdir / "qa_manifest.json").write_text(
+                json.dumps({"schema_version": "1.0", "run_id": rid, "capture": cap, "overall_badge": "PASS", "sherds": []}),
+                encoding="utf-8",
+            )
+            if rid != "20261225-1000_aaa_old":
+                (rdir / "renders" / "overview_sherd_01.png").write_bytes(b"png")
+
+        def fake_captures(**kwargs):
+            return CapturesReport(
+                generated_utc="2026-12-27T00:00:00Z", source="cache", cached=True,
+                captures=[
+                    CaptureInfo(capture="01012025/Z99", photo_count=10, plate_guess="blue", previous_runs=[]),
+                    CaptureInfo(capture="17062025/A04", photo_count=160, plate_guess="blue", previous_runs=["20261227-0125_ccc_mid"]),
+                    CaptureInfo(capture="17062026/D04", photo_count=165, plate_guess="gray", previous_runs=["20261227-0126_bbb_new"]),
+                    CaptureInfo(capture="18062026/E01", photo_count=120, plate_guess="gray", previous_runs=[]),
+                ],
+            )
+
+        def rate_limited_status(run_id=None, client=None, **kwargs):
+            return {
+                "schema_version": "1.0", "found": False, "run_id": run_id or "",
+                "runs": ["20261225-1000_aaa_old", "20261227-0125_ccc_mid", "20261227-0126_bbb_new"],
+                "rate_limited": True, "retry_after_s": 15, "error": "rate_limited",
+            }
+
+        app = server.create_app(
+            artifacts_root=self.artifacts,
+            captures=fake_captures,
+            status=rate_limited_status,
+            list_runs=lambda **kw: ["20261225-1000_aaa_old", "20261227-0125_ccc_mid", "20261227-0126_bbb_new"],
+        )
+        client = TestClient(app)
+
+        runs_resp = client.get("/api/runs").json()
+        self.assertEqual(runs_resp["run_ids"][:3], [
+            "20261227-0126_bbb_new",
+            "20261227-0125_ccc_mid",
+            "20261225-1000_aaa_old",
+        ])
+        self.assertEqual(runs_resp["latest_run_id"], "20261227-0126_bbb_new")
+        by_id = {r["run_id"]: r for r in runs_resp["runs"]}
+        self.assertTrue(by_id["20261227-0126_bbb_new"]["local_fetched"])
+        self.assertFalse(by_id["20261225-1000_aaa_old"]["local_fetched"])
+
+        caps_resp = client.get("/api/captures").json()
+        self.assertEqual([c["capture"] for c in caps_resp["captures"]], [
+            "17062026/D04",
+            "17062025/A04",
+            "18062026/E01",
+            "01012025/Z99",
+        ])
+
+        det = client.get("/api/runs/20261227-0126_bbb_new").json()
+        self.assertTrue(det["rate_limited"])
+        self.assertEqual(det["qa_manifest"]["run_id"], "20261227-0126_bbb_new")
+        self.assertTrue(det["local_fetched"])
+
+        html = (REPO_ROOT / "recon" / "ui" / "static" / "index.html").read_text(encoding="utf-8")
+        self.assertIn("gallery-run-selector", html)
+        self.assertIn("cli-run-selector", html)
+        app_js = (REPO_ROOT / "recon" / "ui" / "static" / "app.js").read_text(encoding="utf-8")
+        self.assertIn("syncRunSelectors", app_js)
+        self.assertIn("local_fetched", app_js)
+
 
 if __name__ == "__main__":
     unittest.main()

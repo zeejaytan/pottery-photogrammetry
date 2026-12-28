@@ -17,6 +17,7 @@
         </div>
       </div>
       <div class="topbar-right">
+        <span class="pill pill-neutral" id="active-run-pill" title="Active run synced across all tabs">no run</span>
         <span class="pill pill-neutral" id="ssh-state">local UI</span>
         <button class="btn btn-ghost" id="btn-doctor" type="button">Doctor</button>
       </div>
@@ -159,6 +160,7 @@
             <p class="muted">Flat-picture first: scene overview, camera ring, SAM 3 overlays and plate fit. Sherds with <strong>FAIL / NEEDS_EYE / WARN</strong> come first; base-plate components are separated last.</p>
           </div>
           <div class="row-gap">
+            <select id="gallery-run-selector" class="input" aria-label="Select run in QA gallery"></select>
             <button class="btn btn-secondary" id="btn-fetch-sherds" type="button">Fetch sherds</button>
             <button class="btn btn-secondary" id="btn-open-folder" type="button">Open folder (MeshLab)</button>
             <button class="btn btn-secondary" id="btn-stage-vqa" type="button">Stage in visual-qa</button>
@@ -214,6 +216,12 @@
 
     <!-- VIEW 4: CLI PREVIEW -->
     <section id="tab-cli" class="panel">
+      <div class="card" style="margin-bottom: 16px;">
+        <div class="card-head">
+          <h2>CLI Preview — <code id="cli-run-label">no run</code></h2>
+          <select id="cli-run-selector" class="input" aria-label="Select run in CLI preview"></select>
+        </div>
+      </div>
       <div class="grid-2">
         <div class="card">
           <h3><code>recon run --dry-run</code></h3>

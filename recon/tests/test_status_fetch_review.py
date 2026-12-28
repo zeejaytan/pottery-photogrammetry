@@ -218,6 +218,64 @@ class StatusTests(unittest.TestCase):
     def test_invalid_run_id_rejected_for_status(self):
         with self.assertRaises(ValueError):
             asyncio.run(status.get_status("..", client=CountingSSH("")))
+
+    def test_superseded_sfm_mvs_and_preresume_sfm_do_not_clobber_overall_status(self):
+        run_id = "20261227-0126_02f3909_default"
+        # Case 1: D04-like — sfm_mvs CANCELLED, sfm FAILED (old gate), mvs/scale/post COMPLETED, NEEDS_EYE.
+        s1 = _summary(run_id)
+        s1["overall_status"] = "NEEDS_EYE"
+        s1["stages"] = {
+            "masks": {"job_id": "10", "state": "PENDING", "gate_status": "PASS", "gate_messages": [], "artifacts": []},
+            "sfm_mvs": {"job_id": "11", "state": "PENDING", "gate_status": "PASS", "gate_messages": [], "artifacts": []},
+            "sfm": {"job_id": "12", "state": "PENDING", "gate_status": "PASS", "gate_messages": [], "artifacts": []},
+            "mvs": {"job_id": "13", "state": "PENDING", "gate_status": "PASS", "gate_messages": [], "artifacts": []},
+            "scale": {"job_id": "14", "state": "PENDING", "gate_status": "PASS", "gate_messages": [], "artifacts": []},
+            "post": {"job_id": "15", "state": "COMPLETED", "exit_code": 0, "gate_status": "NEEDS_EYE", "gate_messages": [], "artifacts": []},
+        }
+        sacct_d04 = "\n".join([
+            "10|COMPLETED|0:0|349|2026-12-27T01:00:00|2026-12-27T01:05:49",
+            "11|CANCELLED by 18130|0:0|0|None|None",
+            "12|FAILED|1:0|1120|2026-12-28T01:16:01|2026-12-28T01:34:41",
+            "13|COMPLETED|0:0|936|2026-12-28T04:56:12|2026-12-28T05:11:48",
+            "14|COMPLETED|0:0|49|2026-12-28T08:39:49|2026-12-28T08:40:38",
+            "15|COMPLETED|0:0|898|2026-12-28T09:00:15|2026-12-28T09:15:13",
+        ])
+        r1 = status.parse_status_output(_status_output([run_id], run_id, s1, sacct=sacct_d04))
+        self.assertEqual(r1.overall_status, "NEEDS_EYE")
+        self.assertEqual(r1.stages["sfm_mvs"].state, "CANCELLED by 18130")
+        self.assertEqual(r1.stages["mvs"].state, "COMPLETED")
+        self.assertEqual(r1.stages["post"].state, "COMPLETED")
+
+        # Case 2: A04-like — sfm_mvs CANCELLED, standalone sfm/mvs/scale/post COMPLETED, PASS.
+        s2 = _summary(run_id)
+        s2["overall_status"] = "PASS"
+        s2["stages"] = {
+            "sfm_mvs": {"job_id": "21", "state": "PENDING", "gate_status": "PASS", "gate_messages": [], "artifacts": []},
+            "sfm": {"job_id": "22", "state": "PENDING", "gate_status": "PASS", "gate_messages": [], "artifacts": []},
+            "mvs": {"job_id": "23", "state": "PENDING", "gate_status": "PASS", "gate_messages": [], "artifacts": []},
+            "post": {"job_id": None, "state": "COMPLETED", "exit_code": 0, "gate_status": "PASS", "gate_messages": [], "artifacts": []},
+        }
+        sacct_a04 = "\n".join([
+            "21|CANCELLED|0:0|0|None|None",
+            "22|COMPLETED|0:0|449|2026-12-28T02:35:28|2026-12-28T02:42:57",
+            "23|COMPLETED|0:0|1182|2026-12-28T05:11:51|2026-12-28T05:31:33",
+        ])
+        r2 = status.parse_status_output(_status_output([run_id], run_id, s2, sacct=sacct_a04))
+        self.assertEqual(r2.overall_status, "PASS")
+
+        # Case 3: Genuine active failure — mvs FAILED, no completed post -> FAILED.
+        s3 = _summary(run_id)
+        s3["overall_status"] = "PENDING"
+        s3["stages"] = {
+            "sfm": {"job_id": "31", "state": "PENDING", "gate_status": "PASS", "gate_messages": [], "artifacts": []},
+            "mvs": {"job_id": "32", "state": "PENDING", "gate_status": "PASS", "gate_messages": [], "artifacts": []},
+        }
+        sacct_fail = "\n".join([
+            "31|COMPLETED|0:0|449|2026-12-28T02:35:28|2026-12-28T02:42:57",
+            "32|FAILED|1:0|120|2026-12-28T05:11:51|2026-12-28T05:13:51",
+        ])
+        r3 = status.parse_status_output(_status_output([run_id], run_id, s3, sacct=sacct_fail))
+        self.assertEqual(r3.overall_status, "FAILED")
         with self.assertRaises(ValueError):
             asyncio.run(status.get_status("a/b", client=CountingSSH("")))
         buf = StringIO()

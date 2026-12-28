@@ -536,6 +536,35 @@ class PostprocessTests(unittest.TestCase):
             self.assertTrue((tex_images / "DSC_0001.JPG").is_file())
             self.assertTrue((tex_images / "DSC_0001.mask.png").is_file())
 
+    def test_render_scene_plots_copies_newest_plate_scale_and_overwrites_placeholder(self):
+        with tempfile.TemporaryDirectory() as td:
+            run = Path(td) / "run"
+            renders = run / "out" / "renders"
+            renders.mkdir(parents=True)
+            (renders / "base_dense_face.png").write_bytes(b"tiny-placeholder")
+            older = run / "work" / "plate-scale-10000"
+            newer = run / "work" / "plate-scale-12345"
+            older.mkdir(parents=True)
+            newer.mkdir(parents=True)
+            (older / "base_dense_face.png").write_bytes(b"OLD_IMG")
+            (newer / "base_dense_face.png").write_bytes(b"NEW_REAL_FACE_PNG")
+            (newer / "base_dense_side.png").write_bytes(b"NEW_REAL_SIDE_PNG")
+            postprocess.render_scene_plots(run, renders)
+            self.assertEqual((renders / "base_dense_face.png").read_bytes(), b"NEW_REAL_FACE_PNG")
+            self.assertEqual((renders / "base_dense_side.png").read_bytes(), b"NEW_REAL_SIDE_PNG")
+            # Two-panel overview & zoomed defect closeup render cleanly.
+            import numpy as np
+            v = np.array([[0, 0, 0], [10, 0, 0], [0, 10, 0], [0, 0, 10]], dtype=np.float64)
+            f = np.array([[0, 1, 2], [0, 2, 3]], dtype=np.int64)
+            sh = postprocess.render_sherd_plots(
+                run, renders, "sherd_01", {"V": v, "F": f},
+                [{"defect_id": 2, "outcome": "repaired", "method": "fair", "center_x_mm": 1.0, "center_y_mm": 2.0, "center_z_mm": 3.0, "span_mm": 10.0}],
+                [], 0,
+            )
+            self.assertTrue((run / sh.overview).is_file())
+            self.assertEqual(sh.kept_closeups, ["out/renders/kept_closeup_sherd_01_2.png"])
+            self.assertTrue((run / sh.kept_closeups[0]).is_file())
+
 
 if __name__ == "__main__":
     unittest.main()

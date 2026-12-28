@@ -130,12 +130,56 @@ function openInfo(title, text) {
   $("info-modal").classList.remove("hidden");
 }
 
-function switchTab(name) {
+function syncRunSelectors(runId) {
+  const value = runId || "";
+  ["run-selector", "gallery-run-selector", "cli-run-selector"].forEach((id) => {
+    const sel = $(id);
+    if (sel && sel.value !== value) sel.value = value;
+  });
+  if ($("gallery-run-label")) $("gallery-run-label").textContent = value || "no run";
+  if ($("cli-run-label")) $("cli-run-label").textContent = value || "no run";
+  if ($("active-run-pill")) $("active-run-pill").textContent = value || "no run";
+}
+
+function populateRunSelectors() {
+  const ids = ["run-selector", "gallery-run-selector", "cli-run-selector"];
+  ids.forEach((id) => {
+    const sel = $(id);
+    if (!sel) return;
+    sel.innerHTML = "";
+    if (!state.runs.length) {
+      const opt = document.createElement("option");
+      opt.value = "";
+      opt.textContent = "No runs fetched yet";
+      sel.appendChild(opt);
+      return;
+    }
+    state.runs.forEach((r) => {
+      const opt = document.createElement("option");
+      opt.value = r.run_id;
+      opt.textContent = r.run_id + " (" + (r.capture || "?") + " · " + (r.overall_status || "?") + ")";
+      if (r.run_id === state.activeRunId) opt.selected = true;
+      sel.appendChild(opt);
+    });
+  });
+}
+
+async function switchTab(name) {
   document.querySelectorAll(".tab").forEach((b) => b.classList.toggle("active", b.dataset.tab === name));
   document.querySelectorAll(".panel").forEach((p) => p.classList.toggle("active", p.id === "tab-" + name));
-  if (name === "gallery") renderGallery();
-  if (name === "cli") loadCliPreview();
-  if (name === "status" && state.activeRunId) refreshRunStatus();
+  const needsLoad = state.activeRunId && (!state.runDetail || state.runDetail.run_id !== state.activeRunId);
+  if (name === "gallery") {
+    if (needsLoad || (state.activeRunId && state.runDetail && !state.runDetail.qa_manifest)) {
+      await selectRun(state.activeRunId);
+    } else {
+      renderGallery();
+    }
+  }
+  if (name === "cli") {
+    if (needsLoad) await selectRun(state.activeRunId);
+    await loadCliPreview();
+  }
+  if (name === "status" && needsLoad) await selectRun(state.activeRunId);
 }
 
 // --------------------------------------------------------------------------- captures & run
@@ -166,7 +210,10 @@ function renderCaptures() {
   items.forEach((c) => {
     const row = document.createElement("div");
     row.className = "capture-row" + (c.capture === selected ? " selected" : "");
-    const runs = (c.previous_runs || []).length ? (c.previous_runs || []).join(", ") : "none";
+    const prevRuns = c.previous_runs || [];
+    const runChipsHtml = prevRuns.length
+      ? prevRuns.map((rid) => `<button type="button" class="run-chip${rid === state.activeRunId ? " active" : ""}" data-run-id="${esc(rid)}">${esc(rid)}</button>`).join(" ")
+      : '<span class="muted small">none</span>';
     row.innerHTML = `
       <div class="capture-title">
         <span><strong>${esc(c.capture)}</strong></span>
@@ -174,13 +221,29 @@ function renderCaptures() {
           <span class="pill pill-plate">${esc(captureBadge(c.capture, c.plate_guess))}</span>
         </span>
       </div>
-      <div class="muted small" style="margin-top:4px;">Photos: ${esc(c.photo_count != null ? c.photo_count : "unknown")} · previous runs: ${esc(runs)}</div>
+      <div class="muted small" style="margin-top:4px;">Photos: ${esc(c.photo_count != null ? c.photo_count : "unknown")} · runs (newest first): ${runChipsHtml}</div>
     `;
-    row.onclick = () => {
+    row.querySelectorAll(".run-chip").forEach((chip) => {
+      chip.onclick = async (ev) => {
+        ev.stopPropagation();
+        const rid = chip.dataset.runId;
+        if (!rid) return;
+        $("form-capture").value = c.capture;
+        $("selected-plate-pill").textContent = captureBadge(c.capture, c.plate_guess);
+        await selectRun(rid);
+        renderCaptures();
+        showToast("Selected run " + rid + " across all tabs.");
+      };
+    });
+    row.onclick = async () => {
       $("form-capture").value = c.capture;
       $("selected-plate-pill").textContent = captureBadge(c.capture, c.plate_guess);
+      if (prevRuns.length) {
+        await selectRun(prevRuns[0]);
+      } else {
+        runDryRun();
+      }
       renderCaptures();
-      runDryRun();
     };
     wrap.appendChild(row);
   });
@@ -268,27 +331,11 @@ function scheduleAutoRefresh() {
 async function loadRuns() {
   const data = await fetchJson("/api/runs");
   state.runs = data.runs || [];
-  const sel = $("run-selector");
-  if (!sel) return;
-  sel.innerHTML = "";
-  if (!state.runs.length) {
-    const opt = document.createElement("option");
-    opt.value = "";
-    opt.textContent = "No runs fetched yet";
-    sel.appendChild(opt);
-    return;
-  }
-  state.runs.forEach((r) => {
-    const opt = document.createElement("option");
-    opt.value = r.run_id;
-    opt.textContent = r.run_id + " (" + (r.capture || "?") + " · " + (r.overall_status || "?") + ")";
-    if (r.run_id === state.activeRunId) opt.selected = true;
-    sel.appendChild(opt);
-  });
   if (!state.activeRunId && state.runs.length) {
-    state.activeRunId = state.runs[state.runs.length - 1].run_id;
-    sel.value = state.activeRunId;
+    state.activeRunId = state.runs[0].run_id;
   }
+  populateRunSelectors();
+  syncRunSelectors(state.activeRunId);
 }
 
 function renderStageCards(detail) {
@@ -384,6 +431,12 @@ function renderScaleAndDefects(detail) {
 function renderRunDetail(detail) {
   state.runDetail = detail;
   const summary = (detail && detail.run_summary) || detail || {};
+  const rid = (detail && detail.run_id) || summary.run_id || state.activeRunId || "";
+  syncRunSelectors(rid);
+  if (summary.capture && $("form-capture") && $("form-capture").value !== summary.capture) {
+    $("form-capture").value = summary.capture;
+    if ($("selected-plate-pill")) $("selected-plate-pill").textContent = captureBadge(summary.capture, (summary.scale && summary.scale.mode) || "");
+  }
   const meta = $("run-meta");
   if (meta) {
     meta.innerHTML = summary.run_id
@@ -392,7 +445,6 @@ function renderRunDetail(detail) {
   }
   renderStageCards(summary);
   renderScaleAndDefects(summary);
-  if ($("gallery-run-label")) $("gallery-run-label").textContent = summary.run_id || "no run";
   renderGallery();
   updateCliFromDetail(detail);
 }
@@ -402,17 +454,23 @@ async function refreshRunStatus() {
     await loadRuns();
     if (!state.activeRunId) return null;
   }
+  const rid = state.activeRunId;
   try {
-    const data = await fetchJson("/api/runs/" + encodeURIComponent(state.activeRunId) + "/refresh", { method: "POST" });
+    const data = await fetchJson("/api/runs/" + encodeURIComponent(rid) + "/refresh", { method: "POST" });
     if (data.rate_limited) {
       $("ssh-state").textContent = "SSH: rate-limited";
       return data;
     }
-    const detail = { ...data, run_summary: data, status: data };
-    const currentQa = state.runDetail && state.runDetail.qa_manifest;
-    if (currentQa && !detail.qa_manifest) detail.qa_manifest = currentQa;
-    const currentReview = state.runDetail && state.runDetail.qa_review;
-    if (currentReview && !detail.qa_review) detail.qa_review = currentReview;
+    const sameRun = state.runDetail && state.runDetail.run_id === rid;
+    const detail = {
+      ...data,
+      run_id: rid,
+      run_summary: data,
+      status: data,
+      qa_manifest: data.qa_manifest || (sameRun ? state.runDetail.qa_manifest : null),
+      qa_review: data.qa_review || (sameRun ? state.runDetail.qa_review : null),
+      local_fetched: data.local_fetched != null ? data.local_fetched : (sameRun ? state.runDetail.local_fetched : undefined),
+    };
     renderRunDetail(detail);
     $("ssh-state").textContent = "SSH: refreshed " + new Date().toLocaleTimeString();
     return detail;
@@ -425,10 +483,15 @@ async function refreshRunStatus() {
 async function selectRun(runId) {
   if (!runId) return;
   state.activeRunId = runId;
+  syncRunSelectors(runId);
   try {
     const detail = await fetchJson("/api/runs/" + encodeURIComponent(runId));
     renderRunDetail(detail);
-    $("run-selector").value = runId;
+    syncRunSelectors(runId);
+    renderCaptures();
+    if (detail && detail.run_summary && detail.run_summary.capture) {
+      runDryRun();
+    }
   } catch (err) {
     showToast("Could not load run: " + err.message);
   }
@@ -478,7 +541,19 @@ function sortSherds(sherds, review) {
   });
 }
 
-function renderSceneStrip(manifest, runId) {
+function attachImgFallback(img, label) {
+  if (!img) return;
+  img.addEventListener("error", () => {
+    const parent = img.parentElement;
+    if (!parent) return;
+    const note = document.createElement("div");
+    note.className = "thumb-missing";
+    note.textContent = "Image unavailable locally: " + label;
+    img.replaceWith(note);
+  }, { once: true });
+}
+
+function renderSceneStrip(manifest, runId, localFetched) {
   const wrap = $("scene-strip");
   if (!wrap) return;
   wrap.innerHTML = "";
@@ -492,12 +567,17 @@ function renderSceneStrip(manifest, runId) {
     wrap.innerHTML = '<div class="thumb-empty">No scene renders in qa_manifest.json yet. Fetch sherds after the QA stage completes.</div>';
     return;
   }
+  if (localFetched === false) {
+    wrap.innerHTML = '<div class="thumb-empty">Renders are on Spartan and not fetched locally yet — click <strong>Fetch sherds</strong> to download them.</div>';
+    return;
+  }
   items.forEach((it) => {
     const url = artifactUrl(runId, it.url);
     const b = document.createElement("button");
     b.className = "thumb";
     b.type = "button";
     b.innerHTML = `<img src="${esc(url)}" alt="${esc(it.label)}" loading="lazy" /><span>${esc(it.label)}</span>`;
+    attachImgFallback(b.querySelector("img"), it.label);
     b.onclick = () => openLightbox(it.label, url);
     wrap.appendChild(b);
   });
@@ -512,7 +592,7 @@ function makeThumbButton(label, url) {
   return b;
 }
 
-function renderSherdCard(sherd, review, runId) {
+function renderSherdCard(sherd, review, runId, localFetched) {
   const card = document.createElement("div");
   const badge = String(sherd.badge || "PASS").toUpperCase();
   card.className = "sherd-card badge-" + badge.toLowerCase() + (isPlateSherd(sherd, review) ? " is-plate" : "");
@@ -520,6 +600,10 @@ function renderSherdCard(sherd, review, runId) {
   const reasons = (sherd.badge_reasons || []).map((r) => `<li>${esc(r)}</li>`).join("");
   const renders = sherd.renders || {};
   const role = roleFor(sherd, review);
+  const overviewUrl = renders.overview ? artifactUrl(runId, renders.overview) : "";
+  const thumbHtml = (overviewUrl && localFetched !== false)
+    ? `<button type="button" class="sherd-thumb-btn" title="Open overview in lightbox"><img class="sherd-thumb" src="${esc(overviewUrl)}" alt="${esc(sherd.sherd_id || "sherd")} overview" loading="lazy" /></button>`
+    : "";
   card.innerHTML = `
     <div class="sherd-head">
       <strong>${esc(sherd.sherd_id || "sherd")} ${isPlateSherd(sherd, review) ? '<span class="pill pill-plate">Base Plate</span>' : ""}</strong>
@@ -528,6 +612,7 @@ function renderSherdCard(sherd, review, runId) {
         <span class="pill ${pillClass(badge)}">${esc(badge)}</span>
       </span>
     </div>
+    ${thumbHtml}
     <div class="sherd-stats">
       <span>V: ${esc(sherd.vertices_before)} → ${esc(sherd.vertices_after)}</span>
       <span>F: ${esc(sherd.faces_before)} → ${esc(sherd.faces_after)}</span>
@@ -546,9 +631,14 @@ function renderSherdCard(sherd, review, runId) {
       </select>
     </div>
   `;
+  const thumbBtn = card.querySelector(".sherd-thumb-btn");
+  if (thumbBtn) {
+    attachImgFallback(thumbBtn.querySelector("img"), (sherd.sherd_id || "sherd") + " overview");
+    thumbBtn.onclick = () => openLightbox((sherd.sherd_id || "sherd") + " overview", overviewUrl);
+  }
   const actions = card.querySelector(".sherd-actions");
   const buttons = [];
-  if (renders.overview) buttons.push(makeThumbButton("Overview", artifactUrl(runId, renders.overview)));
+  if (renders.overview) buttons.push(makeThumbButton("Overview", overviewUrl));
   (renders.kept_closeups || []).forEach((p, i) => buttons.push(makeThumbButton("Kept magenta" + ((renders.kept_closeups || []).length > 1 ? " " + (i + 1) : ""), artifactUrl(runId, p))));
   (renders.skipped_closeups || []).forEach((p, i) => buttons.push(makeThumbButton("Skipped magenta" + ((renders.skipped_closeups || []).length > 1 ? " " + (i + 1) : ""), artifactUrl(runId, p))));
   (renders.dark_luma_closeups || []).forEach((p, i) => buttons.push(makeThumbButton("Dark-luma" + ((renders.dark_luma_closeups || []).length > 1 ? " " + (i + 1) : ""), artifactUrl(runId, p))));
@@ -567,8 +657,9 @@ function renderGallery() {
   const manifest = detail.qa_manifest;
   const review = detail.qa_review || {};
   const runId = detail.run_id || state.activeRunId || "";
+  const localFetched = detail.local_fetched;
   if ($("gallery-run-label")) $("gallery-run-label").textContent = runId || "no run";
-  renderSceneStrip(manifest, runId);
+  renderSceneStrip(manifest, runId, localFetched);
   const sherdWrap = $("sherd-cards");
   const plateWrap = $("plate-cards");
   if (!sherdWrap || !plateWrap) return;
@@ -580,9 +671,9 @@ function renderGallery() {
   const normal = sorted.filter((s) => !isPlateSherd(s, review));
   if ($("sherd-count-pill")) $("sherd-count-pill").textContent = normal.length + " sherds + " + plates.length + " plate";
   if (!normal.length) sherdWrap.innerHTML = '<div class="thumb-empty">No sherd cards yet. Fetch sherds once the QA stage has rendered qa_manifest.json.</div>';
-  normal.forEach((s) => sherdWrap.appendChild(renderSherdCard(s, review, runId)));
+  normal.forEach((s) => sherdWrap.appendChild(renderSherdCard(s, review, runId, localFetched)));
   if (!plates.length) plateWrap.innerHTML = '<div class="thumb-empty">No base-plate components detected in this run.</div>';
-  plates.forEach((s) => plateWrap.appendChild(renderSherdCard(s, review, runId)));
+  plates.forEach((s) => plateWrap.appendChild(renderSherdCard(s, review, runId, localFetched)));
   if ($("review-verdict")) $("review-verdict").value = review.verdict || "";
   if ($("review-note")) $("review-note").value = review.human_note || "";
   if ($("review-saved-at")) {
@@ -738,10 +829,12 @@ async function loadCliPreview() {
   } catch (err) {
     $("cli-dry-run").textContent = "recon run --dry-run failed: " + err.message;
   }
-  if (state.activeRunId) {
+  if (state.activeRunId && state.runDetail && state.runDetail.run_id === state.activeRunId) {
+    updateCliFromDetail(state.runDetail);
+  } else if (state.activeRunId) {
     try {
-      const status = await fetchJson("/api/runs/" + encodeURIComponent(state.activeRunId) + "/refresh", { method: "POST" });
-      updateCliFromDetail({ run_summary: status });
+      const detail = await fetchJson("/api/runs/" + encodeURIComponent(state.activeRunId));
+      renderRunDetail(detail);
     } catch (err) {
       $("cli-status-plain").textContent = "recon status failed: " + err.message;
     }
@@ -785,6 +878,8 @@ async function init() {
     } catch (err) { showToast("Submit failed: " + err.message); }
   };
   $("run-selector").onchange = (e) => selectRun(e.target.value);
+  if ($("gallery-run-selector")) $("gallery-run-selector").onchange = (e) => selectRun(e.target.value);
+  if ($("cli-run-selector")) $("cli-run-selector").onchange = (e) => selectRun(e.target.value);
   $("btn-refresh-run").onclick = async () => { await refreshRunStatus(); };
   $("toggle-autorefresh").onchange = (e) => {
     if (e.target.checked) {

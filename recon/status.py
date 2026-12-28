@@ -19,7 +19,7 @@ STATUS_END = "RECON_STATUS_END"
 
 STAGE_CARDS: tuple[tuple[str, str, tuple[str, ...]], ...] = (
     ("masks", "1. Masks", ("masks", "sam3")),
-    ("sfm", "2. Camera solve", ("sfm_mvs", "sfm")),
+    ("sfm", "2. Camera solve", ("sfm", "sfm_mvs")),
     ("mvs", "3. Dense mesh", ("mvs",)),
     ("scale", "4. Scale", ("scale",)),
     ("post", "5. Texture / split / patch / QA", ("post", "texture", "split", "patch", "qa")),
@@ -228,10 +228,18 @@ def _parse_sacct(text: str) -> dict[str, dict[str, Any]]:
     return rows
 
 
+def _is_completed_ok(stage: StageState | None) -> bool:
+    if stage is None:
+        return False
+    upper = str(stage.state or "").upper().split()[0] if stage.state else ""
+    if upper != "COMPLETED":
+        return False
+    return stage.exit_code in (None, 0, "0", "0:0", "")
+
+
 def _apply_live_slurm(summary: RunSummary, live: dict[str, dict[str, Any]]) -> None:
-    any_running = False
-    any_failed = False
-    for stage in summary.stages.values():
+    has_standalone_sfm_or_mvs = ("sfm" in summary.stages) or ("mvs" in summary.stages)
+    for name, stage in summary.stages.items():
         if stage.job_id is None:
             continue
         jid = str(stage.job_id).strip()
@@ -243,15 +251,35 @@ def _apply_live_slurm(summary: RunSummary, live: dict[str, dict[str, Any]]) -> N
         state = str(entry.get("state", "")).strip()
         if state:
             stage.state = state
-            upper = state.upper().split()[0]
-            if upper in _RUNNING_STATES:
-                any_running = True
-            if upper in _FAILED_STATES:
-                any_failed = True
         if entry.get("exit_code") not in (None, "", "Unknown"):
             stage.exit_code = entry["exit_code"]
         if entry.get("elapsed_s") is not None:
             stage.elapsed_s = entry["elapsed_s"]
+
+    any_running = False
+    any_failed = False
+    post_ok = _is_completed_ok(summary.stages.get("post")) and summary.overall_status in (
+        "PASS", "WARN", "NEEDS_EYE",
+    )
+    mvs_ok = _is_completed_ok(summary.stages.get("mvs"))
+    for name, stage in summary.stages.items():
+        upper = str(stage.state or "").upper().split()[0] if stage.state else ""
+        if upper in _RUNNING_STATES:
+            any_running = True
+            continue
+        if upper not in _FAILED_STATES:
+            continue
+        # Superseded bundled sfm_mvs (e.g. cancelled after resuming standalone sfm/mvs).
+        if name == "sfm_mvs" and has_standalone_sfm_or_mvs:
+            continue
+        # Pre-resume upstream sfm failure superseded by completed mvs/post.
+        if name == "sfm" and (mvs_ok or post_ok):
+            continue
+        # Earlier failure already superseded by a completed post run.
+        if post_ok and name != "post":
+            continue
+        any_failed = True
+
     if any_running:
         summary.overall_status = "RUNNING"
     elif any_failed and summary.overall_status not in ("FAILED", "CANCELLED"):

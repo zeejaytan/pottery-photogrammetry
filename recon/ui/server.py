@@ -458,6 +458,66 @@ def _local_capture_for_run(artifacts_root: Path, run_id: str) -> str | None:
     return None
 
 
+def _local_renders_present(artifacts_root: Path, run_id: str) -> bool:
+    renders_dir = _local_run_dir(artifacts_root, run_id) / "out" / "renders"
+    if not renders_dir.is_dir():
+        return False
+    try:
+        return any(
+            p.is_file() and p.suffix.lower() in (".png", ".jpg", ".jpeg")
+            for p in renders_dir.iterdir()
+        )
+    except OSError:
+        return False
+
+
+def _parse_capture_date_key(capture_name: str) -> str:
+    head = (capture_name or "").split("/", 1)[0]
+    if len(head) == 8 and head.isdigit():
+        dd, mm, yyyy = head[0:2], head[2:4], head[4:8]
+        return f"{yyyy}{mm}{dd}"
+    return ""
+
+
+def _enrich_and_sort_captures_payload(payload: Any, artifacts_path: Path) -> Any:
+    data = _as_json(payload)
+    if not isinstance(data, dict) or not isinstance(data.get("captures"), list):
+        return data
+    local_runs: dict[str, list[str]] = {}
+    if artifacts_path.is_dir():
+        try:
+            for entry in artifacts_path.iterdir():
+                if not entry.is_dir() or entry.name.startswith("."):
+                    continue
+                summary = _local_summary(artifacts_path, entry.name)
+                cap = summary.get("capture") if isinstance(summary, dict) else None
+                if isinstance(cap, str) and cap.strip():
+                    norm = config.normalise_capture(cap)
+                    local_runs.setdefault(norm, []).append(entry.name)
+        except OSError:
+            pass
+    with_runs: list[dict[str, Any]] = []
+    without_runs: list[dict[str, Any]] = []
+    for raw in data["captures"]:
+        if not isinstance(raw, dict):
+            continue
+        item = dict(raw)
+        cap = config.normalise_capture(str(item.get("capture") or ""))
+        merged = list(item.get("previous_runs") or []) + local_runs.get(cap, [])
+        dedup = sorted({str(r) for r in merged if r}, reverse=True)
+        item["previous_runs"] = dedup
+        if dedup:
+            with_runs.append(item)
+        else:
+            without_runs.append(item)
+    with_runs.sort(key=lambda c: str(c.get("capture") or ""))
+    with_runs.sort(key=lambda c: c["previous_runs"][0], reverse=True)
+    without_runs.sort(key=lambda c: str(c.get("capture") or ""))
+    without_runs.sort(key=lambda c: _parse_capture_date_key(str(c.get("capture") or "")), reverse=True)
+    data["captures"] = with_runs + without_runs
+    return data
+
+
 # --------------------------------------------------------------------------- app factory
 def create_app(
     *,
@@ -537,6 +597,7 @@ def create_app(
     deps: dict[str, Any] = {
         "ssh": adapter,
         "ssh_adapter": adapter,
+        "default_ssh": SSHClient(cache_dir=cache_path) if adapter is None else None,
         "artifacts_root": artifacts_path,
         "visual_qa_root": visual_path,
         "cache_dir": cache_path,
@@ -574,13 +635,16 @@ def create_app(
             return _error_response(404, "static index.html not found")
         return FileResponse(str(index_path), media_type="text/html")
 
+    def _ssh_client() -> Any:
+        return adapter if adapter is not None else deps.get("default_ssh")
+
     # ---- doctor
     @app.get("/api/doctor")
     async def api_doctor() -> Any:
         _reset_ssh(deps)
         try:
             fn = deps.get("doctor") or defaults["run_doctor"]
-            result = await _call(fn, client=adapter)
+            result = await _call(fn, client=_ssh_client())
             payload = _as_json(result)
             if adapter is not None and adapter.last_result is not None:
                 if adapter.last_result.rate_limited and isinstance(payload, dict):
@@ -597,11 +661,12 @@ def create_app(
         _reset_ssh(deps)
         try:
             fn = deps.get("scan_captures") or defaults["scan_captures"]
-            kwargs: dict[str, Any] = {"client": adapter, "refresh": False}
+            kwargs: dict[str, Any] = {"client": _ssh_client(), "refresh": False}
             if deps.get("cache_dir") is not None:
                 kwargs["cache_dir"] = deps["cache_dir"]
             result = await _call(fn, **kwargs)
-            return _json_response(_augment_rate_limit(deps, result))
+            enriched = _enrich_and_sort_captures_payload(_augment_rate_limit(deps, result), artifacts_path)
+            return _json_response(enriched)
         except Exception as exc:  # noqa: BLE001
             return _exception_response(exc)
 
@@ -610,11 +675,12 @@ def create_app(
         _reset_ssh(deps)
         try:
             fn = deps.get("scan_captures") or defaults["scan_captures"]
-            kwargs = {"client": adapter, "refresh": True}
+            kwargs = {"client": _ssh_client(), "refresh": True}
             if deps.get("cache_dir") is not None:
                 kwargs["cache_dir"] = deps["cache_dir"]
             result = await _call(fn, **kwargs)
-            return _json_response(_augment_rate_limit(deps, result))
+            enriched = _enrich_and_sort_captures_payload(_augment_rate_limit(deps, result), artifacts_path)
+            return _json_response(enriched)
         except Exception as exc:  # noqa: BLE001
             return _exception_response(exc)
 
@@ -634,7 +700,7 @@ def create_app(
             )
             if injected_list is not None or list_patched:
                 list_fn = injected_list if injected_list is not None else defaults["list_runs"]
-                listed = await _call(list_fn, client=adapter)
+                listed = await _call(list_fn, client=_ssh_client())
                 if isinstance(listed, Mapping):
                     listed = listed.get("runs", [])
                 for item in listed or []:
@@ -649,7 +715,7 @@ def create_app(
                     retry_after = adapter.last_result.retry_after_s
             else:
                 fn = deps.get("get_status") or defaults["get_status"]
-                report = await _call(fn, run_id=None, client=adapter)
+                report = await _call(fn, run_id=None, client=_ssh_client())
                 report_doc = _as_json(report) if report is not None else {}
                 if isinstance(report_doc, dict):
                     raw_runs = report_doc.get("runs") or []
@@ -677,7 +743,10 @@ def create_app(
                     except ValueError:
                         continue
                     merged_names.append(name)
-            merged_names.sort()
+            merged_names.sort(
+                key=lambda n: (1 if re.match(r"^\d{8}", n) else 0, n),
+                reverse=True,
+            )
             items: list[dict[str, Any]] = []
             for name in merged_names:
                 summary = _local_summary(artifacts_path, name) or {}
@@ -690,13 +759,14 @@ def create_app(
                     "updated_utc": summary.get("updated_utc", ""),
                     "has_qa": manifest is not None,
                     "local": _local_run_dir(artifacts_path, name).is_dir(),
+                    "local_fetched": _local_renders_present(artifacts_path, name),
                 })
             payload: dict[str, Any] = {
                 "schema_version": "1.0",
                 "ok": True,
                 "runs": items,
                 "run_ids": merged_names,
-                "latest_run_id": (report_doc.get("latest_run_id") if report_doc else None) or (merged_names[-1] if merged_names else None),
+                "latest_run_id": merged_names[0] if merged_names else None,
                 "rate_limited": rate_limited,
                 "retry_after_s": retry_after,
             }
@@ -713,7 +783,7 @@ def create_app(
         _reset_ssh(deps)
         try:
             fn = deps.get("get_status") or defaults["get_status"]
-            report = await _call(fn, run_id=run_id, client=adapter)
+            report = await _call(fn, run_id=run_id, client=_ssh_client())
             status_doc = _as_json(report) if report is not None else {}
             if not isinstance(status_doc, dict):
                 status_doc = {"status": status_doc}
@@ -721,10 +791,23 @@ def create_app(
                 status_doc["rate_limited"] = True
                 if status_doc.get("retry_after_s") is None:
                     status_doc["retry_after_s"] = adapter.last_result.retry_after_s
-            if status_doc.get("rate_limited"):
-                return _json_response(_augment_rate_limit(deps, status_doc))
-            found = bool(status_doc.get("found", True))
             local_summary = _local_summary(artifacts_path, run_id)
+            local_qa = _local_manifest(artifacts_path, run_id)
+            local_fetched = _local_renders_present(artifacts_path, run_id)
+            if status_doc.get("rate_limited"):
+                enriched = _augment_rate_limit(deps, status_doc)
+                if local_summary is not None or local_qa is not None:
+                    review_doc = await _read_local_review(deps, run_id)
+                    enriched.setdefault("run_id", run_id)
+                    if local_summary is not None:
+                        enriched.setdefault("run_summary", local_summary)
+                        enriched.setdefault("status", local_summary)
+                    if local_qa is not None:
+                        enriched.setdefault("qa_manifest", local_qa)
+                    enriched.setdefault("qa_review", review_doc)
+                    enriched["local_fetched"] = local_fetched
+                return _json_response(enriched)
+            found = bool(status_doc.get("found", True))
             if not found and local_summary is None:
                 detail = status_doc.get("error") or f"run {run_id} not found"
                 return _error_response(404, str(detail), run_id=run_id)
@@ -736,7 +819,7 @@ def create_app(
                 summary_doc = status_doc
             qa_doc = status_doc.get("qa_manifest") if isinstance(status_doc, dict) else None
             if not isinstance(qa_doc, dict):
-                qa_doc = _local_manifest(artifacts_path, run_id)
+                qa_doc = local_qa
             review_doc = await _read_local_review(deps, run_id)
             payload = {
                 "schema_version": "1.0",
@@ -747,6 +830,7 @@ def create_app(
                 "status": summary_doc,
                 "qa_manifest": qa_doc,
                 "qa_review": review_doc,
+                "local_fetched": local_fetched,
                 "rate_limited": False,
             }
             return _json_response(payload)
@@ -784,7 +868,7 @@ def create_app(
             plan_fn = deps.get("build_run_plan") or defaults["build_run_plan"]
             plan = await _call(plan_fn, **plan_kwargs)
             submit_fn = deps.get("submit_plan") or defaults["submit_plan"]
-            result = await _call(submit_fn, plan=plan, client=adapter)
+            result = await _call(submit_fn, plan=plan, client=_ssh_client())
             result_doc = _as_json(result)
             if not isinstance(result_doc, dict):
                 result_doc = {"result": result_doc}
@@ -811,7 +895,7 @@ def create_app(
         _reset_ssh(deps)
         try:
             fn = deps.get("get_status") or defaults["get_status"]
-            report = await _call(fn, run_id=run_id, client=adapter)
+            report = await _call(fn, run_id=run_id, client=_ssh_client())
             status_doc = _as_json(report) if report is not None else {}
             if not isinstance(status_doc, dict):
                 status_doc = {"status": status_doc}
@@ -819,12 +903,22 @@ def create_app(
                 status_doc["rate_limited"] = True
                 if status_doc.get("retry_after_s") is None:
                     status_doc["retry_after_s"] = adapter.last_result.retry_after_s
+            local_qa = _local_manifest(artifacts_path, run_id)
+            local_fetched = _local_renders_present(artifacts_path, run_id)
             if status_doc.get("rate_limited"):
-                return _json_response(_augment_rate_limit(deps, status_doc))
+                enriched = _augment_rate_limit(deps, status_doc)
+                enriched["local_fetched"] = local_fetched
+                if local_qa is not None and not isinstance(enriched.get("qa_manifest"), dict):
+                    enriched["qa_manifest"] = local_qa
+                return _json_response(enriched)
             found = bool(status_doc.get("found", True))
             if not found and _local_summary(artifacts_path, run_id) is None:
                 detail = status_doc.get("error") or f"run {run_id} not found"
                 return _error_response(404, str(detail), run_id=run_id, **{"status": status_doc})
+            if not isinstance(status_doc.get("qa_manifest"), dict) and local_qa is not None:
+                status_doc["qa_manifest"] = local_qa
+            status_doc["qa_review"] = await _read_local_review(deps, run_id)
+            status_doc["local_fetched"] = local_fetched
             return _json_response(status_doc)
         except Exception as exc:  # noqa: BLE001
             return _exception_response(exc, run_id=run_id)
@@ -862,7 +956,7 @@ def create_app(
                 }
                 return _json_response(response)
             submit_fn = deps.get("submit_plan") or defaults["submit_plan"]
-            result = await _call(submit_fn, plan=plan, client=adapter)
+            result = await _call(submit_fn, plan=plan, client=_ssh_client())
             result_doc = _as_json(result)
             if not isinstance(result_doc, dict):
                 result_doc = {"result": result_doc}
@@ -1094,7 +1188,7 @@ def create_app(
                 "run_id": run_id,
                 "verdict": verdict_value,
                 "human_note": human_note,
-                "client": adapter,
+                "client": _ssh_client(),
                 "artifacts_root": artifacts_path,
             }
             result = await _call(fn, **kwargs)

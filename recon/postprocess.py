@@ -657,48 +657,304 @@ def remove_depth_maps(
 
 
 # --------------------------------------------------------------------------- QA renders
-def _reuse_or_render_png(target: Path, title: str, run_dir: Path, data: dict[str, Any] | None = None) -> Path:
-    target.parent.mkdir(parents=True, exist_ok=True)
-    if target.is_file() and target.stat().st_size > 0:
-        return target
-    # Gracefully reuse existing plots stored in records/ or the run root.
+def _find_plate_scale_png(run_dir: Path, fname: str) -> Path | None:
+    work = run_dir / "work"
+    if work.is_dir():
+        matches = sorted(
+            (p for p in work.glob(f"plate-scale*/{fname}") if p.is_file() and p.stat().st_size > 0),
+            reverse=True,
+        )
+        if matches:
+            return matches[0]
     for candidate in (
-        run_dir / "out" / "records" / target.name,
-        run_dir / target.name,
-        run_dir / "work" / target.name,
+        run_dir / "out" / "records" / fname,
+        run_dir / fname,
+        work / fname,
     ):
         if candidate.is_file() and candidate.stat().st_size > 0:
-            shutil.copy2(candidate, target)
-            return target
+            return candidate
+    return None
+
+
+def _read_colmap_images_bin(path: Path) -> list[tuple[str, Any]]:
+    import struct  # noqa: PLC0415
+    import numpy as np  # noqa: PLC0415
+
+    cams: list[tuple[str, Any]] = []
+    with path.open("rb") as fh:
+        header = fh.read(8)
+        if len(header) < 8:
+            return cams
+        n_images = struct.unpack("<Q", header)[0]
+        for _ in range(n_images):
+            fh.read(4)  # image_id
+            q = struct.unpack("<4d", fh.read(32))
+            t = struct.unpack("<3d", fh.read(24))
+            fh.read(4)  # camera_id
+            name = bytearray()
+            while True:
+                ch = fh.read(1)
+                if not ch or ch == b"\x00":
+                    break
+                name.extend(ch)
+            n_pts_raw = fh.read(8)
+            if len(n_pts_raw) < 8:
+                break
+            n_pts = struct.unpack("<Q", n_pts_raw)[0]
+            fh.seek(n_pts * 24, 1)
+            qw, qx, qy, qz = q
+            rot = np.array([
+                [1 - 2 * (qy * qy + qz * qz), 2 * (qx * qy - qz * qw), 2 * (qx * qz + qy * qw)],
+                [2 * (qx * qy + qz * qw), 1 - 2 * (qx * qx + qz * qz), 2 * (qy * qz - qx * qw)],
+                [2 * (qx * qz - qy * qw), 2 * (qy * qz + qx * qw), 1 - 2 * (qx * qx + qy * qy)],
+            ], dtype=np.float64)
+            center = -rot.T @ np.asarray(t, dtype=np.float64)
+            cams.append((name.decode("utf-8", errors="replace"), center))
+    cams.sort(key=lambda item: item[0])
+    return cams
+
+
+def _render_camera_ring(run_dir: Path, target: Path) -> bool:
+    images_bin = None
+    for cand in (
+        run_dir / "work" / "sparse" / "0" / "images.bin",
+        run_dir / "work" / "dense" / "sparse" / "images.bin",
+    ):
+        if cand.is_file() and cand.stat().st_size > 0:
+            images_bin = cand
+            break
+    if images_bin is None:
+        return False
+    try:
+        import numpy as np  # noqa: PLC0415
+        import matplotlib  # noqa: PLC0415
+
+        matplotlib.use("Agg", force=True)
+        import matplotlib.pyplot as plt  # noqa: PLC0415
+
+        cams = _read_colmap_images_bin(images_bin)
+        if len(cams) < 3:
+            return False
+        coords = np.asarray([c for _, c in cams], dtype=np.float64)
+        ctr = coords.mean(axis=0)
+        rel = coords - ctr
+        _, _, vt = np.linalg.svd(rel, full_matrices=False)
+        x = rel @ vt[0]
+        y = rel @ vt[1]
+        z = rel @ vt[2]
+        r = np.hypot(x, y)
+        angs = np.sort(np.degrees(np.arctan2(y, x)))
+        gaps = np.diff(np.append(angs, angs[0] + 360.0))
+        coverage = 360.0 - float(gaps.max())
+        idx = np.arange(len(cams))
+
+        fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(9.0, 4.2), dpi=110)
+        sc1 = ax1.scatter(x, y, c=idx, cmap="turbo", s=16, edgecolors="none")
+        ax1.plot(0, 0, "k+", markersize=10)
+        ax1.set_aspect("equal", adjustable="datalim")
+        ax1.set_title(f"Camera ring XY ({len(cams)} imgs, {coverage:.1f} deg)")
+        ax1.set_xlabel("Ring X")
+        ax1.set_ylabel("Ring Y")
+        ax1.grid(alpha=0.25)
+
+        ax2.scatter(r, z, c=idx, cmap="turbo", s=16, edgecolors="none")
+        ax2.set_title("Radius vs elevation Z (passes)")
+        ax2.set_xlabel("Radius from center")
+        ax2.set_ylabel("Elevation Z")
+        ax2.grid(alpha=0.25)
+        cbar = fig.colorbar(sc1, ax=ax2, fraction=0.05, pad=0.03)
+        cbar.set_label("Frame index")
+        fig.tight_layout()
+        target.parent.mkdir(parents=True, exist_ok=True)
+        fig.savefig(target, bbox_inches="tight")
+        plt.close(fig)
+        return True
+    except Exception:
+        return False
+
+
+def _render_photo_contact_sheet(
+    run_dir: Path,
+    target: Path,
+    *,
+    overlay_masks: bool = False,
+) -> bool:
+    img_dir = run_dir / "work" / "dense" / "images"
+    if not img_dir.is_dir():
+        summary = _load_json(run_dir / "out" / "run_summary.json") or {}
+        raw_dir = (summary.get("paths") or {}).get("images_dir") or ""
+        if raw_dir and Path(raw_dir).is_dir():
+            img_dir = Path(raw_dir)
+        else:
+            return False
+    photos = sorted(
+        p for p in img_dir.iterdir()
+        if p.is_file() and p.suffix.lower() in (".jpg", ".jpeg", ".png")
+    )
+    if not photos:
+        return False
+    try:
+        import numpy as np  # noqa: PLC0415
+        from PIL import Image, ImageDraw  # noqa: PLC0415
+
+        n_pick = min(4, len(photos))
+        step_idx = [int(round(i * (len(photos) - 1) / max(1, n_pick - 1))) for i in range(n_pick)]
+        picks = [photos[i] for i in dict.fromkeys(step_idx)]
+        openmvs_masks = run_dir / "work" / "dense" / "masks" / "openmvs"
+        raw_masks = run_dir / "work" / "masks" / "masks_measure"
+        tiles: list[Any] = []
+        for p in picks:
+            with Image.open(p) as im_raw:
+                orient = im_raw.getexif().get(274)
+                im = im_raw.convert("RGB")
+            im_s = im.resize((464, 309))
+            if overlay_masks:
+                mask_path = openmvs_masks / f"{p.stem}.mask.png"
+                if not mask_path.is_file():
+                    mask_path = raw_masks / f"{p.name}.png"
+                if mask_path.is_file():
+                    with Image.open(mask_path) as m_raw:
+                        m_s = m_raw.convert("L").resize((464, 309), Image.NEAREST)
+                    arr = np.asarray(im_s, dtype=np.float32)
+                    kept = np.asarray(m_s) > 127
+                    vis = arr * 0.25
+                    vis[kept] = arr[kept] * 0.85 + np.array([0.0, 45.0, 0.0], dtype=np.float32)
+                    im_s = Image.fromarray(np.clip(vis, 0, 255).astype(np.uint8))
+                else:
+                    return False
+            if orient == 8:
+                im_s = im_s.rotate(90, expand=True)
+            elif orient == 6:
+                im_s = im_s.rotate(-90, expand=True)
+            draw = ImageDraw.Draw(im_s)
+            draw.rectangle([0, 0, 175, 22], fill=(0, 0, 0))
+            label = p.name + (" (mask)" if overlay_masks else "")
+            draw.text((5, 4), label, fill=(255, 255, 0))
+            tiles.append(im_s)
+        tw, th = tiles[0].size
+        cols = 2 if len(tiles) > 1 else 1
+        rows = (len(tiles) + cols - 1) // cols
+        grid = Image.new("RGB", (tw * cols, th * rows), (18, 18, 18))
+        for i, tile in enumerate(tiles):
+            r, c = divmod(i, cols)
+            grid.paste(tile.resize((tw, th)), (c * tw, r * th))
+        target.parent.mkdir(parents=True, exist_ok=True)
+        grid.save(target, format="PNG")
+        return True
+    except Exception:
+        return False
+
+
+def _boundary_vertices(V: Any, F: Any) -> tuple[Any, int]:
+    import numpy as np  # noqa: PLC0415
+
+    if V is None or F is None or len(V) == 0 or len(F) == 0:
+        return np.zeros((0, 3), dtype=np.float64), 0
+    edges = np.sort(np.vstack([F[:, [0, 1]], F[:, [1, 2]], F[:, [2, 0]]]), axis=1)
+    uniq, counts = np.unique(edges, axis=0, return_counts=True)
+    bnd = uniq[counts == 1]
+    if len(bnd) == 0:
+        return np.zeros((0, 3), dtype=np.float64), 0
+    return V[np.unique(bnd)], int(len(bnd))
+
+
+def _defect_center_mm(defect: dict[str, Any] | None) -> tuple[float, float, float] | None:
+    if not isinstance(defect, dict):
+        return None
+    if all(isinstance(defect.get(k), (int, float)) for k in ("center_x_mm", "center_y_mm", "center_z_mm")):
+        return (float(defect["center_x_mm"]), float(defect["center_y_mm"]), float(defect["center_z_mm"]))
+    cm = defect.get("center_mm")
+    if isinstance(cm, (list, tuple)) and len(cm) >= 3 and all(isinstance(x, (int, float)) for x in cm[:3]):
+        return (float(cm[0]), float(cm[1]), float(cm[2]))
+    return None
+
+
+def _reuse_or_render_png(
+    target: Path,
+    title: str,
+    run_dir: Path,
+    data: dict[str, Any] | None = None,
+    *,
+    overwrite: bool = False,
+) -> Path:
+    target.parent.mkdir(parents=True, exist_ok=True)
+    if not overwrite and target.is_file() and target.stat().st_size > 0:
+        return target
+    found_plate = _find_plate_scale_png(run_dir, target.name)
+    if found_plate is not None and not (data and data.get("V") is not None):
+        shutil.copy2(found_plate, target)
+        return target
     import matplotlib  # noqa: PLC0415
 
     matplotlib.use("Agg", force=True)
     import matplotlib.pyplot as plt  # noqa: PLC0415
 
-    fig, ax = plt.subplots(figsize=(4.5, 3.5), dpi=90)
-    ax.set_title(title, fontsize=9)
-    ax.set_xticks([])
-    ax.set_yticks([])
     data = data or {}
     V = data.get("V")
+    F = data.get("F")
     if V is not None and len(V):
         try:
             import numpy as np  # noqa: PLC0415
 
             arr = np.asarray(V, dtype=np.float64)
-            ax.scatter(arr[:, 0], arr[:, 1], s=1, c=arr[:, 2], cmap="viridis")
-            ax.set_aspect("equal", adjustable="datalim")
+            f_arr = np.asarray(F, dtype=np.int64) if F is not None and len(F) else np.zeros((0, 3), dtype=np.int64)
+            center = data.get("center_mm")
+            if center is not None:
+                cx, cy, cz = center
+                span = float(data.get("span_mm") or 0.0)
+                radius = max(25.0, 1.5 * span)
+                mask = (np.abs(arr[:, 0] - cx) <= radius) & (np.abs(arr[:, 1] - cy) <= radius) & (np.abs(arr[:, 2] - cz) <= radius)
+                local_v = arr[mask] if np.any(mask) else arr
+                step = max(1, len(local_v) // 10000)
+                vs = local_v[::step]
+                fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(7.6, 3.6), dpi=100)
+                ax1.scatter(vs[:, 0], vs[:, 1], s=2.2, c=vs[:, 2], cmap="viridis", alpha=0.8)
+                ax1.scatter([cx], [cy], s=55, marker="o", facecolors="none", edgecolors="red", linewidths=1.8)
+                ax1.set_aspect("equal", adjustable="datalim")
+                ax1.set_title("XY zoom")
+                ax2.scatter(vs[:, 0], vs[:, 2], s=2.2, c=vs[:, 1], cmap="viridis", alpha=0.8)
+                ax2.scatter([cx], [cz], s=55, marker="o", facecolors="none", edgecolors="red", linewidths=1.8)
+                ax2.set_aspect("equal", adjustable="datalim")
+                ax2.set_title("XZ zoom")
+                fig.suptitle(f"{title} (r={radius:.0f} mm)", fontsize=9)
+                fig.tight_layout()
+                fig.savefig(target, bbox_inches="tight")
+                plt.close(fig)
+                return target
+
+            bnd_pts, n_bnd = _boundary_vertices(arr, f_arr)
+            step = max(1, len(arr) // 12000)
+            vs = arr[::step]
+            fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(7.8, 3.6), dpi=100)
+            ax1.scatter(vs[:, 0], vs[:, 1], s=0.8, c=vs[:, 2], cmap="viridis", alpha=0.75)
+            ax2.scatter(vs[:, 0], vs[:, 2], s=0.8, c=vs[:, 1], cmap="viridis", alpha=0.75)
+            if len(bnd_pts):
+                ax1.scatter(bnd_pts[:, 0], bnd_pts[:, 1], s=3.5, c="red")
+                ax2.scatter(bnd_pts[:, 0], bnd_pts[:, 2], s=3.5, c="red")
+            ax1.set_aspect("equal", adjustable="datalim")
+            ax2.set_aspect("equal", adjustable="datalim")
+            ax1.set_title("XY")
+            ax2.set_title("XZ")
+            fig.suptitle(f"{title} (V={len(arr)}, open bnd={n_bnd})", fontsize=9)
+            fig.tight_layout()
+            fig.savefig(target, bbox_inches="tight")
+            plt.close(fig)
+            return target
         except Exception:
-            ax.text(0.5, 0.5, title, ha="center", va="center")
-    else:
-        detail = data.get("detail", "rendered by recon.postprocess")
-        ax.text(0.5, 0.5, f"{title}\n{detail}", ha="center", va="center", fontsize=8)
+            pass
+    fig, ax = plt.subplots(figsize=(4.5, 3.5), dpi=90)
+    ax.set_title(title, fontsize=9)
+    ax.set_xticks([])
+    ax.set_yticks([])
+    detail = data.get("detail", "rendered by recon.postprocess")
+    ax.text(0.5, 0.5, f"{title}\n{detail}", ha="center", va="center", fontsize=8)
     fig.savefig(target, bbox_inches="tight")
     plt.close(fig)
     return target
 
 
 def render_scene_plots(run_dir: Path, renders_dir: Path) -> SceneRenders:
+    renders_dir.mkdir(parents=True, exist_ok=True)
     names = {
         "camera_ring": "sfm_camera_ring.png",
         "sam3_overlays": "sam3_overlays_sample.png",
@@ -706,8 +962,23 @@ def render_scene_plots(run_dir: Path, renders_dir: Path) -> SceneRenders:
         "base_dense_side": "base_dense_side.png",
         "scene_photo_overview": "scene_photo_overview.png",
     }
-    for key, fname in names.items():
-        _reuse_or_render_png(renders_dir / fname, key.replace("_", " "), run_dir)
+    # 1. Real plate-scale PNGs copied from newest work/plate-scale*/
+    for key in ("base_dense_face", "base_dense_side"):
+        fname = names[key]
+        src = _find_plate_scale_png(run_dir, fname)
+        if src is not None:
+            shutil.copy2(src, renders_dir / fname)
+        else:
+            _reuse_or_render_png(renders_dir / fname, key.replace("_", " "), run_dir)
+    # 2. Real SfM camera ring from images.bin
+    if not _render_camera_ring(run_dir, renders_dir / names["camera_ring"]):
+        _reuse_or_render_png(renders_dir / names["camera_ring"], "camera ring", run_dir)
+    # 3. Real photo overview contact sheet
+    if not _render_photo_contact_sheet(run_dir, renders_dir / names["scene_photo_overview"], overlay_masks=False):
+        _reuse_or_render_png(renders_dir / names["scene_photo_overview"], "scene photo overview", run_dir)
+    # 4. Real SAM 3 mask overlay sample
+    if not _render_photo_contact_sheet(run_dir, renders_dir / names["sam3_overlays"], overlay_masks=True):
+        _reuse_or_render_png(renders_dir / names["sam3_overlays"], "sam3 overlays", run_dir)
     return SceneRenders(
         camera_ring=f"out/renders/{names['camera_ring']}",
         sam3_overlays=f"out/renders/{names['sam3_overlays']}",
@@ -726,23 +997,41 @@ def render_sherd_plots(
     dark_luma_faces: int,
 ) -> SherdRenders:
     overview = renders_dir / f"overview_{sherd_id}.png"
-    _reuse_or_render_png(overview, f"{sherd_id} overview", run_dir, before_stats)
+    _reuse_or_render_png(overview, f"{sherd_id} overview", run_dir, before_stats, overwrite=True)
     renders = SherdRenders(overview=f"out/renders/{overview.name}")
     for i, defect in enumerate(defects):
         if defect.get("failed"):
             continue
         outcome = str(defect.get("outcome", "")).lower()
         if defect.get("method") or outcome in ("repaired", "repaired-no-op", "trimmed"):
-            fname = f"kept_closeup_{sherd_id}_{defect.get('id', i)}.png"
-            _reuse_or_render_png(renders_dir / fname, f"{sherd_id} kept defect {defect.get('id', i)}", run_dir, before_stats)
+            did = defect.get("defect_id", defect.get("id", i))
+            fname = f"kept_closeup_{sherd_id}_{did}.png"
+            ddata = dict(before_stats)
+            center = _defect_center_mm(defect)
+            if center is not None:
+                ddata["center_mm"] = center
+                ddata["span_mm"] = defect.get("span_mm") or 0.0
+            _reuse_or_render_png(
+                renders_dir / fname, f"{sherd_id} kept defect {did}", run_dir, ddata, overwrite=True,
+            )
             renders.kept_closeups.append(f"out/renders/{fname}")
-    for i, _seed in enumerate(skipped_magenta[:24]):
+    for i, seed in enumerate(skipped_magenta[:24]):
         fname = f"skipped_closeup_{sherd_id}_{i}.png"
-        _reuse_or_render_png(renders_dir / fname, f"{sherd_id} skipped magenta {i}", run_dir, before_stats)
+        sdata = dict(before_stats)
+        if isinstance(seed, dict):
+            center = _defect_center_mm(seed)
+            if center is not None:
+                sdata["center_mm"] = center
+                sdata["span_mm"] = seed.get("span_mm") or 0.0
+        _reuse_or_render_png(
+            renders_dir / fname, f"{sherd_id} skipped magenta {i}", run_dir, sdata, overwrite=True,
+        )
         renders.skipped_closeups.append(f"out/renders/{fname}")
     if int(dark_luma_faces or 0) > 0:
         fname = f"dark_luma_closeup_{sherd_id}.png"
-        _reuse_or_render_png(renders_dir / fname, f"{sherd_id} dark luma faces={dark_luma_faces}", run_dir, before_stats)
+        _reuse_or_render_png(
+            renders_dir / fname, f"{sherd_id} dark luma faces={dark_luma_faces}", run_dir, before_stats, overwrite=True,
+        )
         renders.dark_luma_closeups.append(f"out/renders/{fname}")
     return renders
 
@@ -1389,6 +1678,7 @@ def run_postprocess(
             _relpath(summary_path, run_root),
         ]
         summary_doc["stages"]["post"] = StageState(
+            job_id=os.environ.get("SLURM_JOB_ID") or ((existing.get("stages") or {}).get("post") or {}).get("job_id"),
             state="COMPLETED",
             exit_code=0,
             finished_utc=now,
