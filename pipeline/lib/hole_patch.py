@@ -1100,6 +1100,7 @@ DEFAULTS = {
     "rim_trim_mm": 0.0,
     "edge_entry_tol_mm": 1.0,
     "edge_max_surface_rms_mm": 0.60,
+    "fallback_fill_open_holes": False,
     "min_observed_views": 3,
     "visibility_max_incidence_deg": 70.0,
     "visibility_out_of_mask_frac": 0.5,
@@ -1285,6 +1286,73 @@ def _patch_envelope(Vw, loop, span):
     rim_radius = float(np.max(np.linalg.norm(rim_pts - rim_center, axis=1)))
     env_limit = rim_radius + max(3.0, 0.35 * span)
     return rim_center, env_limit
+
+
+FALLBACK_ELIGIBLE_REASONS = frozenset({
+    "surfaces-unclear",
+    "edge-entry-unclear",
+    "edge-surface-too-noisy",
+    "edge-not-found",
+    "edge-does-not-continue",
+    "edge-split-unclear",
+    "non-manifold-patch-edge",
+    "patch-out-of-bounds",
+})
+
+
+def _check_manifold_and_unique(F):
+    """Return True iff F has no non-manifold edges, no duplicate directed edges, and no duplicate triangles."""
+    F = np.asarray(F, dtype=np.int64).reshape((-1, 3))
+    edge_counts = defaultdict(int)
+    directed_counts = defaultdict(int)
+    tri_keys = set()
+    for tri in F:
+        a, b, c = int(tri[0]), int(tri[1]), int(tri[2])
+        tk = (a, b, c)
+        stk = tuple(sorted(tk))
+        if stk in tri_keys:
+            return False
+        tri_keys.add(stk)
+        for u, v in ((a, b), (b, c), (c, a)):
+            key = (u, v) if u < v else (v, u)
+            edge_counts[key] += 1
+            if edge_counts[key] > 2:
+                return False
+            directed_counts[(u, v)] += 1
+            if directed_counts[(u, v)] > 1:
+                return False
+    return True
+
+
+def _attempt_open_hole_fallback(Vd_base, Fd_base, face_origin_base, inferred_base, loop, span, n_orig):
+    """Try CGAL Liepa fill at continuity=1 then continuity=0 for a refused open hole.
+
+    Returns (V2, F2, face_origin_out, inferred_out, new_v, new_f, used_continuity)
+    on success, or None if both attempts fail envelope/manifold/duplicate checks.
+    """
+    for cont in (1, 0):
+        try:
+            V2, F2, new_v, new_f = cg.fill_hole(
+                Vd_base.copy(), Fd_base.copy(), loop, continuity=cont
+            )
+            new_v_list = [int(x) for x in new_v]
+            new_f_list = [int(x) for x in new_f]
+            _check_patch_envelope(V2, loop, new_v_list, span)
+            if not _check_manifold_and_unique(F2):
+                continue
+            fo_out = face_origin_base.copy()
+            if len(F2) > len(fo_out):
+                fo_out = np.concatenate([fo_out, np.ones(len(F2) - len(fo_out), dtype=np.uint8)])
+            elif len(F2) < len(fo_out):
+                fo_out = fo_out[: len(F2)]
+            inf_out = set(int(x) for x in inferred_base if int(x) < len(V2))
+            for vid in new_v_list:
+                if vid >= n_orig and vid < len(V2):
+                    inf_out.add(vid)
+            return V2, F2, fo_out, inf_out, new_v_list, new_f_list, cont
+        except Exception:
+            continue
+    return None
 
 
 def _check_patch_envelope(Vw, loop, new_vertex_ids, span):
@@ -1902,6 +1970,9 @@ def repair_mesh(
             defect_id += 1
             continue
 
+        ring_all = []
+        surfaces = None
+        surface_kind = None
         try:
             # ---- Step 4: surfaces around the hole ----
             rim_set, ring1, ring2 = _rings_around_loop(Vd, Fd, loop, max_real_index=n_orig)
@@ -1909,8 +1980,7 @@ def repair_mesh(
             # Only real vertices (original scanned vertices) participate in normals.
             ring_all = [v for v in ring_all if v < n_orig]
             if len(rim_set) < 3:
-                _finish_failed("surfaces-unclear")
-                continue
+                raise RuntimeError("surfaces-unclear")
             normals_cur = dd.compute_vertex_normals(Vd, Fd)
             surfaces, labels_full = group_surfaces(
                 Vd, normals_cur, ring_all,
@@ -1925,8 +1995,7 @@ def repair_mesh(
             elif n_surfaces == 3:
                 surface_kind = "through-wall"
             else:
-                _finish_failed("surfaces-unclear", surfaces=surfaces)
-                continue
+                raise RuntimeError("surfaces-unclear")
 
             defect_new_vertices = set()
             defect_new_faces = set()
@@ -2723,8 +2792,64 @@ def repair_mesh(
             reason = str(exc) or type(exc).__name__
             if reason.startswith("failed: "):
                 reason = reason[len("failed: "):]
-            # Known failure reasons; anything else becomes a failed defect too.
-            _finish_failed(reason)
+            has_carved = bool(_loop_removed_faces(loop_before_trim)) or bool(comp_ids)
+            fb_res = None
+            if (
+                bool(cfg.get("fallback_fill_open_holes", False))
+                and kind == "hole"
+                and not has_carved
+                and reason in FALLBACK_ELIGIBLE_REASONS
+            ):
+                fb_res = _attempt_open_hole_fallback(
+                    Vw, Fd_pre_fill, face_origin_pre_fill, inferred_set,
+                    loop, span, n_orig,
+                )
+            if fb_res is not None:
+                V2, F2, fo_fb, inf_fb, new_v_fb, new_f_fb, used_cont = fb_res
+                area_added = 0.0
+                if new_f_fb:
+                    fids = np.asarray(sorted(new_f_fb), dtype=np.int64)
+                    valid = fids[fids < len(F2)]
+                    if len(valid):
+                        area_added = float(dd.face_areas(V2, F2[valid]).sum())
+                Vw = V2
+                Fw = F2
+                face_origin = fo_fb
+                inferred_set = inf_fb
+                rec = _base_defect_record(
+                    defect_id, kind, center, loop, Vw, rim_count, "repaired-fallback",
+                    failed=False, reason=reason, perimeter=perimeter, span=span,
+                    surfaces=surfaces, surface_kind=surface_kind,
+                    method="cgal-liepa-fallback-c%d" % int(used_cont),
+                )
+                rec.update({
+                    "fallback": True,
+                    "fallback_reason": reason,
+                    "area_added_mm2": float(area_added),
+                    "inferred_edge_length_mm": 0.0,
+                    "bulge_before_mm": 0.0,
+                    "bulge_after_mm": 0.0,
+                    "dip_mm": 0.0,
+                    "large": bool(span > float(cfg["large_span_mm"]) or agg.get("large", False)),
+                })
+                rec.update({k: v for k, v in agg.items() if k != "large"})
+                if trim_stats["faces"]:
+                    rec["rim_trim"] = trim_stats
+                    rec["rim_trim_faces"] = int(trim_stats["faces"])
+                    rec["rim_trim_vertices"] = int(trim_stats["vertices"])
+                    rec["rim_trim_area_mm2"] = float(trim_stats["area_mm2"])
+                rec["_components"] = comp_ids
+                rec["_new_vertices"] = sorted(int(v) for v in new_v_fb)
+                rec["_surrounding_vertices"] = sorted(int(v) for v in ring_all)
+                defects.append(rec)
+                defect_samples.append({
+                    "new": sorted(int(v) for v in new_v_fb),
+                    "surrounding": sorted(int(v) for v in ring_all),
+                })
+                defect_id += 1
+            else:
+                # Known failure reasons; anything else becomes a failed defect too.
+                _finish_failed(reason, surfaces=surfaces, surface_kind=surface_kind)
 
     # If rim trimming removed faces and no loop existed? Track trims done only via loop.
     # Also if no loops but removed faces (e.g., stub covering entire? unlikely), record.

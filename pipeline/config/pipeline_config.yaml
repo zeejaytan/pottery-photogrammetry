@@ -240,6 +240,11 @@ patch_clamp_holes:
   rim_trim_mm: 0.0                # width trimmed round each rim before filling
   edge_entry_tol_mm: 1.0          # max gap between quadric intersection and scanned edge at entry
   edge_max_surface_rms_mm: 0.60   # reject rough non-clamp corners when continuing edges
+  # Watertight fallback for pre-existing open clamp holes when strict
+  # multi-surface edge continuation cannot be proven (conservator decision
+  # 2026-12-28: a non-watertight sherd is unusable; prefer C1->C0 Liepa fill
+  # tagged origin=1, inferred_edge=1, outcome=repaired-fallback).
+  fallback_fill_open_holes: true
   min_observed_views: 3           # min unoccluded in-mask views within visibility_max_incidence_deg
   visibility_max_incidence_deg: 70.0
   visibility_out_of_mask_frac: 0.5

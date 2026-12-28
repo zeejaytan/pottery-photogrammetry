@@ -106,6 +106,10 @@ def parse_args(argv=None):
                     help="Texture atlas image for --textured-obj (auto-discovered if omitted).")
     ap.add_argument("--textured-mm-per-unit", type=float, default=1.0,
                     help="Millimetres per textured-OBJ coordinate unit (default 1.0).")
+    ap.add_argument("--fallback-fill-open-holes",
+                    action=argparse.BooleanOptionalAction,
+                    default=None,
+                    help="Fill pre-existing open clamp holes with C1->C0 Liepa fallback when strict edge continuation fails.")
     for key, typ in LIMIT_TYPES.items():
         if key == "seed_mode":
             continue
@@ -163,6 +167,8 @@ def main(argv=None):
             val = getattr(args, "limit_" + key, None)
         if val is not None:
             cfg[key] = val
+    if args.fallback_fill_open_holes is not None:
+        cfg["fallback_fill_open_holes"] = bool(args.fallback_fill_open_holes)
     # Fill defaults for any missing keys.
     for key, val in hp.DEFAULTS.items():
         if key not in cfg or cfg[key] is None:

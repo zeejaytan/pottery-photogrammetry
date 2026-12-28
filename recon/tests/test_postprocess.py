@@ -565,6 +565,42 @@ class PostprocessTests(unittest.TestCase):
             self.assertEqual(sh.kept_closeups, ["out/renders/kept_closeup_sherd_01_2.png"])
             self.assertTrue((run / sh.kept_closeups[0]).is_file())
 
+    def test_watertight_fallback_sherd_gets_warn_badge(self):
+        with tempfile.TemporaryDirectory() as td:
+            run = Path(td) / "run"
+            make_scale(run)
+            make_dense(run)
+            make_textured_box(run)
+
+            def describe(stem, i):
+                if i == 1:
+                    return {
+                        "failed_defects": 0,
+                        "defects": [{
+                            "id": 1,
+                            "kind": "hole",
+                            "outcome": "repaired-fallback",
+                            "failed": False,
+                            "fallback": True,
+                            "fallback_reason": "edge-does-not-continue",
+                            "method": "cgal-liepa-fallback-c1",
+                        }],
+                    }
+                return None
+
+            make_split_and_patch(run, 2, describe=describe)
+            with mock.patch.object(postprocess.subprocess, "run", return_value=SimpleNamespace(returncode=0, stdout="", stderr="")):
+                rc = postprocess.main(["--run-dir", str(run), "--from", "patch", "--capture", "17062026/D04"])
+            self.assertEqual(rc, 0)
+            manifest = QAManifest.model_validate(json.loads((run / "out" / "qa_manifest.json").read_text(encoding="utf-8")))
+            s1 = next(s for s in manifest.sherds if s.sherd_id == "sherd_01")
+            s2 = next(s for s in manifest.sherds if s.sherd_id == "sherd_02")
+            self.assertEqual(s1.badge, "WARN")
+            self.assertEqual(s1.n_failed, 0)
+            self.assertTrue(any("fallback_fill=1 (edge-does-not-continue)" in r for r in s1.badge_reasons))
+            self.assertEqual(s2.badge, "PASS")
+            self.assertEqual(manifest.overall_badge, "WARN")
+
 
 if __name__ == "__main__":
     unittest.main()

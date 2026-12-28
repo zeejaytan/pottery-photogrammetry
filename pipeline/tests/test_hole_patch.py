@@ -2316,6 +2316,119 @@ class HolePatchTests(unittest.TestCase):
         self.assertTrue(all(cnt == 2 for cnt in edge_cnt.values()))
         self.assertEqual(res["record"]["removed_faces_total"], 0)
 
+    def test_open_hole_edge_failure_uses_watertight_fallback_when_enabled(self):
+        from unittest import mock
+
+        V, F = box_surface(60, 40, 8, 1.0)
+        F = cut_faces_near(V, F, (0, -20, 4), 6.0)
+        orig = hp._quadric_intersection_nearest
+
+        def far_along_edge(anchor, sa, sb):
+            q = orig(anchor, sa, sb)
+            if q is None:
+                return None
+            return np.asarray(q, dtype=np.float64) + np.array([20.0, 0.0, 0.0])
+
+        with mock.patch.object(hp, "_quadric_intersection_nearest", side_effect=far_along_edge):
+            res = hp.repair_mesh(V, F, mm_per_unit=1.0, cfg={"fallback_fill_open_holes": True})
+
+        self.assertFalse(res["failed"])
+        self.assertEqual(len(res["record"]["defects"]), 1)
+        d = res["record"]["defects"][0]
+        self.assertFalse(d["failed"])
+        self.assertEqual(d["outcome"], "repaired-fallback")
+        self.assertTrue(d["fallback"])
+        self.assertEqual(d["fallback_reason"], "edge-does-not-continue")
+        self.assertTrue(str(d["method"]).startswith("cgal-liepa-fallback-c"))
+        Fout = res["F"]
+        self.assertEqual(hp.find_boundary_loops(Fout), [])
+        unique_tris = {tuple(sorted((int(t[0]), int(t[1]), int(t[2])))) for t in Fout}
+        self.assertEqual(len(unique_tris), len(Fout))
+        edge_cnt = {}
+        for tri in Fout:
+            a, b, c = int(tri[0]), int(tri[1]), int(tri[2])
+            for u, v in ((a, b), (b, c), (c, a)):
+                k = (u, v) if u < v else (v, u)
+                edge_cnt[k] = edge_cnt.get(k, 0) + 1
+        self.assertTrue(all(cnt == 2 for cnt in edge_cnt.values()))
+        new_mask = res["vertex_attrs"]["origin"] == 1
+        if np.any(new_mask):
+            self.assertTrue(np.all(res["vertex_attrs"]["inferred_edge"][new_mask] == 1))
+
+    def test_carved_closed_patch_still_rolls_back_even_with_fallback_enabled(self):
+        from unittest import mock
+
+        V, F = box_surface(60.0, 40.0, 8.0, 1.0)
+        cent = V[F].mean(axis=1)
+        m1 = np.linalg.norm(cent - np.array([-2.0, -20.0, 4.0]), axis=1) <= 5.5
+        fids1 = sorted(int(i) for i in np.nonzero(m1)[0])
+        verts = set(int(v) for v in F[np.asarray(fids1, dtype=np.int64)].ravel())
+        fake_closed = {
+            "face_mask": m1,
+            "patches": [{
+                "face_indices": fids1,
+                "n_faces_removed": len(fids1),
+                "vertices": verts,
+                "n_vertices_removed": len(verts),
+                "removed_area_mm2": float(dd.face_areas(V, F[np.asarray(fids1, dtype=np.int64)]).sum()),
+            }],
+            "skipped": [],
+        }
+        orig_q = hp._quadric_intersection_nearest
+
+        def far_along_edge(anchor, sa, sb):
+            q = orig_q(anchor, sa, sb)
+            if q is None:
+                return None
+            return np.asarray(q, dtype=np.float64) + np.array([20.0, 0.0, 0.0])
+
+        with mock.patch.object(dd, "detect_magenta_seeded_patches", return_value=fake_closed), \
+             mock.patch.object(hp, "_quadric_intersection_nearest", side_effect=far_along_edge):
+            res = hp.repair_mesh(
+                V, F, mm_per_unit=1.0,
+                cfg={"fallback_fill_open_holes": True},
+                magenta_face_mask=m1,
+            )
+
+        self.assertTrue(res["failed"])
+        d = res["record"]["defects"][0]
+        self.assertTrue(d["failed"])
+        self.assertTrue(d["rolled_back"])
+        self.assertEqual(d["reason"], "edge-does-not-continue")
+
+    def test_open_hole_fallback_drops_to_c0_when_c1_blows_envelope(self):
+        from unittest import mock
+
+        V, F = box_surface(60, 40, 8, 1.0)
+        F = cut_faces_near(V, F, (0, -20, 4), 6.0)
+        orig_q = hp._quadric_intersection_nearest
+        orig_fill = cg.fill_hole
+
+        def far_along_edge(anchor, sa, sb):
+            q = orig_q(anchor, sa, sb)
+            if q is None:
+                return None
+            return np.asarray(q, dtype=np.float64) + np.array([20.0, 0.0, 0.0])
+
+        def bad_c1_good_c0(Vd, Fd, loop, continuity=1):
+            V2, F2, new_v, new_f = orig_fill(Vd, Fd, loop, continuity=continuity)
+            if int(continuity) == 1:
+                rim_center = V2[np.asarray(loop, dtype=np.int64)].mean(axis=0)
+                idx = len(V2)
+                V2 = np.vstack([V2, (rim_center + np.array([100.0, 0.0, 0.0])).reshape(1, 3)])
+                new_v = list(int(x) for x in new_v) + [idx]
+            return V2, F2, new_v, new_f
+
+        with mock.patch.object(hp, "_quadric_intersection_nearest", side_effect=far_along_edge), \
+             mock.patch.object(cg, "fill_hole", side_effect=bad_c1_good_c0):
+            res = hp.repair_mesh(V, F, mm_per_unit=1.0, cfg={"fallback_fill_open_holes": True})
+
+        self.assertFalse(res["failed"])
+        d = res["record"]["defects"][0]
+        self.assertEqual(d["outcome"], "repaired-fallback")
+        self.assertEqual(d["method"], "cgal-liepa-fallback-c0")
+        self.assertEqual(hp.find_boundary_loops(res["F"]), [])
+
 
 if __name__ == "__main__":
     unittest.main()

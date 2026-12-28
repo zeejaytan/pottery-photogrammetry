@@ -1088,7 +1088,9 @@ def _patch_json_data(doc: dict[str, Any] | None, patch_rc: int) -> dict[str, Any
     defects = doc.get("defects") if isinstance(doc.get("defects"), list) else []
     failed_defects = [d for d in defects if isinstance(d, dict) and (d.get("failed") or d.get("rolled_back") or str(d.get("outcome", "")).startswith("failed"))]
     rolled = [d for d in defects if isinstance(d, dict) and d.get("rolled_back")]
-    repaired = [d for d in defects if isinstance(d, dict) and (str(d.get("outcome", "")) == "repaired" or (d.get("method") and not d.get("failed")))]
+    repaired = [d for d in defects if isinstance(d, dict) and (str(d.get("outcome", "")) in ("repaired", "repaired-fallback") or (d.get("method") and not d.get("failed")))]
+    fallback_defects = [d for d in defects if isinstance(d, dict) and (d.get("fallback") or str(d.get("outcome", "")) == "repaired-fallback")]
+    fallback_reasons = sorted({str(d.get("fallback_reason") or d.get("reason") or "unknown") for d in fallback_defects})
     n_failed = doc.get("failed_defects") if isinstance(doc.get("failed_defects"), int) else doc.get("n_failed")
     if not isinstance(n_failed, int):
         n_failed = len([d for d in defects if isinstance(d, dict) and d.get("failed")])
@@ -1106,6 +1108,8 @@ def _patch_json_data(doc: dict[str, Any] | None, patch_rc: int) -> dict[str, Any
         "n_failed": int(n_failed),
         "n_rolled_back": int(n_rolled),
         "n_repaired": int(n_rep),
+        "n_fallback": len(fallback_defects),
+        "fallback_reasons": fallback_reasons,
         "n_kept_defects": int(n_kept),
         "skipped_magenta": skipped,
         "seed_mode": str(doc.get("seed_mode", "texture_magenta") or "texture_magenta"),
@@ -1530,13 +1534,17 @@ def run_postprocess(
                     reasons.append(f"n_rolled_back={int(pdata['n_rolled_back'])}")
                 if int(pdata["n_failed"]) > 0:
                     reasons.append(f"n_failed={int(pdata['n_failed'])}")
+                if int(pdata.get("n_fallback", 0)) > 0:
+                    fb_r = ",".join(pdata.get("fallback_reasons") or ["unknown"])
+                    reasons.append(f"fallback_fill={int(pdata['n_fallback'])} ({fb_r})")
                 if int(pdata["n_rolled_back"]) > 0 or int(pdata["n_failed"]) > 0 or not watertight_after or int(after_stats.get("non_manifold_edges", 0)) > 0:
                     badge = "NEEDS_EYE"
-                elif int(after_stats.get("duplicate_faces", 0)) > 0:
+                elif int(after_stats.get("duplicate_faces", 0)) > 0 or int(pdata.get("n_fallback", 0)) > 0:
                     badge = "WARN"
-            # Per-sherd renders.
+            # Per-sherd renders: show patched mesh when available so repaired holes show 0 open edges.
+            render_stats = after_stats if patched_ply.is_file() else before_stats
             renders = render_sherd_plots(
-                run_root, renders_dir, sherd_id, before_stats,
+                run_root, renders_dir, sherd_id, render_stats,
                 pdata["defects"], pdata["skipped_magenta"],
                 texture_stats.get(stem, {}).get("dark_luma_faces", 0),
             )
