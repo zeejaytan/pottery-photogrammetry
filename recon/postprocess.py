@@ -55,12 +55,15 @@ LOCKED_TEXTURE_FLAGS = [
     "--max-threads", "8",
 ]
 
-# Clean seam-leveled TextureMesh flags for deliverable per-sherd texturing.
+# Clean per-sherd TextureMesh flags. OpenMVS 2.4.0 --global-seam-leveling 1 /
+# --local-seam-leveling 1 explodes to black/white/neon confetti on masked turntable
+# scenes with --empty-color 16711935; keeping both at 0 matches the crisp photographic
+# 8192x8192 clay atlas while preserving magenta sentinel masking for per-chart inpainting.
 CLEAN_TEXTURE_FLAGS = [
     "--empty-color", "16711935",
     "--ignore-mask-label", "0",
-    "--global-seam-leveling", "1",
-    "--local-seam-leveling", "1",
+    "--global-seam-leveling", "0",
+    "--local-seam-leveling", "0",
     "--decimate", "1",
     "--close-holes", "0",
     "--max-texture-size", "8192",
@@ -793,7 +796,9 @@ def _inpaint_atlas_per_component(
     before_px = int(_magenta_mask_rgb(img).sum())
     k5 = np.ones((5, 5), dtype=np.uint8)
     k3 = np.ones((3, 3), dtype=np.uint8)
+    k7 = np.ones((7, 7), dtype=np.uint8)
     default_clay = np.array([150, 125, 105], dtype=np.uint8)
+    union_mask = np.zeros((H, W), dtype=np.uint8)
 
     for stem, uvs in comp_faces_uv.items():
         if uvs is None or len(uvs) == 0:
@@ -805,6 +810,7 @@ def _inpaint_atlas_per_component(
         comp_mask = np.zeros((H, W), dtype=np.uint8)
         for i in range(0, len(polys), 50000):
             cv2.fillPoly(comp_mask, list(polys[i : i + 50000]), 1)
+        union_mask |= comp_mask
         in_comp = comp_mask > 0
         if not np.any(in_comp):
             continue
@@ -871,40 +877,54 @@ def _inpaint_atlas_per_component(
                             fill_rgb = np.median(seen_cols[nn], axis=0).astype(np.uint8)
                 img[y0:y1, x0:x1][blob] = fill_rgb
 
-    # Final gutter cleanup so bilinear filtering never samples stray chart-edge magenta.
+    # Fast streak-free border padding (3 px around UV charts) + flat neutral background.
+    union_bool = union_mask > 0
+    neutral_bg = np.array([128, 128, 128], dtype=np.uint8)
+    if np.any(union_bool):
+        ys_u, xs_u = np.nonzero(union_bool)
+        y0 = max(0, int(ys_u.min()) - 4)
+        y1 = min(H, int(ys_u.max()) + 5)
+        x0 = max(0, int(xs_u.min()) - 4)
+        x1 = min(W, int(xs_u.max()) + 5)
+        um_crop = union_mask[y0:y1, x0:x1]
+        ub_crop = um_crop > 0
+        img_crop = img[y0:y1, x0:x1]
+        border_ring = (cv2.dilate(um_crop, k7) > 0) & (~ub_crop)
+        border_mag = border_ring & _magenta_mask_rgb(img_crop)
+        if np.any(border_mag):
+            valid_union = ub_crop & (~_magenta_mask_rgb(img_crop))
+            if np.any(valid_union):
+                from scipy.ndimage import distance_transform_edt  # noqa: PLC0415
+
+                nn_y, nn_x = distance_transform_edt(
+                    ~valid_union, return_distances=False, return_indices=True,
+                )
+                img_crop[border_mag] = img_crop[nn_y[border_mag], nn_x[border_mag]]
+            else:
+                img_crop[border_mag] = neutral_bg
+        in_u_rgb = img[union_bool]
+        near_black_pct = float(100.0 * (in_u_rgb.max(axis=1) <= 15).mean())
+        near_white_pct = float(100.0 * (in_u_rgb.min(axis=1) >= 240).mean())
+    else:
+        near_black_pct = 0.0
+        near_white_pct = 0.0
+
+    # Replace all remaining magenta pixels (empty unused gutter / stray edges) with flat neutral grey.
     rem = _magenta_mask_rgb(img)
     if np.any(rem):
-        non_mag = (~rem) & (img.max(axis=2) > 15)
-        global_med = np.median(img[non_mag], axis=0).astype(np.uint8) if np.any(non_mag) else default_clay
-        num_labels, labels, stats, _ = cv2.connectedComponentsWithStats(rem.astype(np.uint8), connectivity=8)
-        for lbl in range(1, num_labels):
-            x, y, bw, bh, _ = stats[lbl]
-            x0 = max(0, int(x) - 8)
-            y0 = max(0, int(y) - 8)
-            x1 = min(W, int(x + bw) + 8)
-            y1 = min(H, int(y + bh) + 8)
-            blob = (labels[y0:y1, x0:x1] == lbl)
-            crop = img[y0:y1, x0:x1]
-            valid_here = (~_magenta_mask_rgb(crop)) & (crop.max(axis=2) > 15)
-            if np.any(valid_here):
-                crop_safe = crop.copy()
-                fill_local = np.median(crop[valid_here], axis=0).astype(np.uint8)
-                crop_safe[crop_safe.max(axis=2) <= 15] = fill_local
-                inpainted = cv2.inpaint(crop_safe, blob.astype(np.uint8) * 255, 3, cv2.INPAINT_TELEA)
-                crop[blob] = inpainted[blob]
-            else:
-                crop[blob] = global_med
-        # Hard guarantee: replace any pixel still triggering sentinel threshold.
-        still = _magenta_mask_rgb(img)
-        if np.any(still):
-            img[still] = global_med
+        img[rem] = neutral_bg
 
     after_px = int(_magenta_mask_rgb(img).sum())
     dst_atlas_path.parent.mkdir(parents=True, exist_ok=True)
     tmp = dst_atlas_path.with_name(dst_atlas_path.name + ".tmp")
     Image.fromarray(img, mode="RGB").save(tmp, format="JPEG", quality=95, subsampling=0)
     os.replace(tmp, dst_atlas_path)
-    return {"magenta_before_px": before_px, "magenta_after_px": after_px}
+    return {
+        "magenta_before_px": before_px,
+        "magenta_after_px": after_px,
+        "near_black_pct": near_black_pct,
+        "near_white_pct": near_white_pct,
+    }
 
 
 def _split_and_export_textured_sherds(
@@ -991,6 +1011,8 @@ def _split_and_export_textured_sherds(
     # Group faces by atlas and component for safe chart-isolated magenta inpainting.
     mag_before_total = 0
     mag_after_total = 0
+    max_near_black_pct = 0.0
+    max_near_white_pct = 0.0
     for resolved_src, out_name in atlas_src_to_name.items():
         mats_here = set(atlas_src_mats[resolved_src])
         mat_mask = np.array([m in mats_here for m in fm_arr], dtype=bool)
@@ -1010,6 +1032,8 @@ def _split_and_export_textured_sherds(
         astats = _inpaint_atlas_per_component(resolved_src, out_dir / out_name, comp_uvs, comp_3d)
         mag_before_total += astats["magenta_before_px"]
         mag_after_total += astats["magenta_after_px"]
+        max_near_black_pct = max(max_near_black_pct, float(astats.get("near_black_pct", 0.0)))
+        max_near_white_pct = max(max_near_white_pct, float(astats.get("near_white_pct", 0.0)))
 
     # Export per-component mm-scaled OBJ, MTL and scale sidecar.
     exported: dict[str, dict[str, Path]] = {}
@@ -1086,6 +1110,8 @@ def _split_and_export_textured_sherds(
         "mapping_mode": mapping_mode,
         "magenta_before_px": mag_before_total,
         "magenta_after_px": mag_after_total,
+        "near_black_pct": round(max_near_black_pct, 3),
+        "near_white_pct": round(max_near_white_pct, 3),
     }
     return exported, stats
 
@@ -1171,7 +1197,7 @@ def _render_textured_sherds_overview(
             ax.set_xticks([])
             ax.set_yticks([])
             ax.set_title(f"{s.sherd_id} (mag {mag_pct:.2f}%)", fontsize=9)
-        fig.suptitle("Clean seam-leveled textured sherds (magenta inpainted)", fontsize=11)
+        fig.suptitle("Clean textured sherds (patched geometry, unseen spots inpainted)", fontsize=11)
         fig.tight_layout()
         target.parent.mkdir(parents=True, exist_ok=True)
         fig.savefig(target, bbox_inches="tight")
@@ -2119,7 +2145,8 @@ def run_postprocess(
                 gate_messages.append(
                     f"retexture: {tex_stats['n_sherds_textured']} component(s), "
                     f"{tex_stats['n_atlases']} atlas(es), map={tex_stats['mapping_mode']}, "
-                    f"magenta px {tex_stats['magenta_before_px']}->{tex_stats['magenta_after_px']}"
+                    f"magenta px {tex_stats['magenta_before_px']}->{tex_stats['magenta_after_px']}, "
+                    f"black={tex_stats['near_black_pct']:.2f}%, white={tex_stats['near_white_pct']:.2f}%"
                 )
 
         # ---------------- QA / manifests ----------------

@@ -701,9 +701,9 @@ class PostprocessTests(unittest.TestCase):
             tex_cmd = calls[0]
             self.assertEqual(tex_cmd[tex_cmd.index("-w") + 1], str(tex_work))
             self.assertIn("--global-seam-leveling", tex_cmd)
-            self.assertEqual(tex_cmd[tex_cmd.index("--global-seam-leveling") + 1], "1")
+            self.assertEqual(tex_cmd[tex_cmd.index("--global-seam-leveling") + 1], "0")
             self.assertIn("--local-seam-leveling", tex_cmd)
-            self.assertEqual(tex_cmd[tex_cmd.index("--local-seam-leveling") + 1], "1")
+            self.assertEqual(tex_cmd[tex_cmd.index("--local-seam-leveling") + 1], "0")
             self.assertIn("--ignore-mask-label", tex_cmd)
             self.assertEqual(tex_cmd[tex_cmd.index("--ignore-mask-label") + 1], "0")
 
@@ -737,6 +737,11 @@ class PostprocessTests(unittest.TestCase):
             self.assertEqual(s1.textured_atlas, "work/textured_sherds/atlas_00.jpg")
             self.assertEqual(manifest.scene_renders.textured_overview, "out/renders/textured_sherds_overview.png")
             self.assertTrue((run / "out" / "renders" / "textured_sherds_overview.png").is_file())
+            summary = json.loads((run / "out" / "run_summary.json").read_text(encoding="utf-8"))
+            retex_msgs = [m for m in summary["stages"]["post"]["gate_messages"] if m.startswith("retexture:")]
+            self.assertEqual(len(retex_msgs), 1)
+            self.assertIn("black=", retex_msgs[0])
+            self.assertIn("white=", retex_msgs[0])
 
     def test_explicit_retexture_hard_stops_without_dense_images(self):
         with tempfile.TemporaryDirectory() as td:
