@@ -63,8 +63,10 @@ NAMING = {
 # and measured as nothing at all.
 MASKED_KEYPOINT_FRACTION_MAX = 0.01
 # A mask keeping less than this much of the frame is not isolating an object, it is
-# deleting one. The first hand-built attempt here kept 10% and cut 90% of the features.
-KEPT_AREA_MIN = 0.02
+# deleting one. Lowered from 0.02 to match recon/gates.py RAW_SURFACE_MIN_COVERAGE
+# (0.50%) for tight edge-on masks_measure frames (e.g. D05 DSC_7424 1.29%, D01 DSC_6786
+# 1.96%, both with SAM 3 best scores >0.79).
+KEPT_AREA_MIN = 0.005
 
 
 def png_size(path):
