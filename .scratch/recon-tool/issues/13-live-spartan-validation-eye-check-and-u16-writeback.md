@@ -8,7 +8,7 @@
 
 **Status:** resolved
 
-**Worker:** unassigned
+**Worker:** lead
 
 **Budget:** 5
 
