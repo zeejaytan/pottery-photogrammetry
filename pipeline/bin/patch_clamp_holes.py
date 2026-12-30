@@ -76,6 +76,21 @@ LIMIT_TYPES = {
     "magenta_skirt_max_dist_mm": float,
     "magenta_skirt_min_height_mm": float,
     "magenta_skirt_max_fold_deg": float,
+    "thin_fin_min_edge_mm": float,
+    "thin_fin_edge_mult": float,
+    "thin_fin_grow_edge_mm": float,
+    "thin_fin_grow_edge_mult": float,
+    "thin_fin_fold_deg": float,
+    "thin_fin_min_faces": int,
+    "thin_fin_min_area_mm2": float,
+    "thin_fin_max_min_ndot": float,
+    "thin_fin_max_thickness_mm": float,
+    "thin_fin_min_aspect": float,
+    "thin_fin_skirt_fold_deg": float,
+    "thin_fin_skirt_edge_mm": float,
+    "thin_fin_skirt_max_dist_mm": float,
+    "thin_fin_collar_rings": int,
+    "thin_fin_max_perimeter_mm": float,
 }
 
 
@@ -110,6 +125,10 @@ def parse_args(argv=None):
                     action=argparse.BooleanOptionalAction,
                     default=None,
                     help="Fill pre-existing open clamp holes with C1->C0 Liepa fallback when strict edge continuation fails.")
+    ap.add_argument("--trim-thin-fins",
+                    action=argparse.BooleanOptionalAction,
+                    default=None,
+                    help="Detect and trim folded double-sided coarse OpenMVS bridging fins before closing.")
     for key, typ in LIMIT_TYPES.items():
         if key == "seed_mode":
             continue
@@ -169,6 +188,8 @@ def main(argv=None):
             cfg[key] = val
     if args.fallback_fill_open_holes is not None:
         cfg["fallback_fill_open_holes"] = bool(args.fallback_fill_open_holes)
+    if args.trim_thin_fins is not None:
+        cfg["trim_thin_fins"] = bool(args.trim_thin_fins)
     # Fill defaults for any missing keys.
     for key, val in hp.DEFAULTS.items():
         if key not in cfg or cfg[key] is None:

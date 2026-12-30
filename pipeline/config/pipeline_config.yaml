@@ -245,6 +245,11 @@ patch_clamp_holes:
   # 2026-12-28: a non-watertight sherd is unusable; prefer C1->C0 Liepa fill
   # tagged origin=1, inferred_edge=1, outcome=repaired-fallback).
   fallback_fill_open_holes: true
+  # Fold-seeded coarse thin-fin trimmer (conservator decision 2026-12-30:
+  # OpenMVS --remove-spurious cannot separate A04 sherd_11/sherd_08 bridging
+  # fins from smooth unfolded sherd_10 side walls; >120 deg fold + double-sided
+  # thin-ribbon criteria remove fins cleanly without touching smooth walls).
+  trim_thin_fins: true
   min_observed_views: 3           # min unoccluded in-mask views within visibility_max_incidence_deg
   visibility_max_incidence_deg: 70.0
   visibility_out_of_mask_frac: 0.5

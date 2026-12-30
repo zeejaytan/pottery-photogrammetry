@@ -2429,6 +2429,118 @@ class HolePatchTests(unittest.TestCase):
         self.assertEqual(d["method"], "cgal-liepa-fallback-c0")
         self.assertEqual(hp.find_boundary_loops(res["F"]), [])
 
+    def test_detect_and_trim_folded_thin_fin(self):
+        # Build a watertight slab with a folded double-sided coarse bridging fin
+        # extruded cleanly along one strip on the top face (z = +4.0).
+        V, F = box_surface(60, 40, 8, 1.0)
+        # Cut the exact grid band: x in [-16, 16], y in [-2, 2], z = +4
+        keep = []
+        for tri in F:
+            pts = V[tri]
+            if (
+                np.all(np.abs(pts[:, 2] - 4.0) < 1e-6)
+                and np.all((pts[:, 0] >= -16.0 - 1e-6) & (pts[:, 0] <= 16.0 + 1e-6))
+                and np.all((pts[:, 1] >= -2.0 - 1e-6) & (pts[:, 1] <= 2.0 + 1e-6))
+            ):
+                continue
+            keep.append(tri)
+        F_open = np.asarray(keep, dtype=np.int64)
+        v_map = {(round(float(V[i, 0]), 4), round(float(V[i, 1]), 4), round(float(V[i, 2]), 4)): i
+                 for i in range(len(V))}
+        v_idx = {}
+        for x in range(-16, 17):
+            for y in (-2, 2):
+                v_idx[(x, y)] = v_map[(float(x), float(y), 4.0)]
+        end_mids = {}
+        for x in (-16, 16):
+            for y in (-1, 0, 1):
+                end_mids[(x, y)] = v_map[(float(x), float(y), 4.0)]
+
+        # Create a coarse double-sided overhanging blade (like A04 sherd_11's web fin):
+        # rises gently to y=2.6, z=4.6 and folds steeply back down (~155 deg, thickness ~0.6 mm,
+        # opposite normals dot ~ -0.9).
+        V_list = V.tolist()
+        xs_fin = [-16.0, -12.0, -8.0, -4.0, 0.0, 4.0, 8.0, 12.0, 16.0]
+        crest_lo, crest_hi = [], []
+        for x in xs_fin:
+            il = len(V_list)
+            V_list.append([float(x), 2.55, 4.65])
+            ih = len(V_list)
+            V_list.append([float(x), 2.55, 4.40])
+            crest_lo.append(il)
+            crest_hi.append(ih)
+
+        # Ensure consistent outward (+z / -y / +y) winding on every triangle
+        new_tris = []
+        for k in range(len(xs_fin) - 1):
+            x0, x1 = int(xs_fin[k]), int(xs_fin[k + 1])
+            for x in range(x0, x1):
+                new_tris.append([v_idx[(x, -2)], v_idx[(x + 1, -2)], crest_lo[k]])
+            new_tris.append([v_idx[(x1, -2)], crest_lo[k + 1], crest_lo[k]])
+            for x in range(x0, x1):
+                new_tris.append([v_idx[(x + 1, 2)], v_idx[(x, 2)], crest_hi[k]])
+            new_tris.append([v_idx[(x1, 2)], crest_hi[k], crest_hi[k + 1]])
+            new_tris.append([crest_lo[k], crest_lo[k + 1], crest_hi[k + 1]])
+            new_tris.append([crest_lo[k], crest_hi[k + 1], crest_hi[k]])
+        e_l0, e_l1, e_l2, e_l3, e_l4 = (
+            v_idx[(-16, -2)], end_mids[(-16, -1)], end_mids[(-16, 0)], end_mids[(-16, 1)], v_idx[(-16, 2)]
+        )
+        new_tris.extend([
+            [e_l0, crest_lo[0], e_l1],
+            [e_l1, crest_lo[0], e_l2],
+            [e_l2, crest_lo[0], crest_hi[0]],
+            [e_l2, crest_hi[0], e_l3],
+            [e_l3, crest_hi[0], e_l4],
+        ])
+        e_r0, e_r1, e_r2, e_r3, e_r4 = (
+            v_idx[(16, -2)], end_mids[(16, -1)], end_mids[(16, 0)], end_mids[(16, 1)], v_idx[(16, 2)]
+        )
+        new_tris.extend([
+            [e_r1, crest_lo[-1], e_r0],
+            [e_r2, crest_lo[-1], e_r1],
+            [e_r2, crest_hi[-1], crest_lo[-1]],
+            [e_r3, crest_hi[-1], e_r2],
+            [e_r4, crest_hi[-1], e_r3],
+        ])
+        V_fin = np.asarray(V_list, dtype=np.float64)
+        F_fin = np.vstack([F_open, np.asarray(new_tris, dtype=np.int64)])
+        self.assertEqual(hp.find_boundary_loops(F_fin), [])
+        self.assertTrue(hp._check_manifold_and_unique(F_fin))
+
+        empty_mag = np.zeros(len(F_fin), dtype=bool)
+        res_off = hp.repair_mesh(
+            V_fin, F_fin, mm_per_unit=1.0,
+            cfg={"seed_mode": "texture_magenta"},
+            magenta_face_mask=empty_mag,
+        )
+        self.assertEqual(len(res_off["F"]), len(F_fin))
+        self.assertEqual(len(res_off["record"]["defects"]), 0)
+
+        res_on = hp.repair_mesh(
+            V_fin, F_fin, mm_per_unit=1.0,
+            cfg={"seed_mode": "texture_magenta", "trim_thin_fins": True,
+                 "thin_fin_min_edge_mm": 2.0, "thin_fin_edge_mult": 2.5,
+                 "thin_fin_grow_edge_mm": 1.8, "thin_fin_grow_edge_mult": 2.0,
+                 "thin_fin_min_aspect": 3.0},
+            magenta_face_mask=empty_mag,
+        )
+        self.assertFalse(res_on["failed"])
+        self.assertEqual(hp.find_boundary_loops(res_on["F"]), [])
+        self.assertTrue(hp._check_manifold_and_unique(res_on["F"]))
+        kinds = [d["kind"] for d in res_on["record"]["defects"]]
+        self.assertIn("thin-fin", kinds)
+        self.assertLess(float(res_on["V"][:, 2].max()), 4.5)
+
+    def test_smooth_unfolded_coarse_faces_untouched_by_thin_fin_trimmer(self):
+        # A coarse flat box (step=4.0 mm) has 90 deg corners only (no >120 deg fold),
+        # mimicking A04 sherd_10's smooth unfolded coarse clay wall.
+        V, F = box_surface(60, 40, 8, 4.0)
+        res = hp.repair_mesh(V, F, mm_per_unit=1.0, cfg={"trim_thin_fins": True})
+        self.assertFalse(res["failed"])
+        self.assertEqual(len(res["record"]["defects"]), 0)
+        self.assertTrue(np.array_equal(res["V"], V))
+        self.assertTrue(np.array_equal(res["F"], F))
+
 
 if __name__ == "__main__":
     unittest.main()

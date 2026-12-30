@@ -1129,6 +1129,22 @@ DEFAULTS = {
     "magenta_skirt_max_dist_mm": 5.0,
     "magenta_skirt_min_height_mm": 0.12,
     "magenta_skirt_max_fold_deg": 35.0,
+    "trim_thin_fins": False,
+    "thin_fin_min_edge_mm": 2.0,
+    "thin_fin_edge_mult": 5.5,
+    "thin_fin_grow_edge_mm": 1.8,
+    "thin_fin_grow_edge_mult": 4.5,
+    "thin_fin_fold_deg": 120.0,
+    "thin_fin_min_faces": 15,
+    "thin_fin_min_area_mm2": 15.0,
+    "thin_fin_max_min_ndot": -0.75,
+    "thin_fin_max_thickness_mm": 2.5,
+    "thin_fin_min_aspect": 4.0,
+    "thin_fin_skirt_fold_deg": 65.0,
+    "thin_fin_skirt_edge_mm": 1.2,
+    "thin_fin_skirt_max_dist_mm": 3.0,
+    "thin_fin_collar_rings": 2,
+    "thin_fin_max_perimeter_mm": 250.0,
 }
 
 
@@ -1322,6 +1338,94 @@ def _check_manifold_and_unique(F):
             if directed_counts[(u, v)] > 1:
                 return False
     return True
+
+
+def _smooth_thin_fin_fill(V_in, F_in, loop, new_v_list, new_f_list, n_orig, span):
+    """Gentle Laplacian fairing + >55 deg fold unfolding on interior thin-fin patch vertices."""
+    loop_set = set(int(v) for v in loop)
+    movable = sorted(
+        int(v) for v in new_v_list
+        if int(v) >= int(n_orig) and 0 <= int(v) < len(V_in) and int(v) not in loop_set
+    )
+    if not movable:
+        return V_in
+    V_s = V_in.copy()
+    movable_set = set(movable)
+    patch_f_set = set(int(fi) for fi in new_f_list if 0 <= int(fi) < len(F_in))
+    p_nbrs = defaultdict(set)
+    p_ef = defaultdict(list)
+    rim_edges_set = set()
+    for fi_p in patch_f_set:
+        a, b, c = int(F_in[fi_p, 0]), int(F_in[fi_p, 1]), int(F_in[fi_p, 2])
+        for vp, o1, o2 in ((a, b, c), (b, c, a), (c, a, b)):
+            if vp in movable_set:
+                p_nbrs[vp].add(o1)
+                p_nbrs[vp].add(o2)
+        for u, v in ((a, b), (b, c), (c, a)):
+            ek = (u, v) if u < v else (v, u)
+            p_ef[ek].append(fi_p)
+            if u in loop_set and v in loop_set:
+                rim_edges_set.add(ek)
+    if rim_edges_set:
+        for fi_o in range(len(F_in)):
+            if fi_o in patch_f_set:
+                continue
+            a, b, c = int(F_in[fi_o, 0]), int(F_in[fi_o, 1]), int(F_in[fi_o, 2])
+            for u, v in ((a, b), (b, c), (c, a)):
+                ek = (u, v) if u < v else (v, u)
+                if ek in rim_edges_set:
+                    p_ef[ek].append(fi_o)
+
+    for _ in range(3):
+        updates = []
+        for vp in movable:
+            nb = p_nbrs.get(vp)
+            if nb:
+                avg = V_s[np.asarray(sorted(nb), dtype=np.int64)].mean(axis=0)
+                updates.append((vp, 0.55 * V_s[vp] + 0.45 * avg))
+        for vp, pos in updates:
+            V_s[vp] = pos
+
+    cos55 = math.cos(math.radians(55.0))
+
+    def _tri_n(fi_p):
+        a, b, c = F_in[fi_p]
+        cr = np.cross(V_s[b] - V_s[a], V_s[c] - V_s[a])
+        ln = float(np.linalg.norm(cr))
+        return cr / ln if ln > 1e-15 else np.zeros(3, dtype=np.float64)
+
+    for _ in range(6):
+        folded = set()
+        for (u, v), fl in p_ef.items():
+            if len(fl) != 2:
+                continue
+            if float(np.dot(_tri_n(fl[0]), _tri_n(fl[1]))) < cos55:
+                if u in movable_set:
+                    folded.add(u)
+                if v in movable_set:
+                    folded.add(v)
+                if (u, v) in rim_edges_set:
+                    for fi_r in fl:
+                        if fi_r in patch_f_set:
+                            for wr in F_in[fi_r]:
+                                wr = int(wr)
+                                if wr in movable_set:
+                                    folded.add(wr)
+        if not folded:
+            break
+        updates = []
+        for vp in sorted(folded):
+            nb = p_nbrs.get(vp)
+            if nb:
+                avg = V_s[np.asarray(sorted(nb), dtype=np.int64)].mean(axis=0)
+                updates.append((vp, 0.50 * V_s[vp] + 0.50 * avg))
+        for vp, pos in updates:
+            V_s[vp] = pos
+    try:
+        _check_patch_envelope(V_s, loop, new_v_list, span)
+    except Exception:
+        return V_in
+    return V_s
 
 
 def _attempt_open_hole_fallback(Vd_base, Fd_base, face_origin_base, inferred_base, loop, span, n_orig):
@@ -1652,20 +1756,60 @@ def repair_mesh(
         )
     stub_face_mask = np.asarray(stub_res["face_mask"], dtype=bool)
     closed_face_mask = np.asarray(closed_res["face_mask"], dtype=bool)
-    removed_mask = stub_face_mask | closed_face_mask
+    thin_fin_res = {
+        "face_mask": np.zeros(len(F), dtype=bool),
+        "vertices_mask": np.zeros(n_orig, dtype=bool),
+        "fins": [],
+        "skipped": [],
+    }
+    if bool(cfg.get("trim_thin_fins", False)):
+        thin_fin_res = dd.detect_thin_fins(
+            Vmm, F,
+            exclude_face_mask=(stub_face_mask | closed_face_mask),
+            min_edge_mm=float(cfg["thin_fin_min_edge_mm"]),
+            edge_mult=float(cfg["thin_fin_edge_mult"]),
+            grow_edge_mm=float(cfg["thin_fin_grow_edge_mm"]),
+            grow_edge_mult=float(cfg["thin_fin_grow_edge_mult"]),
+            fold_deg=float(cfg["thin_fin_fold_deg"]),
+            min_faces=int(cfg["thin_fin_min_faces"]),
+            min_area_mm2=float(cfg["thin_fin_min_area_mm2"]),
+            max_min_ndot=float(cfg["thin_fin_max_min_ndot"]),
+            max_thickness_mm=float(cfg["thin_fin_max_thickness_mm"]),
+            min_aspect=float(cfg["thin_fin_min_aspect"]),
+            max_area_frac=float(cfg["stub_max_area_frac"]),
+            max_hole_perimeter_mm=float(cfg["max_hole_perimeter_mm"]),
+            large_span_mm=float(cfg["large_span_mm"]),
+            skirt_fold_deg=float(cfg["thin_fin_skirt_fold_deg"]),
+            skirt_edge_mm=float(cfg["thin_fin_skirt_edge_mm"]),
+            skirt_max_dist_mm=float(cfg["thin_fin_skirt_max_dist_mm"]),
+            collar_rings=int(cfg["thin_fin_collar_rings"]),
+            max_perimeter_mm=float(cfg["thin_fin_max_perimeter_mm"]),
+        )
+        if thin_fin_res["skipped"]:
+            record["skipped_thin_fins"] = thin_fin_res["skipped"]
+    thin_fin_face_mask = np.asarray(thin_fin_res["face_mask"], dtype=bool)
+    removed_mask = stub_face_mask | closed_face_mask | thin_fin_face_mask
     # Never carve an unfillable outline gash: drop any removed connected component
-    # whose boundary perimeter exceeds the configured hole limit.
+    # whose boundary perimeter exceeds the configured hole limit (ribbon cap for thin fins).
+    fin_perim_cap = max(float(cfg["max_hole_perimeter_mm"]), float(cfg["thin_fin_max_perimeter_mm"]))
     for comp_faces in dd.connected_components_faces(removed_mask, F):
         if not comp_faces:
             continue
-        if dd._region_boundary_perimeter(Vmm, F, comp_faces) > float(cfg["max_hole_perimeter_mm"]):
+        has_fin = any(thin_fin_face_mask[int(fi)] for fi in comp_faces)
+        perim_limit = fin_perim_cap if has_fin else float(cfg["max_hole_perimeter_mm"])
+        if dd._region_boundary_perimeter(Vmm, F, comp_faces) > perim_limit:
             removed_mask[np.asarray(comp_faces, dtype=np.int64)] = False
     removed_face_count = int(removed_mask.sum())
 
     # Removed components for kind/stat attribution, restricted to surviving faces.
     removed_components = []
-    for source_key, kind in (("stubs", "stub"), ("patches", "closed-patch")):
-        source = stub_res if kind == "stub" else closed_res
+    for source_key, kind in (("stubs", "stub"), ("patches", "closed-patch"), ("fins", "thin-fin")):
+        if kind == "stub":
+            source = stub_res
+        elif kind == "closed-patch":
+            source = closed_res
+        else:
+            source = thin_fin_res
         for rec in source.get(source_key, []):
             surviving = sorted(int(x) for x in rec["face_indices"] if removed_mask[int(x)])
             if not surviving:
@@ -1939,8 +2083,13 @@ def repair_mesh(
             defect_id += 1
             return None
 
-        # Outline (not a hole)
-        if perimeter > float(cfg["max_hole_perimeter_mm"]):
+        # Outline (not a hole); thin-fin ribbons use their dedicated ribbon perimeter cap.
+        loop_perim_limit = (
+            max(float(cfg["max_hole_perimeter_mm"]), float(cfg["thin_fin_max_perimeter_mm"]))
+            if kind == "thin-fin"
+            else float(cfg["max_hole_perimeter_mm"])
+        )
+        if perimeter > loop_perim_limit:
             Fw = Fd
             face_origin = face_origin_d
             rec = _base_defect_record(
@@ -2732,6 +2881,10 @@ def repair_mesh(
                 _check_patch_envelope(Vd, loop, defect_new_vertices, span)
                 bulge_before, bulge_after, dip = float(b_before), float(b_after), float(d_ip)
 
+            # Duplicate-face & manifold guard for thin-fin trims before committing.
+            if kind == "thin-fin" and not _check_manifold_and_unique(Fd):
+                raise RuntimeError("non-manifold-patch-edge")
+
             # Commit this defect's mesh and metadata.
             # Recompute face_origin_d length alignment (new vertices don't affect faces)
             if len(face_origin_d) != len(Fd):
@@ -2760,6 +2913,8 @@ def repair_mesh(
                 method_name = "stub trim"
             elif kind == "closed-patch":
                 method_name = "closed-patch fairing"
+            elif kind == "thin-fin":
+                method_name = "thin-fin trim"
             rec = _base_defect_record(
                 defect_id, kind, center, loop, Vw, rim_count, "repaired",
                 failed=False, reason=None, perimeter=perimeter, span=span,
@@ -2794,18 +2949,22 @@ def repair_mesh(
                 reason = reason[len("failed: "):]
             has_carved = bool(_loop_removed_faces(loop_before_trim)) or bool(comp_ids)
             fb_res = None
-            if (
+            is_open_hole_fb = (
                 bool(cfg.get("fallback_fill_open_holes", False))
                 and kind == "hole"
                 and not has_carved
                 and reason in FALLBACK_ELIGIBLE_REASONS
-            ):
+            )
+            is_thin_fin_fb = (kind == "thin-fin")
+            if is_open_hole_fb or is_thin_fin_fb:
                 fb_res = _attempt_open_hole_fallback(
                     Vw, Fd_pre_fill, face_origin_pre_fill, inferred_set,
                     loop, span, n_orig,
                 )
             if fb_res is not None:
                 V2, F2, fo_fb, inf_fb, new_v_fb, new_f_fb, used_cont = fb_res
+                if is_thin_fin_fb:
+                    V2 = _smooth_thin_fin_fill(V2, F2, loop, new_v_fb, new_f_fb, n_orig, span)
                 area_added = 0.0
                 if new_f_fb:
                     fids = np.asarray(sorted(new_f_fb), dtype=np.int64)
@@ -2816,11 +2975,16 @@ def repair_mesh(
                 Fw = F2
                 face_origin = fo_fb
                 inferred_set = inf_fb
+                fb_outcome = "repaired" if is_thin_fin_fb else "repaired-fallback"
+                fb_method = (
+                    ("thin-fin-trim-cgal-c%d" if is_thin_fin_fb else "cgal-liepa-fallback-c%d")
+                    % int(used_cont)
+                )
                 rec = _base_defect_record(
-                    defect_id, kind, center, loop, Vw, rim_count, "repaired-fallback",
+                    defect_id, kind, center, loop, Vw, rim_count, fb_outcome,
                     failed=False, reason=reason, perimeter=perimeter, span=span,
                     surfaces=surfaces, surface_kind=surface_kind,
-                    method="cgal-liepa-fallback-c%d" % int(used_cont),
+                    method=fb_method,
                 )
                 rec.update({
                     "fallback": True,
@@ -3161,6 +3325,8 @@ def _primary_kind(comp_ids, removed_components):
         return "stub"
     if "closed-patch" in kinds:
         return "closed-patch"
+    if "thin-fin" in kinds:
+        return "thin-fin"
     return "hole"
 
 

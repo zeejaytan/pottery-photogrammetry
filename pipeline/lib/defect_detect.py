@@ -1970,3 +1970,474 @@ def detect_magenta_seeded_patches(
     for k, rec in enumerate(accepted):
         rec["id"] = k
     return result
+
+
+# --------------------------------------------------------------------------------------
+# Fold-seeded coarse thin-fin detection (OpenMVS Delaunay bridging fins)
+# --------------------------------------------------------------------------------------
+
+
+def _cleanup_thin_fin_component(comp_mask, F, face_edges_map, max_island_faces=30, max_pinch_passes=3):
+    """Absorb tiny trapped islands and resolve boundary pinch vertices on comp_mask."""
+    nf = len(F)
+    mask = np.asarray(comp_mask, dtype=bool).copy()
+
+    # Absorb tiny face islands in ~mask that border mask (avoid leaving floating slivers).
+    comp_faces = np.nonzero(mask)[0]
+    if len(comp_faces) == 0:
+        return mask
+    border_outside = set()
+    for fi in comp_faces:
+        a, b, c = int(F[fi, 0]), int(F[fi, 1]), int(F[fi, 2])
+        for u, v in ((a, b), (b, c), (c, a)):
+            key = (u, v) if u < v else (v, u)
+            for nfi in face_edges_map.get(key, ()):
+                if not mask[nfi]:
+                    border_outside.add(int(nfi))
+    seen_out = set()
+    for start in sorted(border_outside):
+        if start in seen_out or mask[start]:
+            continue
+        q = deque([start])
+        seen_out.add(start)
+        island = []
+        too_big = False
+        while q:
+            u = q.popleft()
+            island.append(u)
+            if len(island) > int(max_island_faces):
+                too_big = True
+                break
+            a, b, c = int(F[u, 0]), int(F[u, 1]), int(F[u, 2])
+            for x, y in ((a, b), (b, c), (c, a)):
+                key = (x, y) if x < y else (y, x)
+                for nfi in face_edges_map.get(key, ()):
+                    if not mask[nfi] and nfi not in seen_out:
+                        seen_out.add(int(nfi))
+                        q.append(int(nfi))
+        if not too_big and island:
+            mask[np.asarray(island, dtype=np.int64)] = True
+
+    # Pinch-vertex guard: if any boundary vertex touches >2 boundary edges of mask,
+    # absorb its smallest contiguous outside fan (or its outside 1-ring faces).
+    for _ in range(int(max_pinch_passes)):
+        sel = np.nonzero(mask)[0]
+        if len(sel) == 0:
+            break
+        ecnt = defaultdict(int)
+        for fi in sel:
+            a, b, c = int(F[fi, 0]), int(F[fi, 1]), int(F[fi, 2])
+            for x, y in ((a, b), (b, c), (c, a)):
+                k = (x, y) if x < y else (y, x)
+                ecnt[k] += 1
+        v_bnd_deg = defaultdict(int)
+        for (x, y), cnt in ecnt.items():
+            if cnt == 1:
+                v_bnd_deg[x] += 1
+                v_bnd_deg[y] += 1
+        pinch_verts = [v for v, deg in v_bnd_deg.items() if deg > 2]
+        if not pinch_verts:
+            break
+        # Build incident outside face list only for pinch vertices.
+        pinch_set = set(pinch_verts)
+        added = []
+        v_out_faces = defaultdict(list)
+        for fi in range(nf):
+            if mask[fi]:
+                continue
+            a, b, c = int(F[fi, 0]), int(F[fi, 1]), int(F[fi, 2])
+            for v in (a, b, c):
+                if v in pinch_set:
+                    v_out_faces[v].append(fi)
+        for v in pinch_verts:
+            out_fl = v_out_faces.get(v, [])
+            if not out_fl:
+                continue
+            # Split outside 1-ring faces around v into edge-connected pockets.
+            out_set = set(out_fl)
+            p_seen = set()
+            pockets = []
+            for sf in out_fl:
+                if sf in p_seen:
+                    continue
+                pq = deque([sf])
+                p_seen.add(sf)
+                pkt = []
+                while pq:
+                    cur = pq.popleft()
+                    pkt.append(cur)
+                    a, b, c = int(F[cur, 0]), int(F[cur, 1]), int(F[cur, 2])
+                    for x, y in ((a, b), (b, c), (c, a)):
+                        k = (x, y) if x < y else (y, x)
+                        for nfi in face_edges_map.get(k, ()):
+                            if nfi in out_set and nfi not in p_seen:
+                                p_seen.add(nfi)
+                                pq.append(nfi)
+                pockets.append(pkt)
+            if pockets:
+                pockets.sort(key=len)
+                # Absorb the smallest outside pocket separating two boundary chains at v.
+                added.extend(pockets[0])
+        if not added:
+            break
+        mask[np.asarray(added, dtype=np.int64)] = True
+    return mask
+
+
+def detect_thin_fins(
+    V,
+    F,
+    *,
+    exclude_face_mask=None,
+    min_edge_mm=2.0,
+    edge_mult=5.5,
+    grow_edge_mm=1.8,
+    grow_edge_mult=4.5,
+    fold_deg=120.0,
+    min_faces=15,
+    min_area_mm2=15.0,
+    max_min_ndot=-0.75,
+    max_thickness_mm=2.5,
+    min_aspect=4.0,
+    max_area_frac=0.15,
+    max_hole_perimeter_mm=150.0,
+    large_span_mm=8.0,
+    skirt_fold_deg=65.0,
+    skirt_edge_mm=1.2,
+    skirt_edge_mult=3.5,
+    skirt_max_dist_mm=3.0,
+    collar_rings=2,
+    max_perimeter_mm=250.0,
+):
+    """Detect folded, double-sided, coarse bridging fins left by OpenMVS ReconstructMesh.
+
+    Seeds strictly on coarse triangles touching a sharp interior dihedral fold (> fold_deg),
+    so smooth sparsely-sampled clay walls (like A04 sherd_10, max fold ~76 deg) are untouched.
+    All coordinates V must be in millimetres.
+    """
+    V = np.asarray(V, dtype=np.float64).reshape((-1, 3))
+    F = np.asarray(F, dtype=np.int64).reshape((-1, 3))
+    nv, nf = len(V), len(F)
+    result = {
+        "face_mask": np.zeros(nf, dtype=bool),
+        "vertices_mask": np.zeros(nv, dtype=bool),
+        "fins": [],
+        "skipped": [],
+        "mode": "thin_fin_fold",
+    }
+    if nf == 0 or nv == 0:
+        return result
+
+    if exclude_face_mask is None:
+        excl = np.zeros(nf, dtype=bool)
+    else:
+        excl = np.asarray(exclude_face_mask, dtype=bool).reshape(-1)
+        if len(excl) != nf:
+            raise ValueError("exclude_face_mask length must equal len(F)")
+
+    e0 = np.linalg.norm(V[F[:, 1]] - V[F[:, 0]], axis=1)
+    e1 = np.linalg.norm(V[F[:, 2]] - V[F[:, 1]], axis=1)
+    e2 = np.linalg.norm(V[F[:, 0]] - V[F[:, 2]], axis=1)
+    max_e = np.maximum(np.maximum(e0, e1), e2)
+    med_e = float(np.median(np.concatenate([e0, e1, e2])))
+
+    seed_thr = max(float(min_edge_mm), float(edge_mult) * med_e)
+    grow_thr = max(float(grow_edge_mm), float(grow_edge_mult) * med_e)
+    coarse_seed = (max_e > seed_thr) & (~excl)
+    if not coarse_seed.any():
+        return result
+
+    fn = _face_normals(V, F)
+    areas = face_areas(V, F)
+    total_area = float(areas.sum()) if len(areas) else 0.0
+    edge_faces = face_edge_maps(F)
+
+    cos_thr = math.cos(math.radians(float(fold_deg)))
+    seed_mask = np.zeros(nf, dtype=bool)
+    for fl in edge_faces.values():
+        if len(fl) != 2:
+            continue
+        a, b = int(fl[0]), int(fl[1])
+        if not (coarse_seed[a] or coarse_seed[b]):
+            continue
+        d = float(np.dot(fn[a], fn[b]))
+        if d < cos_thr:
+            if coarse_seed[a]:
+                seed_mask[a] = True
+            if coarse_seed[b]:
+                seed_mask[b] = True
+
+    if not seed_mask.any():
+        return result
+
+    eligible = ((max_e > grow_thr) & (~excl)) | seed_mask
+    visited = np.zeros(nf, dtype=bool)
+    accepted = []
+
+    for start in np.nonzero(seed_mask)[0]:
+        start = int(start)
+        if visited[start]:
+            continue
+        q = deque([start])
+        visited[start] = True
+        comp = []
+        while q:
+            u = q.popleft()
+            comp.append(u)
+            a, b, c = int(F[u, 0]), int(F[u, 1]), int(F[u, 2])
+            for x, y in ((a, b), (b, c), (c, a)):
+                key = (x, y) if x < y else (y, x)
+                for nfi in edge_faces.get(key, ()):
+                    nfi = int(nfi)
+                    if not visited[nfi] and eligible[nfi]:
+                        visited[nfi] = True
+                        q.append(nfi)
+
+        comp_arr_raw = np.asarray(comp, dtype=np.int64)
+        comp_mask = np.zeros(nf, dtype=bool)
+        comp_mask[comp_arr_raw] = True
+        comp_mask = _cleanup_thin_fin_component(comp_mask, F, edge_faces)
+        # Never absorb faces excluded by stub/closed-patch masks.
+        comp_mask &= (~excl)
+        comp_faces = np.nonzero(comp_mask)[0]
+        if len(comp_faces) == 0:
+            continue
+
+        area = float(areas[comp_faces].sum())
+        area_frac = area / total_area if total_area > 0 else 1.0
+        comp_verts = np.unique(F[comp_faces])
+        pts = V[comp_verts]
+        center = pts.mean(axis=0)
+        if len(pts) >= 3:
+            P = pts - center
+            _, _, vt = np.linalg.svd(P, full_matrices=False)
+            proj = P @ vt.T
+            spans = proj.max(axis=0) - proj.min(axis=0)
+            spans = np.sort(spans)[::-1]
+        else:
+            spans = np.zeros(3, dtype=np.float64)
+        s0, _s1, s2 = float(spans[0]), float(spans[1]), float(spans[2])
+        aspect = s0 / max(s2, 1e-6)
+
+        nf_c = fn[comp_faces]
+        if len(nf_c) > 400:
+            idx_sub = np.linspace(0, len(nf_c) - 1, 400, dtype=np.int64)
+            nf_s = nf_c[idx_sub]
+        else:
+            nf_s = nf_c
+        min_ndot = float((nf_s @ nf_s.T).min()) if len(nf_s) else 1.0
+        perim = float(_region_boundary_perimeter(V, F, comp_faces.tolist()))
+        fin_max_e = float(max_e[comp_faces].max())
+
+        skipped_rec = {
+            "seed": "thin_fin_fold",
+            "n_faces": int(len(comp_faces)),
+            "area_mm2": float(area),
+            "thickness_mm": float(s2),
+            "span_long_mm": float(s0),
+            "aspect": float(aspect),
+            "min_ndot": float(min_ndot),
+            "perimeter_mm": float(perim),
+            "max_edge_mm": float(fin_max_e),
+            "center_mm": [float(x) for x in center],
+        }
+        reason = None
+        if len(comp_faces) < int(min_faces):
+            reason = "too-few-faces"
+        elif area < float(min_area_mm2):
+            reason = "area-too-small"
+        elif area_frac > float(max_area_frac):
+            reason = "area-too-large"
+        elif min_ndot > float(max_min_ndot):
+            reason = "not-double-sided"
+        elif s2 > float(max_thickness_mm):
+            reason = "too-thick"
+        elif aspect < float(min_aspect):
+            reason = "not-thin-ribbon"
+        elif perim > float(max_hole_perimeter_mm):
+            reason = "perimeter-too-long"
+        if reason is not None:
+            skipped_rec["reason"] = reason
+            result["skipped"].append(skipped_rec)
+            continue
+
+        ext = float(np.max(np.linalg.norm(pts - center, axis=1))) if len(pts) else 0.0
+        face_idx = comp_faces.tolist()
+        vert_set = set(int(v) for v in comp_verts)
+        rec = {
+            "id": len(accepted),
+            "seed": "thin_fin_fold",
+            "vertices": vert_set,
+            "face_indices": face_idx,
+            "n_vertices_removed": int(len(vert_set)),
+            "n_faces_removed": int(len(face_idx)),
+            "removed_area_mm2": float(area),
+            "center_mm": [float(x) for x in center],
+            "worst_deviation_mm": float(s2),
+            "protrusion_extent_mm": float(ext),
+            "large": bool(ext > float(large_span_mm)),
+            "area_frac": float(area_frac),
+            "min_ndot": float(min_ndot),
+            "thickness_mm": float(s2),
+            "max_edge_mm": float(fin_max_e),
+            "aspect": float(aspect),
+            "perimeter_mm": float(perim),
+        }
+        accepted.append(rec)
+        result["face_mask"][comp_faces] = True
+        result["vertices_mask"][comp_verts] = True
+
+    if not accepted:
+        return result
+
+    # Expand ONLY accepted thin-fin components so clean sherds are never touched:
+    # 1. Grow into folded/coarse transitional skirt faces near the accepted fin.
+    # 2. Dilate by collar_rings vertex rings onto clean unfolded clay.
+    # 3. Sweep up any stray residual >75 deg crease faces touching the dilated rim.
+    # 4. Absorb trapped small islands and resolve boundary pinch vertices.
+    acc_mask = result["face_mask"].copy()
+    acc_verts = np.unique(F[acc_mask])
+    if len(acc_verts) == 0:
+        return result
+    from scipy.spatial import cKDTree
+
+    acc_tree = cKDTree(V[acc_verts])
+    centroids = V[F].mean(axis=1)
+    skirt_e_thr = max(float(skirt_edge_mm), float(skirt_edge_mult) * med_e)
+
+    # Precompute per-face max adjacent dihedral fold (excluding non-manifold edges).
+    face_max_fold = np.zeros(nf, dtype=np.float64)
+    fadj_ang = defaultdict(list)
+    for fl in edge_faces.values():
+        if len(fl) != 2:
+            continue
+        a, b = int(fl[0]), int(fl[1])
+        d = max(-1.0, min(1.0, float(np.dot(fn[a], fn[b]))))
+        ang = math.degrees(math.acos(d))
+        fadj_ang[a].append((b, ang))
+        fadj_ang[b].append((a, ang))
+        if ang > face_max_fold[a]:
+            face_max_fold[a] = ang
+        if ang > face_max_fold[b]:
+            face_max_fold[b] = ang
+
+    # Step 1: folded/coarse skirt BFS within skirt_max_dist_mm of accepted fin vertices.
+    q = deque(np.nonzero(acc_mask)[0].tolist())
+    max_d = float(skirt_max_dist_mm)
+    sf_deg = float(skirt_fold_deg)
+    while q:
+        u = int(q.popleft())
+        for v, ang in fadj_ang.get(u, ()):
+            if acc_mask[v] or excl[v]:
+                continue
+            d_fin = float(acc_tree.query(centroids[v])[0])
+            if d_fin > max_d:
+                continue
+            if ang > sf_deg or face_max_fold[v] > 80.0 or max_e[v] > skirt_e_thr:
+                acc_mask[v] = True
+                q.append(v)
+
+    # Step 2: collar_rings vertex-ring dilation onto clean unfolded clay.
+    for _ in range(int(collar_rings)):
+        sel_v = set(int(x) for x in F[acc_mask].ravel())
+        if not sel_v:
+            break
+        add_idx = [
+            fi for fi in range(nf)
+            if (not acc_mask[fi]) and (not excl[fi])
+            and (int(F[fi, 0]) in sel_v or int(F[fi, 1]) in sel_v or int(F[fi, 2]) in sel_v)
+        ]
+        if add_idx:
+            acc_mask[np.asarray(add_idx, dtype=np.int64)] = True
+
+    # Step 3: bounded post-collar stray-fold sweep (<= 150 faces, within skirt_max_dist + 2 mm).
+    sweep_q = deque(np.nonzero(acc_mask)[0].tolist())
+    sweep_added = 0
+    sweep_dist = max_d + 2.0
+    while sweep_q and sweep_added < 150:
+        u = int(sweep_q.popleft())
+        for v, ang in fadj_ang.get(u, ()):
+            if acc_mask[v] or excl[v]:
+                continue
+            if face_max_fold[v] <= 75.0 and ang <= 75.0:
+                continue
+            d_fin = float(acc_tree.query(centroids[v])[0])
+            if d_fin > sweep_dist:
+                continue
+            acc_mask[v] = True
+            sweep_q.append(v)
+            sweep_added += 1
+            if sweep_added >= 150:
+                break
+
+    # Step 4: absorb trapped islands (<= 80 faces) and resolve boundary pinch vertices.
+    acc_mask = _cleanup_thin_fin_component(acc_mask, F, edge_faces, max_island_faces=80, max_pinch_passes=5)
+    acc_mask &= (~excl)
+
+    # Re-emit final merged connected components checked against max_area_frac and max_perimeter_mm.
+    rib_perim_cap = max(float(max_hole_perimeter_mm), float(max_perimeter_mm))
+    final_mask = np.zeros(nf, dtype=bool)
+    final_vmask = np.zeros(nv, dtype=bool)
+    final_fins = []
+    for cf in connected_components_faces(acc_mask, F):
+        if not cf:
+            continue
+        c_arr = np.asarray(cf, dtype=np.int64)
+        area = float(areas[c_arr].sum())
+        area_frac = area / total_area if total_area > 0 else 1.0
+        perim = float(_region_boundary_perimeter(V, F, cf))
+        c_verts = np.unique(F[c_arr])
+        pts = V[c_verts]
+        center = pts.mean(axis=0)
+        if area_frac > float(max_area_frac) or perim > rib_perim_cap:
+            result["skipped"].append({
+                "seed": "thin_fin_fold_expanded",
+                "reason": "area-too-large" if area_frac > float(max_area_frac) else "perimeter-too-long",
+                "n_faces": int(len(c_arr)),
+                "area_mm2": float(area),
+                "perimeter_mm": float(perim),
+                "center_mm": [float(x) for x in center],
+            })
+            continue
+        if len(pts) >= 3:
+            P = pts - center
+            _, _, vt = np.linalg.svd(P, full_matrices=False)
+            proj = P @ vt.T
+            spans = np.sort(proj.max(axis=0) - proj.min(axis=0))[::-1]
+        else:
+            spans = np.zeros(3, dtype=np.float64)
+        s0, _s1, s2 = float(spans[0]), float(spans[1]), float(spans[2])
+        nf_c = fn[c_arr]
+        if len(nf_c) > 400:
+            nf_s = nf_c[np.linspace(0, len(nf_c) - 1, 400, dtype=np.int64)]
+        else:
+            nf_s = nf_c
+        min_ndot = float((nf_s @ nf_s.T).min()) if len(nf_s) else 1.0
+        ext = float(np.max(np.linalg.norm(pts - center, axis=1))) if len(pts) else 0.0
+        vert_set = set(int(v) for v in c_verts)
+        final_fins.append({
+            "id": len(final_fins),
+            "seed": "thin_fin_fold",
+            "vertices": vert_set,
+            "face_indices": [int(x) for x in cf],
+            "n_vertices_removed": int(len(vert_set)),
+            "n_faces_removed": int(len(c_arr)),
+            "removed_area_mm2": float(area),
+            "center_mm": [float(x) for x in center],
+            "worst_deviation_mm": float(s2),
+            "protrusion_extent_mm": float(ext),
+            "large": bool(ext > float(large_span_mm)),
+            "area_frac": float(area_frac),
+            "min_ndot": float(min_ndot),
+            "thickness_mm": float(s2),
+            "max_edge_mm": float(max_e[c_arr].max()),
+            "aspect": float(s0 / max(s2, 1e-6)),
+            "perimeter_mm": float(perim),
+        })
+        final_mask[c_arr] = True
+        final_vmask[c_verts] = True
+
+    result["face_mask"] = final_mask
+    result["vertices_mask"] = final_vmask
+    result["fins"] = final_fins
+    return result
