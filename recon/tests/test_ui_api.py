@@ -546,7 +546,7 @@ class UiApiTests(unittest.TestCase):
         names = set(sub.choices.keys())
         self.assertEqual(
             names,
-            {"doctor", "captures", "run", "resume", "status", "fetch", "review", "isolate", "ui"},
+            {"doctor", "captures", "run", "resume", "status", "fetch", "review", "isolate", "prune", "ui"},
         )
         proc = subprocess.run(
             [sys.executable, "-m", "recon", "ui", "--help"],

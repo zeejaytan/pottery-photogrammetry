@@ -55,8 +55,20 @@ LOCKED_TEXTURE_FLAGS = [
     "--max-threads", "8",
 ]
 
+# Clean seam-leveled TextureMesh flags for deliverable per-sherd texturing.
+CLEAN_TEXTURE_FLAGS = [
+    "--empty-color", "16711935",
+    "--ignore-mask-label", "0",
+    "--global-seam-leveling", "1",
+    "--local-seam-leveling", "1",
+    "--decimate", "1",
+    "--close-holes", "0",
+    "--max-texture-size", "8192",
+    "--max-threads", "8",
+]
+
 SPLIT_LOCKED_FLAGS = ["--no-bridge-break", "--min-faces", "5000", "--max-elongation", "25.0"]
-STAGE_ORDER = ("texture", "split", "patch", "qa")
+STAGE_ORDER = ("texture", "split", "patch", "retexture", "qa")
 
 
 def utc_now() -> str:
@@ -622,6 +634,551 @@ def patch_quality_metrics(
         quality.fold120_away = int(sum(1 for a in fold_angles if a > 120.0))
         quality.dihedral_p90_away_deg = float(np.percentile(fold_angles, 90))
     return quality
+
+
+# --------------------------------------------------------------------------- clean per-sherd texturing
+def _sherd_stem_from_patched(path: Path) -> str:
+    stem = path.stem
+    return stem[:-8] if stem.endswith("_patched") else stem
+
+
+def _write_combined_unscaled_ply(
+    patched_files: Sequence[Path],
+    scale_factor: float,
+    dst_ply: Path,
+) -> tuple[Any, list[tuple[str, int, int]]]:
+    """Combine patched mm PLYs (incl. plate for occlusion) into one unscaled OpenMVS PLY."""
+    import numpy as np  # noqa: PLC0415
+
+    inv = 1.0 / float(scale_factor)
+    v_parts: list[Any] = []
+    f_parts: list[Any] = []
+    comp_ranges: list[tuple[str, int, int]] = []
+    v_offset = 0
+    for p in patched_files:
+        V, F = _mesh_arrays(p)
+        if len(V) == 0 or len(F) == 0:
+            continue
+        v_f32 = (np.asarray(V, dtype=np.float64) * inv).astype("<f4")
+        f_i32 = (np.asarray(F, dtype=np.int64) + v_offset).astype("<i4")
+        stem = _sherd_stem_from_patched(p)
+        v_parts.append(v_f32)
+        f_parts.append(f_i32)
+        comp_ranges.append((stem, v_offset, v_offset + len(v_f32)))
+        v_offset += len(v_f32)
+    if not v_parts:
+        raise RuntimeError("no non-empty patched PLYs available for retexture")
+    V_all = np.vstack(v_parts)
+    F_all = np.vstack(f_parts)
+    dst_ply.parent.mkdir(parents=True, exist_ok=True)
+    header = (
+        "ply\n"
+        "format binary_little_endian 1.0\n"
+        f"element vertex {len(V_all)}\n"
+        "property float x\n"
+        "property float y\n"
+        "property float z\n"
+        f"element face {len(F_all)}\n"
+        "property list uchar int vertex_indices\n"
+        "end_header\n"
+    ).encode("ascii")
+    face_rec = np.empty(
+        len(F_all),
+        dtype=[("n", "u1"), ("i0", "<i4"), ("i1", "<i4"), ("i2", "<i4")],
+    )
+    face_rec["n"] = 3
+    face_rec["i0"] = F_all[:, 0]
+    face_rec["i1"] = F_all[:, 1]
+    face_rec["i2"] = F_all[:, 2]
+    tmp = dst_ply.with_name(dst_ply.name + ".tmp")
+    with tmp.open("wb") as fh:
+        fh.write(header)
+        fh.write(V_all.astype("<f4", copy=False).tobytes())
+        fh.write(face_rec.tobytes())
+    os.replace(tmp, dst_ply)
+    return V_all, comp_ranges
+
+
+def _parse_mtl_materials(mtl_path: Path) -> dict[str, Path]:
+    """Parse all newmtl -> map_Kd atlas paths from an MTL file."""
+    mats: dict[str, Path] = {}
+    if not mtl_path.is_file():
+        return mats
+    current: str | None = None
+    for raw in mtl_path.read_text(encoding="utf-8", errors="ignore").splitlines():
+        stripped = raw.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        low = stripped.lower()
+        if low.startswith("newmtl "):
+            current = stripped.split(None, 1)[1].strip()
+        elif (low.startswith("map_kd ") or low.startswith("map_kd\t")) and current:
+            name = stripped.split(None, 1)[1].strip().strip("'\"")
+            cand = Path(name)
+            if not cand.is_absolute():
+                cand = mtl_path.parent / cand
+            mats[current] = cand
+    return mats
+
+
+def _parse_textured_obj_with_materials(obj_path: Path) -> dict[str, Any]:
+    """Parse OBJ vertices, UVs, triangles and per-triangle material name."""
+    import numpy as np  # noqa: PLC0415
+
+    verts: list[tuple[float, float, float]] = []
+    uvs: list[tuple[float, float]] = []
+    faces: list[tuple[int, int, int]] = []
+    face_uvs: list[tuple[int, int, int]] = []
+    face_mats: list[str] = []
+    mtllibs: list[str] = []
+    cur_mat = "material_0"
+    with obj_path.open("r", encoding="utf-8", errors="ignore") as fh:
+        for raw in fh:
+            line = raw.strip()
+            if not line or line.startswith("#"):
+                continue
+            parts = line.split()
+            tag = parts[0]
+            if tag == "v" and len(parts) >= 4:
+                verts.append((float(parts[1]), float(parts[2]), float(parts[3])))
+            elif tag == "vt" and len(parts) >= 3:
+                uvs.append((float(parts[1]), float(parts[2])))
+            elif tag == "mtllib" and len(parts) >= 2:
+                mtllibs.append(line.split(None, 1)[1].strip())
+            elif tag == "usemtl" and len(parts) >= 2:
+                cur_mat = parts[1].strip()
+            elif tag == "f" and len(parts) >= 4:
+                nv_now, nt_now = len(verts), len(uvs)
+                corners: list[tuple[int, int]] = []
+                for tok in parts[1:]:
+                    seg = tok.split("/")
+                    vi = int(seg[0]) if seg[0] else 0
+                    vti = int(seg[1]) if len(seg) > 1 and seg[1] else 0
+                    v_idx = vi - 1 if vi > 0 else (nv_now + vi if vi < 0 else -1)
+                    vt_idx = vti - 1 if vti > 0 else (nt_now + vti if vti < 0 else -1)
+                    corners.append((v_idx, vt_idx))
+                for k in range(1, len(corners) - 1):
+                    a, b, c = corners[0], corners[k], corners[k + 1]
+                    faces.append((a[0], b[0], c[0]))
+                    face_uvs.append((a[1], b[1], c[1]))
+                    face_mats.append(cur_mat)
+    return {
+        "V": np.asarray(verts, dtype=np.float64).reshape((-1, 3)),
+        "VT": np.asarray(uvs, dtype=np.float64).reshape((-1, 2)),
+        "F": np.asarray(faces, dtype=np.int64).reshape((-1, 3)),
+        "FT": np.asarray(face_uvs, dtype=np.int64).reshape((-1, 3)),
+        "FM": face_mats,
+        "mtllibs": mtllibs,
+    }
+
+
+def _magenta_mask_rgb(rgb: Any) -> Any:
+    return (rgb[..., 0] > 160) & (rgb[..., 2] > 160) & (rgb[..., 1] < 95)
+
+
+def _inpaint_atlas_per_component(
+    atlas_path: Path,
+    dst_atlas_path: Path,
+    comp_faces_uv: dict[str, Any],
+    comp_faces_3d: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Inpaint sentinel magenta per component without bleeding across UV charts or plate."""
+    import cv2  # noqa: PLC0415
+    import numpy as np  # noqa: PLC0415
+    from PIL import Image  # noqa: PLC0415
+
+    with Image.open(atlas_path) as im:
+        img = np.asarray(im.convert("RGB"), dtype=np.uint8).copy()
+    H, W = img.shape[:2]
+    before_px = int(_magenta_mask_rgb(img).sum())
+    k5 = np.ones((5, 5), dtype=np.uint8)
+    k3 = np.ones((3, 3), dtype=np.uint8)
+    default_clay = np.array([150, 125, 105], dtype=np.uint8)
+
+    for stem, uvs in comp_faces_uv.items():
+        if uvs is None or len(uvs) == 0:
+            continue
+        uv_arr = np.asarray(uvs, dtype=np.float64)
+        xs = np.clip(np.round(uv_arr[:, :, 0] * W), 0, W - 1).astype(np.int32)
+        ys = np.clip(np.round((1.0 - uv_arr[:, :, 1]) * H), 0, H - 1).astype(np.int32)
+        polys = np.stack([xs, ys], axis=-1)
+        comp_mask = np.zeros((H, W), dtype=np.uint8)
+        for i in range(0, len(polys), 50000):
+            cv2.fillPoly(comp_mask, list(polys[i : i + 50000]), 1)
+        in_comp = comp_mask > 0
+        if not np.any(in_comp):
+            continue
+        mag = in_comp & _magenta_mask_rgb(img)
+        if not np.any(mag):
+            continue
+        mag_dil = (cv2.dilate(mag.astype(np.uint8), k5) > 0) & in_comp
+        valid_comp = in_comp & (~mag_dil) & (img.max(axis=2) > 15)
+        if np.any(valid_comp):
+            clay_rgb = np.median(img[valid_comp], axis=0).astype(np.uint8)
+        else:
+            clay_rgb = default_clay
+
+        # Precompute seen 3D face centroids/colors for isolated magenta charts.
+        seen_pts = None
+        seen_cols = None
+        seen_tree = None
+        pts3d = (comp_faces_3d or {}).get(stem)
+        cu = xs.mean(axis=1).astype(np.int32)
+        cv_y = ys.mean(axis=1).astype(np.int32)
+
+        num_labels, labels, stats, _ = cv2.connectedComponentsWithStats(mag_dil.astype(np.uint8), connectivity=8)
+        for lbl in range(1, num_labels):
+            x, y, bw, bh, _ = stats[lbl]
+            x0 = max(0, int(x) - 16)
+            y0 = max(0, int(y) - 16)
+            x1 = min(W, int(x + bw) + 16)
+            y1 = min(H, int(y + bh) + 16)
+            blob = (labels[y0:y1, x0:x1] == lbl)
+            if not np.any(blob):
+                continue
+            comp_crop = comp_mask[y0:y1, x0:x1] > 0
+            valid_crop = valid_comp[y0:y1, x0:x1]
+            halo = (cv2.dilate(blob.astype(np.uint8), k3) > 0) & (~blob)
+            touching_valid = halo & valid_crop
+            if np.any(touching_valid):
+                local_fill = np.median(img[y0:y1, x0:x1][valid_crop], axis=0).astype(np.uint8) if np.any(valid_crop) else clay_rgb
+                crop_safe = img[y0:y1, x0:x1].copy()
+                # Prevent Telea from bleeding blue plate / black gutter into the sherd.
+                crop_safe[~comp_crop] = local_fill
+                crop_safe[blob] = local_fill
+                inpainted = cv2.inpaint(crop_safe, blob.astype(np.uint8) * 255, 5, cv2.INPAINT_TELEA)
+                img[y0:y1, x0:x1][blob] = inpainted[blob]
+            else:
+                fill_rgb = clay_rgb
+                if pts3d is not None and len(pts3d) == len(uv_arr):
+                    if seen_tree is None:
+                        seen_mask = valid_comp[cv_y, cu]
+                        if np.any(seen_mask):
+                            from scipy.spatial import cKDTree  # noqa: PLC0415
+
+                            seen_pts = np.asarray(pts3d[seen_mask], dtype=np.float64)
+                            seen_cols = img[cv_y[seen_mask], cu[seen_mask]]
+                            seen_tree = cKDTree(seen_pts)
+                    if seen_tree is not None and seen_cols is not None:
+                        in_box = (cu >= x) & (cu < x + bw) & (cv_y >= y) & (cv_y < y + bh)
+                        cand_idx = np.nonzero(in_box)[0]
+                        cand_idx = cand_idx[labels[cv_y[cand_idx], cu[cand_idx]] == lbl]
+                        if len(cand_idx):
+                            q = np.asarray(pts3d[cand_idx], dtype=np.float64).mean(axis=0)
+                            k_nn = min(16, len(seen_cols))
+                            _, nn = seen_tree.query(q, k=k_nn)
+                            nn = np.atleast_1d(nn)
+                            fill_rgb = np.median(seen_cols[nn], axis=0).astype(np.uint8)
+                img[y0:y1, x0:x1][blob] = fill_rgb
+
+    # Final gutter cleanup so bilinear filtering never samples stray chart-edge magenta.
+    rem = _magenta_mask_rgb(img)
+    if np.any(rem):
+        non_mag = (~rem) & (img.max(axis=2) > 15)
+        global_med = np.median(img[non_mag], axis=0).astype(np.uint8) if np.any(non_mag) else default_clay
+        num_labels, labels, stats, _ = cv2.connectedComponentsWithStats(rem.astype(np.uint8), connectivity=8)
+        for lbl in range(1, num_labels):
+            x, y, bw, bh, _ = stats[lbl]
+            x0 = max(0, int(x) - 8)
+            y0 = max(0, int(y) - 8)
+            x1 = min(W, int(x + bw) + 8)
+            y1 = min(H, int(y + bh) + 8)
+            blob = (labels[y0:y1, x0:x1] == lbl)
+            crop = img[y0:y1, x0:x1]
+            valid_here = (~_magenta_mask_rgb(crop)) & (crop.max(axis=2) > 15)
+            if np.any(valid_here):
+                crop_safe = crop.copy()
+                fill_local = np.median(crop[valid_here], axis=0).astype(np.uint8)
+                crop_safe[crop_safe.max(axis=2) <= 15] = fill_local
+                inpainted = cv2.inpaint(crop_safe, blob.astype(np.uint8) * 255, 3, cv2.INPAINT_TELEA)
+                crop[blob] = inpainted[blob]
+            else:
+                crop[blob] = global_med
+        # Hard guarantee: replace any pixel still triggering sentinel threshold.
+        still = _magenta_mask_rgb(img)
+        if np.any(still):
+            img[still] = global_med
+
+    after_px = int(_magenta_mask_rgb(img).sum())
+    dst_atlas_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = dst_atlas_path.with_name(dst_atlas_path.name + ".tmp")
+    Image.fromarray(img, mode="RGB").save(tmp, format="JPEG", quality=95, subsampling=0)
+    os.replace(tmp, dst_atlas_path)
+    return {"magenta_before_px": before_px, "magenta_after_px": after_px}
+
+
+def _split_and_export_textured_sherds(
+    textured_obj: Path,
+    V_all: Any,
+    comp_ranges: Sequence[tuple[str, int, int]],
+    scale_factor: float,
+    out_dir: Path,
+    patched_dir: Path,
+) -> tuple[dict[str, dict[str, Path]], dict[str, Any]]:
+    """Split scene-textured OBJ back per sherd, inpaint magenta per chart, scale to mm."""
+    import numpy as np  # noqa: PLC0415
+
+    parsed = _parse_textured_obj_with_materials(textured_obj)
+    V_obj = parsed["V"]
+    VT = parsed["VT"]
+    F = parsed["F"]
+    FT = parsed["FT"]
+    FM = parsed["FM"]
+    if len(V_obj) == 0 or len(F) == 0:
+        raise RuntimeError(f"textured OBJ is empty: {textured_obj}")
+
+    # Resolve source MTL and all material atlases.
+    mtl_src: Path | None = None
+    for name in parsed["mtllibs"]:
+        cand = Path(name)
+        if not cand.is_absolute():
+            cand = textured_obj.parent / cand
+        if cand.is_file():
+            mtl_src = cand
+            break
+    if mtl_src is None:
+        cand = textured_obj.with_suffix(".mtl")
+        if cand.is_file():
+            mtl_src = cand
+    if mtl_src is None:
+        raise RuntimeError(f"textured MTL missing beside {textured_obj}")
+    mat_atlases = _parse_mtl_materials(mtl_src)
+    if not mat_atlases:
+        _, fallback_atlas = find_mtl_and_atlas(textured_obj)
+        if fallback_atlas is None or not fallback_atlas.is_file():
+            raise RuntimeError(f"no map_Kd atlas found in {mtl_src}")
+        mat_atlases = {FM[0] if FM else "material_0": fallback_atlas}
+
+    # Map each OBJ vertex to its component index.
+    stem_list = [stem for stem, _, _ in comp_ranges]
+    v_comp = np.empty(len(V_all), dtype=np.int32)
+    for idx, (_, start, end) in enumerate(comp_ranges):
+        v_comp[start:end] = idx
+
+    if len(V_obj) == len(V_all) and float(np.max(np.abs(V_obj - V_all))) < 1e-3:
+        obj_comp = v_comp
+        mapping_mode = "direct"
+    else:
+        from scipy.spatial import cKDTree  # noqa: PLC0415
+
+        tree = cKDTree(V_all)
+        _, nn = tree.query(V_obj, k=1)
+        obj_comp = v_comp[np.asarray(nn, dtype=np.int64)]
+        mapping_mode = "kdtree"
+
+    # Assign each triangle to the majority component of its three vertices.
+    fc = obj_comp[F]
+    face_comp = np.where((fc[:, 1] == fc[:, 2]), fc[:, 1], fc[:, 0])
+    fm_arr = np.asarray(FM, dtype=object)
+
+    out_dir.mkdir(parents=True, exist_ok=True)
+    # Build stable atlas_00.jpg names for unique atlas source files.
+    mat_to_clean_name: dict[str, str] = {}
+    atlas_src_to_name: dict[Path, str] = {}
+    atlas_src_mats: dict[Path, list[str]] = {}
+    for mat_name in sorted(mat_atlases.keys()):
+        src = mat_atlases[mat_name]
+        if not src.is_file():
+            raise RuntimeError(f"atlas missing for material {mat_name}: {src}")
+        resolved = src.resolve()
+        if resolved not in atlas_src_to_name:
+            idx = len(atlas_src_to_name)
+            atlas_src_to_name[resolved] = f"atlas_{idx:02d}.jpg"
+            atlas_src_mats[resolved] = []
+        atlas_src_mats[resolved].append(mat_name)
+        mat_to_clean_name[mat_name] = atlas_src_to_name[resolved]
+
+    # Group faces by atlas and component for safe chart-isolated magenta inpainting.
+    mag_before_total = 0
+    mag_after_total = 0
+    for resolved_src, out_name in atlas_src_to_name.items():
+        mats_here = set(atlas_src_mats[resolved_src])
+        mat_mask = np.array([m in mats_here for m in fm_arr], dtype=bool)
+        comp_uvs: dict[str, Any] = {}
+        comp_3d: dict[str, Any] = {}
+        for ci, stem in enumerate(stem_list):
+            sel = mat_mask & (face_comp == ci)
+            if not np.any(sel):
+                continue
+            ft_sel = FT[sel]
+            valid_uv = (ft_sel >= 0).all(axis=1) & (ft_sel < len(VT)).all(axis=1)
+            if not np.any(valid_uv):
+                continue
+            f_sel = F[sel][valid_uv]
+            comp_uvs[stem] = VT[ft_sel[valid_uv]]
+            comp_3d[stem] = V_obj[f_sel].mean(axis=1)
+        astats = _inpaint_atlas_per_component(resolved_src, out_dir / out_name, comp_uvs, comp_3d)
+        mag_before_total += astats["magenta_before_px"]
+        mag_after_total += astats["magenta_after_px"]
+
+    # Export per-component mm-scaled OBJ, MTL and scale sidecar.
+    exported: dict[str, dict[str, Path]] = {}
+    scale_f = float(scale_factor)
+    for ci, stem in enumerate(stem_list):
+        sel = np.nonzero(face_comp == ci)[0]
+        if len(sel) == 0:
+            continue
+        f_sub = F[sel]
+        ft_sub = FT[sel]
+        mats_sub = fm_arr[sel]
+        used_v, inv_v = np.unique(f_sub.reshape(-1), return_inverse=True)
+        inv_v = inv_v.reshape((-1, 3)) + 1
+        has_vt = bool(len(VT) > 0 and (ft_sub >= 0).all() and (ft_sub < len(VT)).all())
+        if has_vt:
+            used_vt, inv_vt = np.unique(ft_sub.reshape(-1), return_inverse=True)
+            inv_vt = inv_vt.reshape((-1, 3)) + 1
+        else:
+            used_vt = np.zeros(0, dtype=np.int64)
+            inv_vt = np.zeros_like(inv_v)
+
+        obj_dst = out_dir / f"{stem}_patched.obj"
+        mtl_dst = out_dir / f"{stem}_patched.mtl"
+        used_mats = sorted({str(m) for m in mats_sub})
+        first_atlas = out_dir / mat_to_clean_name.get(used_mats[0], next(iter(mat_to_clean_name.values())))
+
+        mtl_lines: list[str] = []
+        for mat_name in used_mats:
+            clean_atlas = mat_to_clean_name.get(mat_name, next(iter(mat_to_clean_name.values())))
+            mtl_lines += [
+                f"newmtl {mat_name}",
+                "Ka 1.000000 1.000000 1.000000",
+                "Kd 1.000000 1.000000 1.000000",
+                "Ks 0.000000 0.000000 0.000000",
+                f"map_Kd {clean_atlas}",
+                "",
+            ]
+        mtl_tmp = mtl_dst.with_name(mtl_dst.name + ".tmp")
+        mtl_tmp.write_text("\n".join(mtl_lines), encoding="utf-8")
+        os.replace(mtl_tmp, mtl_dst)
+
+        obj_tmp = obj_dst.with_name(obj_dst.name + ".tmp")
+        with obj_tmp.open("w", encoding="utf-8", newline="\n") as fh:
+            fh.write(f"mtllib {mtl_dst.name}\n")
+            v_mm = V_obj[used_v] * scale_f
+            for row in v_mm:
+                fh.write(f"v {row[0]:.6g} {row[1]:.6g} {row[2]:.6g}\n")
+            if has_vt:
+                vt_used = VT[used_vt]
+                for row in vt_used:
+                    fh.write(f"vt {row[0]:.6f} {row[1]:.6f}\n")
+            for mat_name in used_mats:
+                fh.write(f"usemtl {mat_name}\n")
+                m_idx = np.nonzero(mats_sub == mat_name)[0]
+                if has_vt:
+                    for k in m_idx:
+                        a, b, c = inv_v[k]
+                        ta, tb, tc = inv_vt[k]
+                        fh.write(f"f {a}/{ta} {b}/{tb} {c}/{tc}\n")
+                else:
+                    for k in m_idx:
+                        a, b, c = inv_v[k]
+                        fh.write(f"f {a} {b} {c}\n")
+        os.replace(obj_tmp, obj_dst)
+
+        src_scale = patched_dir / f"{stem}_patched.scale.json"
+        if src_scale.is_file():
+            shutil.copy2(src_scale, out_dir / f"{stem}_patched.scale.json")
+        exported[stem] = {"obj": obj_dst, "mtl": mtl_dst, "atlas": first_atlas}
+
+    stats = {
+        "n_sherds_textured": len(exported),
+        "n_atlases": len(atlas_src_to_name),
+        "mapping_mode": mapping_mode,
+        "magenta_before_px": mag_before_total,
+        "magenta_after_px": mag_after_total,
+    }
+    return exported, stats
+
+
+def _render_textured_sherds_overview(
+    textured_dir: Path,
+    sherds: Sequence[SherdQA],
+    target: Path,
+) -> bool:
+    """Render a multi-panel RGB overview of all non-plate textured sherds."""
+    clay = [s for s in sherds if not s.is_plate_guess and s.textured_obj]
+    if not clay:
+        return False
+    try:
+        import numpy as np  # noqa: PLC0415
+        import matplotlib  # noqa: PLC0415
+
+        matplotlib.use("Agg", force=True)
+        import matplotlib.pyplot as plt  # noqa: PLC0415
+        from PIL import Image  # noqa: PLC0415
+
+        atlas_cache: dict[Path, Any] = {}
+        n = len(clay)
+        cols = min(4, max(1, int(math.ceil(math.sqrt(n)))))
+        rows = int(math.ceil(n / cols))
+        fig, axes = plt.subplots(rows, cols, figsize=(3.8 * cols, 3.6 * rows), dpi=110)
+        axes_flat = list(np.atleast_1d(axes).reshape(-1))
+        for ax in axes_flat[n:]:
+            ax.axis("off")
+
+        for ax, s in zip(axes_flat, clay):
+            obj_name = Path(s.textured_obj or "").name
+            obj_path = textured_dir / obj_name
+            if not obj_path.is_file():
+                ax.set_title(f"{s.sherd_id} (missing)")
+                ax.axis("off")
+                continue
+            parsed = _parse_textured_obj_with_materials(obj_path)
+            V, F, FT, VT, FM = parsed["V"], parsed["F"], parsed["FT"], parsed["VT"], parsed["FM"]
+            if len(V) == 0 or len(F) == 0:
+                ax.set_title(f"{s.sherd_id} (empty)")
+                ax.axis("off")
+                continue
+            mtl_path = obj_path.with_suffix(".mtl")
+            mats = _parse_mtl_materials(mtl_path)
+            face_rgb = np.full((len(F), 3), 160, dtype=np.uint8)
+            valid_uv = (FT >= 0).all(axis=1) & (FT < len(VT)).all(axis=1) if len(FT) else np.zeros(0, dtype=bool)
+            mag_faces = 0
+            if np.any(valid_uv):
+                for mat_name, apath in mats.items():
+                    if not apath.is_file():
+                        continue
+                    if apath not in atlas_cache:
+                        with Image.open(apath) as im:
+                            atlas_cache[apath] = np.asarray(im.convert("RGB"), dtype=np.uint8)
+                    img = atlas_cache[apath]
+                    H, W = img.shape[:2]
+                    sel = valid_uv & np.array([m == mat_name for m in FM], dtype=bool)
+                    if not np.any(sel):
+                        continue
+                    uvs = VT[FT[sel]]
+                    xs = np.clip(np.round(uvs[:, :, 0].mean(axis=1) * W).astype(np.int64), 0, W - 1)
+                    ys = np.clip(np.round((1.0 - uvs[:, :, 1].mean(axis=1)) * H).astype(np.int64), 0, H - 1)
+                    cols_rgb = img[ys, xs]
+                    face_rgb[sel] = cols_rgb
+                    mag_faces += int(_magenta_mask_rgb(cols_rgb).sum())
+            mag_pct = 100.0 * mag_faces / max(1, len(F))
+            # Project onto the two widest PCA axes so the sherd faces the camera.
+            pts = V[F].mean(axis=1)
+            rel = pts - pts.mean(axis=0)
+            try:
+                _, _, vt = np.linalg.svd(rel, full_matrices=False)
+                px = rel @ vt[0]
+                py = rel @ vt[1]
+                pz = rel @ vt[2]
+            except Exception:
+                px, py, pz = rel[:, 0], rel[:, 1], rel[:, 2]
+            step = max(1, len(pts) // 15000)
+            px, py, pz, cc = px[::step], py[::step], pz[::step], face_rgb[::step] / 255.0
+            order = np.argsort(pz)
+            ax.scatter(px[order], py[order], c=cc[order], s=1.6, marker="s", edgecolors="none")
+            ax.set_aspect("equal", adjustable="datalim")
+            ax.set_xticks([])
+            ax.set_yticks([])
+            ax.set_title(f"{s.sherd_id} (mag {mag_pct:.2f}%)", fontsize=9)
+        fig.suptitle("Clean seam-leveled textured sherds (magenta inpainted)", fontsize=11)
+        fig.tight_layout()
+        target.parent.mkdir(parents=True, exist_ok=True)
+        fig.savefig(target, bbox_inches="tight")
+        plt.close(fig)
+        return True
+    except Exception:
+        return False
 
 
 # --------------------------------------------------------------------------- depth cleanup
@@ -1233,6 +1790,8 @@ def _planned_commands(
     scaled_obj = texture_final / "refined_textured_mm.obj"
     split_dir = work / "split_sherds_mm"
     patched_dir = work / "patched"
+    sherd_texture_work = work / "sherd_texture_work"
+    textured_sherds_dir = work / "textured_sherds"
     factor = scale_factor if scale_factor is not None else 1.0
     pfactor = patch_factor if patch_factor is not None else 1.0
     lines: list[str] = []
@@ -1268,6 +1827,16 @@ def _planned_commands(
         if config_path:
             patch_cmd += ["--config", str(config_path)]
         lines.append("[dry-run] " + shlex.join(patch_cmd))
+    if start <= 3:
+        lines.append("[dry-run] " + shlex.join([
+            tools["texture_mesh"], "-w", str(sherd_texture_work),
+            "-i", str(texture_work / "cameras.mvs"),
+            "-m", str(sherd_texture_work / "patched_scene_source.ply"),
+            "-o", str(sherd_texture_work / "patched_scene_textured.obj"),
+            "--export-type", "obj",
+            *CLEAN_TEXTURE_FLAGS,
+        ]))
+        lines.append(f"[dry-run] split + magenta-inpaint + scale -> {textured_sherds_dir} (removes {sherd_texture_work})")
     lines.append("[dry-run] QA renders -> " + str(run_dir / "out" / "renders"))
     lines.append("[dry-run] atomic write " + str(run_dir / "out" / "qa_manifest.json") + " and " + str(run_dir / "out" / "run_summary.json"))
     if cleanup_enabled:
@@ -1303,6 +1872,8 @@ def run_postprocess(
     texture_final = work / "texture_mm_final"
     split_dir = work / "split_sherds_mm"
     patched_dir = work / "patched"
+    sherd_texture_work = work / "sherd_texture_work"
+    textured_sherds_dir = work / "textured_sherds"
     out_dir = run_root / "out"
     renders_dir = out_dir / "renders"
     records_dir = out_dir / "records"
@@ -1468,9 +2039,88 @@ def run_postprocess(
             if patch_rc == 3:
                 gate_messages.append("patch_clamp_holes.py exit 3: clean rollback on one or more holes (NEEDS_EYE)")
         else:
-            # Resuming directly at QA: read the existing patch report exit code if any.
+            # Resuming directly at retexture/QA: read the existing patch report exit code if any.
             patch_json_probe = sorted(patched_dir.glob("*_patched.json")) if patched_dir.is_dir() else []
             patch_rc = 3 if (patch_json_probe and any((_load_json(p) or {}).get("failed_defects") for p in patch_json_probe)) else 0
+
+        # ---------------- clean per-sherd retexture stage ----------------
+        if start <= STAGE_ORDER.index("retexture"):
+            has_dense_images = (dense / "images").is_dir() and any(
+                p.is_file() for p in (dense / "images").iterdir()
+            )
+            if not has_dense_images:
+                if from_stage == "retexture":
+                    msg = f"HARD STOP: dense/images missing for --from retexture ({dense / 'images'})"
+                    gate_messages.append(msg)
+                    print(msg, file=sys.stderr)
+                    _write_failure_summary(run_root, capture or "", gate_messages, from_stage, scale_doc, scale_factor)
+                    return 1
+                gate_messages.append("sherd_texture skipped: dense/images missing")
+            else:
+                patched_for_tex = sorted(p for p in patched_dir.glob("sherd_*_patched.ply") if p.is_file()) if patched_dir.is_dir() else []
+                if not patched_for_tex:
+                    msg = f"HARD STOP: no patched sherd PLYs found in {patched_dir}"
+                    gate_messages.append(msg)
+                    print(msg, file=sys.stderr)
+                    _write_failure_summary(run_root, capture or "", gate_messages, from_stage, scale_doc, scale_factor)
+                    return 1
+                texture_work.mkdir(parents=True, exist_ok=True)
+                sherd_texture_work.mkdir(parents=True, exist_ok=True)
+                _stage_texture_images(dense, texture_work / "images")
+                cameras_mvs = texture_work / "cameras.mvs"
+                if not cameras_mvs.is_file() or cameras_mvs.stat().st_size == 0:
+                    interface_cmd = [
+                        tools["interface_colmap"], "-w", str(texture_work), "-i", str(dense),
+                        "-o", str(cameras_mvs),
+                        "--image-folder", str(texture_work / "images"), "--max-threads", "8",
+                    ]
+                    proc = _run_command(interface_cmd, cwd=config.REPO_ROOT)
+                    if proc.returncode != 0:
+                        msg = f"HARD STOP: InterfaceCOLMAP (retexture) exited {proc.returncode}"
+                        gate_messages.append(msg)
+                        print(msg, file=sys.stderr)
+                        _write_failure_summary(run_root, capture or "", gate_messages, from_stage, scale_doc, scale_factor)
+                        return 1
+                combined_ply = sherd_texture_work / "patched_scene_source.ply"
+                combined_obj = sherd_texture_work / "patched_scene_textured.obj"
+                V_all, comp_ranges = _write_combined_unscaled_ply(patched_for_tex, float(scale_factor), combined_ply)
+                retex_cmd = [
+                    tools["texture_mesh"], "-w", str(sherd_texture_work),
+                    "-i", str(cameras_mvs),
+                    "-m", str(combined_ply),
+                    "-o", str(combined_obj),
+                    "--export-type", "obj",
+                    *CLEAN_TEXTURE_FLAGS,
+                ]
+                proc = _run_command(retex_cmd, cwd=config.REPO_ROOT)
+                if proc.returncode != 0:
+                    msg = f"HARD STOP: TextureMesh (retexture) exited {proc.returncode}"
+                    gate_messages.append(msg)
+                    print(msg + ((proc.stderr or proc.stdout or "").strip() and ": " + (proc.stderr or proc.stdout or "").strip()[:500]), file=sys.stderr)
+                    _write_failure_summary(run_root, capture or "", gate_messages, from_stage, scale_doc, scale_factor)
+                    return 1
+                _, r_atlas = find_mtl_and_atlas(combined_obj)
+                if r_atlas is None or not r_atlas.is_file() or r_atlas.stat().st_size == 0:
+                    msg = "HARD STOP: retexture atlas missing or empty" + (f": {r_atlas}" if r_atlas else "")
+                    gate_messages.append(msg)
+                    print(msg, file=sys.stderr)
+                    _write_failure_summary(run_root, capture or "", gate_messages, from_stage, scale_doc, scale_factor)
+                    return 1
+                exported_tex, tex_stats = _split_and_export_textured_sherds(
+                    combined_obj, V_all, comp_ranges, float(scale_factor), textured_sherds_dir, patched_dir,
+                )
+                if not exported_tex:
+                    msg = "HARD STOP: retexture exported 0 sherds"
+                    gate_messages.append(msg)
+                    print(msg, file=sys.stderr)
+                    _write_failure_summary(run_root, capture or "", gate_messages, from_stage, scale_doc, scale_factor)
+                    return 1
+                shutil.rmtree(sherd_texture_work, ignore_errors=True)
+                gate_messages.append(
+                    f"retexture: {tex_stats['n_sherds_textured']} component(s), "
+                    f"{tex_stats['n_atlases']} atlas(es), map={tex_stats['mapping_mode']}, "
+                    f"magenta px {tex_stats['magenta_before_px']}->{tex_stats['magenta_after_px']}"
+                )
 
         # ---------------- QA / manifests ----------------
         out_dir.mkdir(parents=True, exist_ok=True)
@@ -1561,6 +2211,15 @@ def run_postprocess(
                 int(before_stats.get("vertices", 0)),
                 patch_doc,
             )
+            tex_obj_path = textured_sherds_dir / f"{stem}_patched.obj"
+            tex_mtl_path = textured_sherds_dir / f"{stem}_patched.mtl"
+            tex_atlas_path: Path | None = None
+            if tex_mtl_path.is_file():
+                tex_mats = _parse_mtl_materials(tex_mtl_path)
+                if tex_mats:
+                    cand_a = next(iter(tex_mats.values()))
+                    if cand_a.is_file():
+                        tex_atlas_path = cand_a
             sherd = SherdQA(
                 sherd_id=sherd_id,
                 stem=stem,
@@ -1570,6 +2229,9 @@ def run_postprocess(
                 badge_reasons=reasons,
                 before_ply=_relpath(before, run_root),
                 patched_ply=_relpath(patched_ply, run_root) if patched_ply.is_file() else None,
+                textured_obj=_relpath(tex_obj_path, run_root) if tex_obj_path.is_file() else None,
+                textured_mtl=_relpath(tex_mtl_path, run_root) if tex_mtl_path.is_file() else None,
+                textured_atlas=_relpath(tex_atlas_path, run_root) if tex_atlas_path is not None else None,
                 scale_json=_relpath(patched_scale_json, run_root) if patched_scale_json.is_file() else None,
                 patch_json=_relpath(patch_json_path, run_root) if patch_json_path.is_file() else None,
                 vertices_before=int(before_stats.get("vertices", 0)),
@@ -1606,6 +2268,9 @@ def run_postprocess(
             defects_summary.total_skipped_magenta += len(pdata["skipped_magenta"])
 
         scene_renders = render_scene_plots(run_root, renders_dir)
+        tex_overview = renders_dir / "textured_sherds_overview.png"
+        if textured_sherds_dir.is_dir() and _render_textured_sherds_overview(textured_sherds_dir, sherds, tex_overview):
+            scene_renders.textured_overview = f"out/renders/{tex_overview.name}"
         if any(s.badge == "NEEDS_EYE" for s in sherds) or patch_rc == 3:
             overall_badge = "NEEDS_EYE"
         elif any(s.badge == "FAIL" for s in sherds):

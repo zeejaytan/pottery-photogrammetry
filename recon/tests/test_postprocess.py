@@ -626,6 +626,129 @@ class PostprocessTests(unittest.TestCase):
             self.assertEqual(s1.badge, "NEEDS_EYE")
             self.assertTrue(any("suspected_wing_mismatch" in r and "recon isolate" in r for r in s1.badge_reasons))
 
+    def test_retexture_stage_inpainting_export_and_cleanup(self):
+        with tempfile.TemporaryDirectory() as td:
+            run = Path(td) / "run"
+            make_scale(run, {"accepted": True, "mm_per_unit": 10.0, "mode": "blue", "source": "blue plate", "units": "millimetres"})
+            dense = run / "work" / "dense"
+            (dense / "images").mkdir(parents=True, exist_ok=True)
+            (dense / "masks" / "openmvs").mkdir(parents=True, exist_ok=True)
+            Image.new("RGB", (8, 8), (180, 120, 80)).save(dense / "images" / "DSC_0001.JPG")
+            Image.new("L", (8, 8), 255).save(dense / "masks" / "openmvs" / "DSC_0001.mask.png")
+            (dense / "scene_refined_mesh.ply").write_bytes(b"ply\n" + b"0" * 1_100_000)
+            tex_work = run / "work" / "texture_cpu_work"
+            tex_work.mkdir(parents=True, exist_ok=True)
+            (tex_work / "cameras.mvs").write_bytes(b"mvs")
+            make_textured_box(run)
+
+            # Create 1 clay sherd (x in 0..10) and 1 plate (x in 200..245) in work/patched.
+            split_dir = run / "work" / "split_sherds_mm"
+            patched_dir = run / "work" / "patched"
+            split_dir.mkdir(parents=True, exist_ok=True)
+            patched_dir.mkdir(parents=True, exist_ok=True)
+            clay_v = [(0, 0, 0), (10, 0, 0), (0, 10, 0), (0, 0, 10)]
+            clay_f = [(0, 1, 2), (0, 1, 3), (1, 2, 3), (0, 2, 3)]
+            plate_v = [(200, 0, 0), (245, 0, 0), (245, 210, 0), (200, 210, 0),
+                       (200, 0, 156), (245, 0, 156), (245, 210, 156), (200, 210, 156)]
+            for stem, vv, ff in (("sherd_01_comp000", clay_v, clay_f), ("sherd_02_comp001", plate_v, BOX_F_OPEN)):
+                write_ascii_ply(split_dir / f"{stem}.ply", vv, ff)
+                write_ascii_ply(patched_dir / f"{stem}_patched.ply", vv, ff)
+                (patched_dir / f"{stem}_patched.scale.json").write_text(json.dumps({"units": "millimetres", "mm_per_unit": 10.0}), encoding="utf-8")
+                (patched_dir / f"{stem}_patched.json").write_text(json.dumps({"defects": []}), encoding="utf-8")
+            (split_dir / "manifest.json").write_text(json.dumps({"summary": {"kept_components": 2}}), encoding="utf-8")
+
+            calls = []
+
+            def fake_run(cmd, **kwargs):
+                calls.append(list(cmd))
+                if "TextureMesh" in str(cmd[0]):
+                    out_obj = Path(cmd[cmd.index("-o") + 1])
+                    out_obj.parent.mkdir(parents=True, exist_ok=True)
+                    # Build a 64x64 atlas: left half clay (180,120,80) with a magenta spot;
+                    # right half bright blue plate (20,70,220).
+                    atlas_arr = np.zeros((64, 64, 3), dtype=np.uint8)
+                    atlas_arr[:, :32] = (180, 120, 80)
+                    atlas_arr[10:22, 10:22] = (255, 0, 255)  # sentinel magenta inside clay chart
+                    atlas_arr[:, 32:] = (20, 70, 220)        # blue plate chart
+                    atlas_arr[2:5, 60:63] = (255, 0, 255)    # stray gutter/edge magenta
+                    atlas_path = out_obj.with_name(out_obj.stem + "_material_00_map_Kd.jpg")
+                    Image.fromarray(atlas_arr, mode="RGB").save(atlas_path, format="JPEG", quality=95)
+                    mtl_path = out_obj.with_suffix(".mtl")
+                    mtl_path.write_text(f"newmtl material_0\nKa 1 1 1\nKd 1 1 1\nmap_Kd {atlas_path.name}\n", encoding="utf-8")
+                    # Unscaled vertices = mm / 10.0
+                    lines = [f"mtllib {mtl_path.name}"]
+                    for x, y, z in clay_v + plate_v:
+                        lines.append(f"v {x/10.0} {y/10.0} {z/10.0}")
+                    # Clay UV covers [0.05..0.45, 0.05..0.95] (inside left half).
+                    # Plate UV covers [0.55..0.95, 0.05..0.95] (inside right half).
+                    lines += [
+                        "vt 0.05 0.05", "vt 0.45 0.05", "vt 0.45 0.95", "vt 0.05 0.95",
+                        "vt 0.55 0.05", "vt 0.95 0.05", "vt 0.95 0.95", "vt 0.55 0.95",
+                        "usemtl material_0",
+                    ]
+                    for f in clay_f:
+                        lines.append(f"f {f[0]+1}/{(f[0]%4)+1} {f[1]+1}/{(f[1]%4)+1} {f[2]+1}/{(f[2]%4)+1}")
+                    for f in BOX_F_OPEN:
+                        lines.append(f"f {f[0]+5}/{(f[0]%4)+5} {f[1]+5}/{(f[1]%4)+5} {f[2]+5}/{(f[2]%4)+5}")
+                    out_obj.write_text("\n".join(lines) + "\n", encoding="utf-8")
+                    return SimpleNamespace(returncode=0, stdout="", stderr="")
+                return SimpleNamespace(returncode=0, stdout="", stderr="")
+
+            with mock.patch.object(postprocess.subprocess, "run", side_effect=fake_run):
+                rc = postprocess.main(["--run-dir", str(run), "--from", "retexture", "--capture", "17062025/A04"])
+            self.assertEqual(rc, 0)
+            self.assertEqual(len(calls), 1)
+            tex_cmd = calls[0]
+            self.assertIn("--global-seam-leveling", tex_cmd)
+            self.assertEqual(tex_cmd[tex_cmd.index("--global-seam-leveling") + 1], "1")
+            self.assertIn("--local-seam-leveling", tex_cmd)
+            self.assertEqual(tex_cmd[tex_cmd.index("--local-seam-leveling") + 1], "1")
+            self.assertIn("--ignore-mask-label", tex_cmd)
+            self.assertEqual(tex_cmd[tex_cmd.index("--ignore-mask-label") + 1], "0")
+
+            # Temp work dir cleaned up
+            self.assertFalse((run / "work" / "sherd_texture_work").exists())
+
+            tex_dir = run / "work" / "textured_sherds"
+            atlas_clean = tex_dir / "atlas_00.jpg"
+            self.assertTrue(atlas_clean.is_file())
+            clean_rgb = np.asarray(Image.open(atlas_clean).convert("RGB"))
+            # 0 magenta pixels remaining anywhere in atlas
+            self.assertEqual(int(postprocess._magenta_mask_rgb(clean_rgb).sum()), 0)
+            # Inpainted spot inside clay chart stayed clay-colored, not blue plate!
+            patch_px = clean_rgb[40:48, 12:20].mean(axis=(0, 1))
+            self.assertGreater(float(patch_px[0]), float(patch_px[2]))  # R > B (clay, not blue)
+
+            # Per-sherd OBJ, MTL, scale.json exist and OBJ is scaled back to mm
+            s1_obj = tex_dir / "sherd_01_comp000_patched.obj"
+            s1_mtl = tex_dir / "sherd_01_comp000_patched.mtl"
+            self.assertTrue(s1_obj.is_file())
+            self.assertTrue(s1_mtl.is_file())
+            self.assertTrue((tex_dir / "sherd_01_comp000_patched.scale.json").is_file())
+            v_lines = [ln.split() for ln in s1_obj.read_text(encoding="utf-8").splitlines() if ln.startswith("v ")]
+            max_coord = max(abs(float(tok)) for row in v_lines for tok in row[1:4])
+            self.assertAlmostEqual(max_coord, 10.0, places=2)
+
+            manifest = QAManifest.model_validate(json.loads((run / "out" / "qa_manifest.json").read_text(encoding="utf-8")))
+            s1 = next(s for s in manifest.sherds if s.sherd_id == "sherd_01")
+            self.assertEqual(s1.textured_obj, "work/textured_sherds/sherd_01_comp000_patched.obj")
+            self.assertEqual(s1.textured_mtl, "work/textured_sherds/sherd_01_comp000_patched.mtl")
+            self.assertEqual(s1.textured_atlas, "work/textured_sherds/atlas_00.jpg")
+            self.assertEqual(manifest.scene_renders.textured_overview, "out/renders/textured_sherds_overview.png")
+            self.assertTrue((run / "out" / "renders" / "textured_sherds_overview.png").is_file())
+
+    def test_explicit_retexture_hard_stops_without_dense_images(self):
+        with tempfile.TemporaryDirectory() as td:
+            run = Path(td) / "run"
+            make_scale(run)
+            make_dense(run, dmaps=1)
+            make_split_and_patch(run, 1)
+            err = StringIO()
+            with redirect_stderr(err):
+                rc = postprocess.main(["--run-dir", str(run), "--from", "retexture"])
+            self.assertNotEqual(rc, 0)
+            self.assertIn("dense/images missing", err.getvalue())
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -27,9 +27,9 @@ from .schemas import (
     TicketRef,
 )
 
-STAGE_ORDER = ("masks", "sfm", "mvs", "scale", "texture", "split", "patch", "qa")
+STAGE_ORDER = ("masks", "sfm", "mvs", "scale", "texture", "split", "patch", "retexture", "qa")
 FROM_STAGE_CHOICES = STAGE_ORDER
-POST_STAGES = ("texture", "split", "patch", "qa")
+POST_STAGES = ("texture", "split", "patch", "retexture", "qa")
 
 NEW_RUN_SH_REMOTE = "/data/gpfs/projects/punim2657/agent/pr-workspace/scripts/new_run.sh"
 STAGING_REL = "runs/.staging"

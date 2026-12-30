@@ -199,7 +199,7 @@ class SlurmTests(unittest.TestCase):
             "sfm": ("64G", "1:30:00"),
             "mvs": ("48G", "1:00:00"),
             "scale": ("32G", "0:30:00"),
-            "post": ("32G", "0:45:00"),
+            "post": ("32G", "1:15:00"),
         }
         for stage, (mem, time) in expected.items():
             self.assertEqual(table[stage]["mem"], mem)

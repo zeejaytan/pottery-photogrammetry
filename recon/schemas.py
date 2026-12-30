@@ -127,6 +127,9 @@ class SherdQA(BaseModel):
     badge_reasons: list[str] = Field(default_factory=list)
     before_ply: str | None = None
     patched_ply: str | None = None
+    textured_obj: str | None = None
+    textured_mtl: str | None = None
+    textured_atlas: str | None = None
     scale_json: str | None = None
     patch_json: str | None = None
     vertices_before: int = 0
@@ -153,6 +156,7 @@ class SceneRenders(BaseModel):
     sam3_overlays: str | None = None
     plate_fit: list[str] = Field(default_factory=list)
     scene_photo_overview: str | None = None
+    textured_overview: str | None = None
 
 
 class QAManifest(BaseModel):

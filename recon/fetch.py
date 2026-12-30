@@ -53,6 +53,14 @@ def build_fetch_script(
         "      esac",
         "    done",
         "  done",
+        '  if [ -d work/textured_sherds ]; then',
+        '    for f in work/textured_sherds/*; do',
+        '      [ -f "$f" ] || continue',
+        '      case "$f" in',
+        "        *.obj|*.mtl|*.jpg|*.png|*.scale.json) printf '%s\\n' \"$f\" ;;",
+        "      esac",
+        "    done",
+        "  fi",
         "} | tar --exclude=qa_review.json -cf - -T -",
     ]
     return normalize_script("\n".join(lines) + "\n")

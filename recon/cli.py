@@ -48,7 +48,7 @@ def _add_advanced_overrides(parser: argparse.ArgumentParser) -> None:
     parser.add_argument(
         "--from",
         dest="from_stage",
-        choices=["masks", "sfm", "mvs", "scale", "texture", "split", "patch", "qa"],
+        choices=["masks", "sfm", "mvs", "scale", "texture", "split", "patch", "retexture", "qa"],
         default="masks",
         help="start stage (default: masks)",
     )
@@ -95,7 +95,7 @@ def register_resume(subparsers: Any) -> argparse.ArgumentParser:
     parser.add_argument(
         "--from",
         dest="from_stage",
-        choices=["masks", "sfm", "mvs", "scale", "texture", "split", "patch", "qa"],
+        choices=["masks", "sfm", "mvs", "scale", "texture", "split", "patch", "retexture", "qa"],
         default="masks",
         help="stage to resume from (default: masks)",
     )
@@ -171,6 +171,20 @@ def register_isolate(subparsers: Any) -> argparse.ArgumentParser:
     return parser
 
 
+def register_prune(subparsers: Any) -> argparse.ArgumentParser:
+    parser = subparsers.add_parser(
+        "prune",
+        help="dry-run or remove disposable intermediates after conservator sign-off",
+    )
+    parser.add_argument("run_id", help="run id under Photogrammetry/runs/")
+    parser.add_argument("--apply", action="store_true", help="delete whitelisted intermediates after writing prune_index.json")
+    parser.add_argument("--force", action="store_true", help="bypass sign-off requirement (still checks active jobs and keepers)")
+    parser.add_argument("--keep-dense", action="store_true", dest="keep_dense", help="keep scene_dense.ply and scene_dense_mesh.ply")
+    parser.add_argument("--json", action="store_true", dest="json", help="emit schema_version 1.0 JSON")
+    parser.set_defaults(handler=cmd_prune, command_name="prune")
+    return parser
+
+
 def register_ui(subparsers: Any) -> argparse.ArgumentParser:
     parser = subparsers.add_parser(
         "ui", help="launch the local-only web UI bound strictly to 127.0.0.1"
@@ -211,7 +225,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--json", action="store_true", dest="json_global", help="emit JSON")
     parser.add_argument("--dry-run", action="store_true", dest="dry_run_global", help="print plan; never submit")
     parser.add_argument("--verbose", action="store_true", help="verbose diagnostics")
-    subparsers = parser.add_subparsers(dest="command", metavar="{doctor,captures,run,resume,status,fetch,review,isolate,ui}")
+    subparsers = parser.add_subparsers(dest="command", metavar="{doctor,captures,run,resume,status,fetch,review,isolate,prune,ui}")
     register_doctor(subparsers)
     register_captures(subparsers)
     register_run(subparsers)
@@ -220,6 +234,7 @@ def build_parser() -> argparse.ArgumentParser:
     register_fetch(subparsers)
     register_review(subparsers)
     register_isolate(subparsers)
+    register_prune(subparsers)
     register_ui(subparsers)
     return parser
 
@@ -524,6 +539,25 @@ def cmd_resume(args: argparse.Namespace) -> int:
         print(json.dumps(payload, indent=2))
     else:
         print(payload.get("stdout") or format_plan(plan))
+    return 0 if result.get("ok") else 1
+
+
+def cmd_prune(args: argparse.Namespace) -> int:
+    from . import prune as prune_mod
+
+    try:
+        result = prune_mod.prune_run(
+            getattr(args, "run_id", ""),
+            apply=bool(getattr(args, "apply", False)),
+            force=bool(getattr(args, "force", False)),
+            keep_dense=bool(getattr(args, "keep_dense", False)),
+        )
+    except Exception as exc:  # noqa: BLE001
+        return _emit_error(args, exc, command="prune")
+    if _want_json(args):
+        print(json.dumps(result, indent=2))
+    else:
+        print(prune_mod.format_prune_report(result))
     return 0 if result.get("ok") else 1
 
 

@@ -17,7 +17,7 @@ SLURM_DEFAULTS: dict[str, dict[str, str]] = {
     "sfm": {"mem": "64G", "time": "1:30:00"},
     "mvs": {"mem": "48G", "time": "1:00:00"},
     "scale": {"mem": "32G", "time": "0:30:00"},
-    "post": {"mem": "32G", "time": "0:45:00"},
+    "post": {"mem": "32G", "time": "1:15:00"},
     # Optional stages, only generated when --with-colmap-mesh / --with-milo is set.
     "colmap_mesh": {"mem": "64G", "time": "1:30:00"},
     "milo": {"mem": "64G", "time": "2:00:00"},
@@ -61,6 +61,7 @@ def resources_for(stage: str, *, partition: str | None = None) -> dict[str, Any]
             "texture": "post",
             "split": "post",
             "patch": "post",
+            "retexture": "post",
             "qa": "post",
         }
         key = aliases.get(key, key)
