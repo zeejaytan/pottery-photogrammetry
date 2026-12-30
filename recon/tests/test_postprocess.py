@@ -699,6 +699,7 @@ class PostprocessTests(unittest.TestCase):
             self.assertEqual(rc, 0)
             self.assertEqual(len(calls), 1)
             tex_cmd = calls[0]
+            self.assertEqual(tex_cmd[tex_cmd.index("-w") + 1], str(tex_work))
             self.assertIn("--global-seam-leveling", tex_cmd)
             self.assertEqual(tex_cmd[tex_cmd.index("--global-seam-leveling") + 1], "1")
             self.assertIn("--local-seam-leveling", tex_cmd)

@@ -1829,7 +1829,7 @@ def _planned_commands(
         lines.append("[dry-run] " + shlex.join(patch_cmd))
     if start <= 3:
         lines.append("[dry-run] " + shlex.join([
-            tools["texture_mesh"], "-w", str(sherd_texture_work),
+            tools["texture_mesh"], "-w", str(texture_work),
             "-i", str(texture_work / "cameras.mvs"),
             "-m", str(sherd_texture_work / "patched_scene_source.ply"),
             "-o", str(sherd_texture_work / "patched_scene_textured.obj"),
@@ -2085,7 +2085,7 @@ def run_postprocess(
                 combined_obj = sherd_texture_work / "patched_scene_textured.obj"
                 V_all, comp_ranges = _write_combined_unscaled_ply(patched_for_tex, float(scale_factor), combined_ply)
                 retex_cmd = [
-                    tools["texture_mesh"], "-w", str(sherd_texture_work),
+                    tools["texture_mesh"], "-w", str(texture_work),
                     "-i", str(cameras_mvs),
                     "-m", str(combined_ply),
                     "-o", str(combined_obj),
