@@ -179,7 +179,8 @@ def register_prune(subparsers: Any) -> argparse.ArgumentParser:
     parser.add_argument("run_id", help="run id under Photogrammetry/runs/")
     parser.add_argument("--apply", action="store_true", help="delete whitelisted intermediates after writing prune_index.json")
     parser.add_argument("--force", action="store_true", help="bypass sign-off requirement (still checks active jobs and keepers)")
-    parser.add_argument("--keep-dense", action="store_true", dest="keep_dense", help="keep scene_dense.ply and scene_dense_mesh.ply")
+    parser.add_argument("--keep-dense", action="store_true", dest="keep_dense", help="keep scene_dense.ply, scene_dense_mesh.ply, and work/dense/*.dmap depth maps")
+    parser.add_argument("--allow-untextured", action="store_true", dest="allow_untextured", help="allow pruning a run without work/textured_sherds/")
     parser.add_argument("--json", action="store_true", dest="json", help="emit schema_version 1.0 JSON")
     parser.set_defaults(handler=cmd_prune, command_name="prune")
     return parser
@@ -551,6 +552,7 @@ def cmd_prune(args: argparse.Namespace) -> int:
             apply=bool(getattr(args, "apply", False)),
             force=bool(getattr(args, "force", False)),
             keep_dense=bool(getattr(args, "keep_dense", False)),
+            allow_untextured=bool(getattr(args, "allow_untextured", False)),
         )
     except Exception as exc:  # noqa: BLE001
         return _emit_error(args, exc, command="prune")

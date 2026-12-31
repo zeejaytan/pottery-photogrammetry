@@ -4,8 +4,10 @@ Dry-run by default: reports exact reclaimable bytes and inodes without deleting 
 With ``--apply``, refuses unless:
   1. the run is signed off (local ``qa_review.json`` ``verdict == "accept"``, Spartan
      ``runs/index.tsv`` ``verdict == "accept"``, or ``--force``),
-  2. no job in ``out/records/recon_jobs.tsv`` is active in ``squeue``,
-  3. keeper deliverables exist and read back cleanly, and
+  2. no job in ``out/records/recon_jobs.tsv`` or ``out/run_summary.json`` is active
+     and both ``squeue`` and (when job IDs exist) ``sacct`` succeed (fail-closed),
+  3. keeper deliverables exist and reopen cleanly (PLY headers, scale JSON, and — unless
+     ``--allow-untextured`` — every sherd's OBJ, MTL, and decoded texture atlas), and
   4. ``out/records/prune_index.json`` has been written atomically and read back from disk.
 """
 
@@ -67,6 +69,7 @@ apply_mode = sys.argv[4] == "1"
 force_mode = sys.argv[5] == "1"
 keep_dense = sys.argv[6] == "1"
 local_accepted = sys.argv[7] == "1"
+allow_untextured = sys.argv[8] == "1"
 
 disposable_rels = [
     "work/dense/images",
@@ -161,40 +164,121 @@ signoff_source = (
     else "none"
 )
 
-# Active job check
-active_jobs = []
+# Read run_summary.json early so we can also collect stage job IDs.
+summary_path = run_dir / "out" / "run_summary.json"
+summary_doc = None
+summary_error = None
+if not summary_path.is_file():
+    summary_error = "missing out/run_summary.json"
+else:
+    try:
+        summary_doc = json.loads(summary_path.read_text(encoding="utf-8"))
+        if not isinstance(summary_doc, dict):
+            summary_error = "invalid out/run_summary.json: top-level JSON is not an object"
+            summary_doc = None
+        elif summary_doc.get("overall_status") == "FAILED":
+            summary_error = "run_summary.json overall_status is FAILED"
+    except Exception as exc:
+        summary_error = f"invalid out/run_summary.json: {exc}"
+
+# Fail-closed Slurm verification (squeue + sacct when job IDs exist)
+jids_set = set()
 jobs_tsv = run_dir / "out" / "records" / "recon_jobs.tsv"
 if jobs_tsv.is_file():
-    jids = []
     for line in jobs_tsv.read_text(encoding="utf-8", errors="replace").splitlines():
         parts = line.strip().split("\t")
         if len(parts) >= 2 and parts[1].isdigit():
-            jids.append(parts[1])
-    if jids:
-        try:
-            proc = subprocess.run(
-                ["squeue", "-h", "-j", ",".join(jids), "-o", "%i %T"],
-                capture_output=True, text=True, timeout=20,
-            )
-            if proc.returncode == 0 and proc.stdout.strip():
-                active_jobs = [ln.strip() for ln in proc.stdout.splitlines() if ln.strip()]
-        except Exception:
-            pass
+            jids_set.add(parts[1])
+if isinstance(summary_doc, dict):
+    stages = summary_doc.get("stages")
+    if isinstance(stages, dict):
+        for st_info in stages.values():
+            if isinstance(st_info, dict):
+                jid_val = st_info.get("job_id")
+                if isinstance(jid_val, str) and jid_val.strip().isdigit():
+                    jids_set.add(jid_val.strip())
+                elif isinstance(jid_val, int):
+                    jids_set.add(str(jid_val))
 
-# Deliverable read-back check (Hard Rule 3)
-keeper_errors = []
-summary_path = run_dir / "out" / "run_summary.json"
-qa_path = run_dir / "out" / "qa_manifest.json"
-if not summary_path.is_file():
-    keeper_errors.append("missing out/run_summary.json")
+active_jobs = []
+active_jobs_seen = set()
+slurm_check_errors = []
+
+
+def _record_active(entry: str):
+    entry = entry.strip()
+    if entry and entry not in active_jobs_seen:
+        active_jobs_seen.add(entry)
+        active_jobs.append(entry)
+
+
+squeue_bin = shutil.which("squeue")
+if squeue_bin is None:
+    slurm_check_errors.append("squeue not found in PATH")
 else:
     try:
-        sdoc = json.loads(summary_path.read_text(encoding="utf-8"))
-        if sdoc.get("overall_status") == "FAILED":
-            keeper_errors.append("run_summary.json overall_status is FAILED")
+        proc = subprocess.run(
+            [squeue_bin, "-h", "--me", "-o", "%i %T %j %Z"],
+            capture_output=True, text=True, timeout=20,
+        )
+        if proc.returncode != 0:
+            detail = (proc.stderr or proc.stdout or "").strip() or f"exit {proc.returncode}"
+            slurm_check_errors.append(f"squeue failed ({proc.returncode}): {detail}")
+        else:
+            run_dir_str = str(run_dir)
+            for ln in proc.stdout.splitlines():
+                ln_s = ln.strip()
+                if not ln_s:
+                    continue
+                parts = ln_s.split(None, 3)
+                jid_tok = parts[0]
+                jid_base = jid_tok.split("_", 1)[0].split(".", 1)[0]
+                if jid_tok in jids_set or jid_base in jids_set or run_id in ln_s or run_dir_str in ln_s:
+                    _record_active(ln_s)
     except Exception as exc:
-        keeper_errors.append(f"invalid out/run_summary.json: {exc}")
+        slurm_check_errors.append(f"squeue error: {exc}")
 
+NON_TERMINAL_PREFIXES = (
+    "PENDING",
+    "RUNNING",
+    "COMPLETING",
+    "CONFIGURING",
+    "RESIZING",
+    "SUSPENDED",
+    "REQUEUED",
+    "STAGE_OUT",
+)
+if jids_set:
+    sacct_bin = shutil.which("sacct")
+    if sacct_bin is None:
+        slurm_check_errors.append("sacct not found in PATH")
+    else:
+        try:
+            proc = subprocess.run(
+                [sacct_bin, "-n", "-X", "-P", "-j", ",".join(sorted(jids_set)), "-o", "JobID,State"],
+                capture_output=True, text=True, timeout=20,
+            )
+            if proc.returncode != 0:
+                detail = (proc.stderr or proc.stdout or "").strip() or f"exit {proc.returncode}"
+                slurm_check_errors.append(f"sacct failed ({proc.returncode}): {detail}")
+            else:
+                for ln in proc.stdout.splitlines():
+                    ln_s = ln.strip()
+                    if not ln_s or "|" not in ln_s:
+                        continue
+                    jid_s, state_s = ln_s.split("|", 1)
+                    state_up = state_s.strip().upper()
+                    if any(state_up.startswith(pref) for pref in NON_TERMINAL_PREFIXES):
+                        _record_active(f"{jid_s.strip()} {state_s.strip()}")
+        except Exception as exc:
+            slurm_check_errors.append(f"sacct error: {exc}")
+
+# Deliverable read-back & reopen check (Hard Rule 3)
+keeper_errors = []
+if summary_error:
+    keeper_errors.append(summary_error)
+
+qa_path = run_dir / "out" / "qa_manifest.json"
 if not qa_path.is_file():
     keeper_errors.append("missing out/qa_manifest.json")
 else:
@@ -209,21 +293,198 @@ if not patched_plys:
     keeper_errors.append("no non-empty work/patched/sherd_*_patched.ply")
 else:
     for ply in patched_plys:
+        try:
+            with ply.open("rb") as fh:
+                header = fh.read(4096)
+            if not header.startswith(b"ply") or b"end_header" not in header:
+                keeper_errors.append(f"invalid PLY header in {ply.name}")
+        except OSError as exc:
+            keeper_errors.append(f"unreadable PLY {ply.name}: {exc}")
         sc = ply.with_name(ply.stem + ".scale.json")
         if not sc.is_file() or sc.stat().st_size == 0:
             keeper_errors.append(f"missing scale sidecar for {ply.name}")
+        else:
+            try:
+                json.loads(sc.read_text(encoding="utf-8"))
+            except Exception as exc:
+                keeper_errors.append(f"invalid scale sidecar {sc.name}: {exc}")
 
+
+def _is_within(root_dir: Path, target: Path) -> bool:
+    try:
+        return os.path.commonpath([str(root_dir.resolve()), str(target.resolve())]) == str(root_dir.resolve())
+    except ValueError:
+        return False
+
+
+def _verify_image_file(img_path: Path):
+    try:
+        from PIL import Image  # type: ignore
+    except ImportError:
+        try:
+            data = img_path.read_bytes()
+        except OSError as exc:
+            keeper_errors.append(f"unreadable texture image {img_path.name}: {exc}")
+            return False
+        if not data:
+            keeper_errors.append(f"empty texture image {img_path.name}")
+            return False
+        sfx = img_path.suffix.lower()
+        if sfx in (".jpg", ".jpeg"):
+            if not data.startswith(b"\xff\xd8") or b"\xff\xd9" not in data[-64:]:
+                keeper_errors.append(f"corrupt/truncated JPEG texture {img_path.name}")
+                return False
+        elif sfx == ".png":
+            if not data.startswith(b"\x89PNG\r\n\x1a\n") or b"IEND" not in data[-32:]:
+                keeper_errors.append(f"corrupt/truncated PNG texture {img_path.name}")
+                return False
+        else:
+            keeper_errors.append(f"unsupported texture image format {img_path.name}")
+            return False
+        return True
+    try:
+        with Image.open(img_path) as im:
+            im.load()
+            w, h = im.size
+            if w <= 0 or h <= 0:
+                keeper_errors.append(f"zero-size texture image {img_path.name}: {w}x{h}")
+                return False
+    except Exception as exc:
+        keeper_errors.append(f"failed decoding texture image {img_path.name}: {exc}")
+        return False
+    return True
+
+
+verified_objs = 0
+verified_mtls = 0
+verified_atlases = 0
 tex_dir = run_dir / "work" / "textured_sherds"
-if tex_dir.is_dir():
+if not tex_dir.is_dir():
+    if not allow_untextured:
+        keeper_errors.append("missing work/textured_sherds directory (pass --allow-untextured to prune an untextured run)")
+else:
     objs = sorted(p for p in tex_dir.glob("*.obj") if p.is_file() and p.stat().st_size > 0)
-    mtls = sorted(p for p in tex_dir.glob("*.mtl") if p.is_file() and p.stat().st_size > 0)
-    atlases = sorted(p for p in tex_dir.glob("atlas_*.jpg") if p.is_file() and p.stat().st_size > 0)
+    mtls_present = sorted(p for p in tex_dir.glob("*.mtl") if p.is_file() and p.stat().st_size > 0)
+    atlases_present = sorted(
+        p for p in list(tex_dir.glob("atlas_*.jpg")) + list(tex_dir.glob("atlas_*.png"))
+        if p.is_file() and p.stat().st_size > 0
+    )
     if not objs:
-        keeper_errors.append("work/textured_sherds exists but has no non-empty .obj")
-    if not mtls:
-        keeper_errors.append("work/textured_sherds exists but has no non-empty .mtl")
-    if not atlases:
-        keeper_errors.append("work/textured_sherds exists but has no non-empty atlas_*.jpg")
+        keeper_errors.append("work/textured_sherds has no non-empty .obj")
+    if not mtls_present:
+        keeper_errors.append("work/textured_sherds has no non-empty .mtl")
+
+    # Every patched sherd stem must have matching .obj and .mtl
+    for ply in patched_plys:
+        stem = ply.stem
+        exp_obj = tex_dir / f"{stem}.obj"
+        exp_mtl = tex_dir / f"{stem}.mtl"
+        if not exp_obj.is_file() or exp_obj.stat().st_size == 0:
+            keeper_errors.append(f"missing textured OBJ for {stem}")
+        if not exp_mtl.is_file() or exp_mtl.stat().st_size == 0:
+            keeper_errors.append(f"missing textured MTL for {stem}")
+
+    referenced_mtls = {}
+    for obj in objs:
+        try:
+            has_v = False
+            has_vt = False
+            has_f = False
+            obj_mtls = []
+            with obj.open("r", encoding="utf-8", errors="replace") as fh:
+                for raw in fh:
+                    s = raw.strip()
+                    if s.startswith("v "):
+                        has_v = True
+                    elif s.startswith("vt "):
+                        has_vt = True
+                    elif s.startswith("f "):
+                        has_f = True
+                    elif s.startswith("mtllib "):
+                        ref = s.split(None, 1)[1].strip()
+                        if ref:
+                            obj_mtls.append(ref)
+            ok_obj = True
+            if not has_v:
+                keeper_errors.append(f"textured OBJ missing vertices (v): {obj.name}")
+                ok_obj = False
+            if not has_vt:
+                keeper_errors.append(f"textured OBJ missing UVs (vt): {obj.name}")
+                ok_obj = False
+            if not has_f:
+                keeper_errors.append(f"textured OBJ missing faces (f): {obj.name}")
+                ok_obj = False
+            if not obj_mtls:
+                keeper_errors.append(f"textured OBJ missing mtllib: {obj.name}")
+                ok_obj = False
+            for ref in obj_mtls:
+                mp = tex_dir / ref
+                if not _is_within(tex_dir, mp):
+                    keeper_errors.append(f"textured OBJ {obj.name} mtllib escapes textured_sherds: {ref}")
+                    ok_obj = False
+                elif not mp.is_file() or mp.stat().st_size == 0:
+                    keeper_errors.append(f"textured OBJ {obj.name} references missing/empty mtllib: {ref}")
+                    ok_obj = False
+                else:
+                    referenced_mtls[mp.resolve()] = mp
+            if ok_obj:
+                verified_objs += 1
+        except OSError as exc:
+            keeper_errors.append(f"unreadable textured OBJ {obj.name}: {exc}")
+
+    all_mtls_map = {p.resolve(): p for p in mtls_present}
+    all_mtls_map.update(referenced_mtls)
+    referenced_images = {}
+    for mp in sorted(all_mtls_map.values(), key=lambda p: p.name):
+        try:
+            has_newmtl = False
+            mtl_maps = []
+            with mp.open("r", encoding="utf-8", errors="replace") as fh:
+                for raw in fh:
+                    s = raw.strip()
+                    if s.startswith("newmtl "):
+                        has_newmtl = True
+                    elif s.startswith("map_Kd "):
+                        ref = s.split(None, 1)[1].strip()
+                        if ref:
+                            mtl_maps.append(ref)
+            ok_mtl = True
+            if not has_newmtl:
+                keeper_errors.append(f"textured MTL missing newmtl: {mp.name}")
+                ok_mtl = False
+            if not mtl_maps:
+                keeper_errors.append(f"textured MTL missing map_Kd: {mp.name}")
+                ok_mtl = False
+            for ref in mtl_maps:
+                ip = tex_dir / ref
+                if not _is_within(tex_dir, ip):
+                    keeper_errors.append(f"textured MTL {mp.name} map_Kd escapes textured_sherds: {ref}")
+                    ok_mtl = False
+                elif not ip.is_file() or ip.stat().st_size == 0:
+                    keeper_errors.append(f"textured MTL {mp.name} references missing/empty map_Kd: {ref}")
+                    ok_mtl = False
+                else:
+                    referenced_images[ip.resolve()] = ip
+            if ok_mtl:
+                verified_mtls += 1
+        except OSError as exc:
+            keeper_errors.append(f"unreadable textured MTL {mp.name}: {exc}")
+
+    all_images_map = {p.resolve(): p for p in atlases_present}
+    all_images_map.update(referenced_images)
+    if not all_images_map:
+        keeper_errors.append("work/textured_sherds has no non-empty atlas_*.jpg/png or referenced map_Kd images")
+    else:
+        for ip in sorted(all_images_map.values(), key=lambda p: p.name):
+            if _verify_image_file(ip):
+                verified_atlases += 1
+
+verified_deliverables = {
+    "patched_plys": len(patched_plys),
+    "textured_objs": verified_objs,
+    "textured_mtls": verified_mtls,
+    "textured_atlases": verified_atlases,
+}
 
 # Inventory disposable targets (stay strictly inside $RUN_DIR/work)
 targets = []
@@ -231,7 +492,8 @@ reclaimable_bytes = 0
 reclaimable_inodes = 0
 
 dense_dir = run_dir / "work" / "dense"
-dmaps = sorted(p for p in dense_dir.glob("*.dmap") if p.is_file()) if dense_dir.is_dir() else []
+existing_dmaps = sorted(p for p in dense_dir.glob("*.dmap") if p.is_file()) if dense_dir.is_dir() else []
+dmaps = [] if keep_dense else existing_dmaps
 all_rel_candidates = list(disposable_rels) + [str(p.relative_to(run_dir)).replace("\\", "/") for p in dmaps]
 seen_rel = set()
 for rel in all_rel_candidates:
@@ -254,7 +516,17 @@ for rel in all_rel_candidates:
     reclaimable_inodes += n
 
 keepers = []
-for rel in keeper_rels:
+keeper_seen = set()
+keeper_candidates = list(keeper_rels)
+if keep_dense:
+    keeper_candidates += [
+        "work/dense/scene_dense.ply",
+        "work/dense/scene_dense_mesh.ply",
+    ] + [str(p.relative_to(run_dir)).replace("\\", "/") for p in existing_dmaps]
+for rel in keeper_candidates:
+    if rel in keeper_seen:
+        continue
+    keeper_seen.add(rel)
     p = run_dir / rel
     st = path_stats(p)
     if st is not None:
@@ -267,11 +539,14 @@ report = {
     "run_dir": str(run_dir),
     "applied": False,
     "keep_dense": keep_dense,
+    "allow_untextured": allow_untextured,
     "signoff_ok": signoff_ok,
     "signoff_source": signoff_source,
     "index_detail": index_detail,
     "active_jobs": active_jobs,
+    "slurm_check_errors": slurm_check_errors,
     "keeper_errors": keeper_errors,
+    "verified_deliverables": verified_deliverables,
     "before_bytes": before_st[0],
     "before_inodes": before_st[1],
     "reclaimable_bytes": reclaimable_bytes,
@@ -290,6 +565,12 @@ if not signoff_ok:
     report["error"] = "refused: run is not signed off (need verdict=='accept' in qa_review.json or index.tsv, or pass --force)"
     print(json.dumps(report, indent=2))
     sys.exit(10)
+
+if slurm_check_errors:
+    report["ok"] = False
+    report["error"] = "refused: Slurm verification failed (fail-closed): " + "; ".join(slurm_check_errors)
+    print(json.dumps(report, indent=2))
+    sys.exit(11)
 
 if active_jobs:
     report["ok"] = False
@@ -313,6 +594,8 @@ record = {
     "pruned_utc": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
     "signoff_source": signoff_source,
     "keep_dense": keep_dense,
+    "allow_untextured": allow_untextured,
+    "verified_deliverables": verified_deliverables,
     "removed_targets": targets,
     "kept_paths": keepers,
     "planned_reclaim_bytes": reclaimable_bytes,
@@ -401,6 +684,7 @@ def build_prune_script(
     apply: bool = False,
     force: bool = False,
     keep_dense: bool = False,
+    allow_untextured: bool = False,
     local_accepted: bool = False,
     runs_dir: str | None = None,
     index_path: str | None = None,
@@ -420,7 +704,8 @@ def build_prune_script(
         + ("1" if apply else "0") + " "
         + ("1" if force else "0") + " "
         + ("1" if keep_dense else "0") + " "
-        + ("1" if local_accepted else "0")
+        + ("1" if local_accepted else "0") + " "
+        + ("1" if allow_untextured else "0")
         + " <<'PY'",
         _REMOTE_PRUNE_PY.rstrip("\n"),
         "PY",
@@ -443,6 +728,7 @@ def prune_run(
     apply: bool = False,
     force: bool = False,
     keep_dense: bool = False,
+    allow_untextured: bool = False,
     runner: Callable[[str], Any] | None = None,
     artifacts_root: str | Path | None = None,
     runs_dir: str | None = None,
@@ -457,6 +743,7 @@ def prune_run(
         apply=apply,
         force=force,
         keep_dense=keep_dense,
+        allow_untextured=allow_untextured,
         local_accepted=local_accepted,
         runs_dir=runs_dir,
         index_path=index_path,
@@ -500,10 +787,21 @@ def format_prune_report(result: Mapping[str, Any]) -> str:
         f"recon prune ({mode}) - {rid}",
         f"  sign-off: {'OK' if result.get('signoff_ok') else 'MISSING'} ({result.get('signoff_source', 'none')})",
     ]
+    if result.get("slurm_check_errors"):
+        lines.append(f"  slurm check errors: {'; '.join(result['slurm_check_errors'])}")
     if result.get("active_jobs"):
         lines.append(f"  active jobs: {', '.join(result['active_jobs'])}")
     if result.get("keeper_errors"):
         lines.append(f"  keeper errors: {'; '.join(result['keeper_errors'])}")
+    vd = result.get("verified_deliverables")
+    if isinstance(vd, Mapping):
+        lines.append(
+            "  verified deliverables: "
+            f"{vd.get('patched_plys', 0)} ply, "
+            f"{vd.get('textured_objs', 0)} obj, "
+            f"{vd.get('textured_mtls', 0)} mtl, "
+            f"{vd.get('textured_atlases', 0)} atlas"
+        )
     if result.get("error"):
         lines.append(f"  ERROR: {result['error']}")
     lines.append(
