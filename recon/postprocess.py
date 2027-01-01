@@ -64,6 +64,8 @@ CLEAN_TEXTURE_FLAGS = [
     "--ignore-mask-label", "0",
     "--global-seam-leveling", "0",
     "--local-seam-leveling", "0",
+    "--cost-smoothness-ratio", "0.02",
+    "--virtual-face-images", "3",
     "--decimate", "1",
     "--close-holes", "0",
     "--max-texture-size", "8192",

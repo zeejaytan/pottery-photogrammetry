@@ -717,6 +717,10 @@ class PostprocessTests(unittest.TestCase):
             self.assertEqual(tex_cmd[tex_cmd.index("--local-seam-leveling") + 1], "0")
             self.assertIn("--ignore-mask-label", tex_cmd)
             self.assertEqual(tex_cmd[tex_cmd.index("--ignore-mask-label") + 1], "0")
+            self.assertIn("--cost-smoothness-ratio", tex_cmd)
+            self.assertEqual(tex_cmd[tex_cmd.index("--cost-smoothness-ratio") + 1], "0.02")
+            self.assertIn("--virtual-face-images", tex_cmd)
+            self.assertEqual(tex_cmd[tex_cmd.index("--virtual-face-images") + 1], "3")
 
             # Temp work dir cleaned up
             self.assertFalse((run / "work" / "sherd_texture_work").exists())

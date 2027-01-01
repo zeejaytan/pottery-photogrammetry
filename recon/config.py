@@ -66,7 +66,7 @@ SLURM_DEFAULTS = {
     "sfm": {"mem": "64G", "time": "1:30:00"},
     "mvs": {"mem": "48G", "time": "1:00:00"},
     "scale": {"mem": "32G", "time": "0:30:00"},
-    "post": {"mem": "32G", "time": "0:45:00"},
+    "post": {"mem": "32G", "time": "1:30:00"},
 }
 
 # Cache file names under the local cache directory.
