@@ -3,6 +3,20 @@
 Follow the workspace root **`../AGENTS.md`** (laptop ↔ GitHub ↔ Spartan) for all shared
 rules. This file adds only the paths and domain notes specific to this repo.
 
+## How work is done (any agent)
+
+Same for Claude Code, Codex, Antigravity, Cursor or any other agent (user, 2027-01-01). **Open
+`C:\PR\AGENTS.md` first** (repo `zeejaytan/pr-workspace`): it holds the twelve hard rules and the
+roles, and a tool that reads only from this repository's root down will not load it by itself.
+
+- The agent the user opened is the **lead** and does the whole ticket: acceptance check first, then
+  code, check, renders, write-up, commit. It hands no code to another model.
+- A **different agent** gives a second opinion on a big spec before building, and reviews finished
+  code once before the merge (not for small changes). Who: `C:\PR\docs\agents\workflow.md`.
+- A new question goes `to-intent`, `grill-with-docs`, `to-spec`, `to-tickets`, `implement`,
+  `code-review`, `to-intent`. Without Claude skills, read `C:\PR\.claude\skills\<name>\SKILL.md` and
+  follow it. Steps in detail: the same `workflow.md`.
+
 ## What this repo is for
 
 The **COLMAP → OpenMVS** route from turntable photographs of Rabati pottery to per-sherd
