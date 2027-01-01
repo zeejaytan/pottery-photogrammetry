@@ -139,7 +139,7 @@ openmvs:
     # produced a real mesh (the code refuses if the mesh is missing or under 1 MB).
     # scene_dense.mvs and scene_dense.ply are always kept: they are what make re-running
     # ReconstructMesh/RefineMesh cheap, which is how the smoothing knobs above get tuned.
-    remove_depth_maps: false
+    remove_depth_maps: true
 colmap_mesh:
   enabled: false                    # optional third surface: COLMAP dense + Delaunay/Poisson (MILo colmap_mesh.slurm)
   cache_gb: 32
