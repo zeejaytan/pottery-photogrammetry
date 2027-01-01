@@ -2541,6 +2541,117 @@ class HolePatchTests(unittest.TestCase):
         self.assertTrue(np.array_equal(res["V"], V))
         self.assertTrue(np.array_equal(res["F"], F))
 
+    def test_oversized_magenta_strip_rescues_protruding_spike_only(self):
+        # 60x40x8 slab with a 40 mm magenta strip along y=0, z=+4.0 and a 6 mm clamp spike at x=0, y=0.
+        V0, F = box_surface(60.0, 40.0, 8.0, 1.0)
+        V = V0.copy()
+        top_mask = V0[:, 2] > 3.5
+        r2 = V0[:, 0] ** 2 + V0[:, 1] ** 2
+        spike = np.maximum(0.0, 6.0 * (1.0 - np.sqrt(r2) / 3.5))
+        V[top_mask, 2] += spike[top_mask]
+
+        cent = V0[F].mean(axis=1)
+        top_face = np.all(np.abs(V0[F, 2] - 4.0) < 1e-9, axis=1)
+        strip_mask = top_face & (np.abs(cent[:, 0]) <= 20.0) & (np.abs(cent[:, 1]) <= 2.5)
+        self.assertGreater(int(strip_mask.sum()), 100)
+
+        res = hp.repair_mesh(V, F, mm_per_unit=1.0, cfg={}, magenta_face_mask=strip_mask)
+        self.assertFalse(res["failed"], res["record"]["defects"])
+        self.assertEqual(hp.find_boundary_loops(res["F"]), [])
+        self.assertTrue(hp._check_manifold_and_unique(res["F"]))
+        self.assertGreaterEqual(len(res["record"]["defects"]), 1)
+        self.assertLess(float(res["V"][:, 2].max()), 4.5)
+        # Flat far end of the strip (x >= 15) must remain intact.
+        self.assertLess(int(res["record"]["removed_faces_total"]), int(strip_mask.sum()))
+
+    def test_oversized_magenta_flat_strip_stays_skipped(self):
+        # Same 40 mm magenta strip along a flat rim corner, with zero protrusion.
+        V, F = box_surface(60.0, 40.0, 8.0, 1.0)
+        cent = V[F].mean(axis=1)
+        strip_mask = (
+            (cent[:, 0] >= -20.0)
+            & (cent[:, 0] <= 20.0)
+            & (cent[:, 1] >= 17.5)
+            & (cent[:, 2] >= 1.5)
+        )
+        self.assertGreater(int(strip_mask.sum()), 80)
+
+        res = hp.repair_mesh(V, F, mm_per_unit=1.0, cfg={}, magenta_face_mask=strip_mask)
+        self.assertFalse(res["failed"])
+        self.assertEqual(len(res["record"]["defects"]), 0)
+        self.assertEqual(int(res["record"]["removed_faces_total"]), 0)
+        self.assertTrue(np.array_equal(res["V"], V))
+        self.assertTrue(np.array_equal(res["F"], F))
+        reasons = [s["reason"] for s in res["record"]["skipped_magenta_seeds"]]
+        self.assertIn("seed-too-long", reasons)
+
+    def test_nearby_separate_magenta_bumps_evaluated_independently(self):
+        # Two 12 mm clamp bumps placed 3 mm apart so cluster_radius_mm=4.0 merges them
+        # into one >27 mm cluster unless split into 3D edge-connected components first.
+        V0, F = box_surface(70.0, 40.0, 8.0, 1.0)
+        V = V0.copy()
+        top_mask = V0[:, 2] > 3.5
+        c1 = np.array([-8.0, 0.0])
+        c2 = np.array([8.0, 0.0])
+        h1 = 2.0 * np.exp(-0.5 * ((V0[:, 0] - c1[0]) ** 2 + (V0[:, 1] - c1[1]) ** 2) / (2.0 ** 2))
+        h2 = 2.0 * np.exp(-0.5 * ((V0[:, 0] - c2[0]) ** 2 + (V0[:, 1] - c2[1]) ** 2) / (2.0 ** 2))
+        V[top_mask, 2] += (h1 + h2)[top_mask]
+
+        cent = V0[F].mean(axis=1)
+        top_face = np.all(np.abs(V0[F, 2] - 4.0) < 1e-9, axis=1)
+        m1 = top_face & (np.linalg.norm(cent[:, :2] - c1, axis=1) <= 6.2)
+        m2 = top_face & (np.linalg.norm(cent[:, :2] - c2, axis=1) <= 6.2)
+        mag_mask = m1 | m2
+
+        # Gap between the two masks is ~3.6 mm (< cluster_radius_mm=4.0).
+        det = dd.detect_magenta_seeded_patches(V, F, mag_mask, cluster_radius_mm=4.5)
+        self.assertEqual(len(det["patches"]), 2, det["skipped"])
+        self.assertEqual(len(det["skipped"]), 0)
+        res = hp.repair_mesh(V, F, mm_per_unit=1.0, cfg={"magenta_cluster_radius_mm": 4.5}, magenta_face_mask=mag_mask)
+        self.assertFalse(res["failed"], res["record"]["defects"])
+        self.assertGreaterEqual(len(res["record"]["defects"]), 1)
+        self.assertEqual(hp.find_boundary_loops(res["F"]), [])
+        self.assertLess(float(res["V"][:, 2].max()), 4.5)
+
+    def test_carved_patch_touching_open_hole_does_not_create_unfillable_outline(self):
+        # Smaller 40x30x8 slab with max_hole_perimeter_mm=60.0 to mirror A01 sherd_06:
+        # - pre-existing open hole on top face: perimeter ~40-48 mm (< 60 mm)
+        # - adjacent magenta bump on top face: own perimeter ~35-45 mm (< 60 mm)
+        # - carving the bump next to the hole would merge them into a loop > 60 mm.
+        # Guard must drop the offending carved patch and cleanly close the open hole.
+        V0, F = box_surface(40.0, 30.0, 8.0, 1.0)
+        V = V0.copy()
+        bump_xy = np.array([7.0, 0.0])
+        top_mask = V0[:, 2] > 3.5
+        r2 = (V0[:, 0] - bump_xy[0]) ** 2 + (V0[:, 1] - bump_xy[1]) ** 2
+        V[top_mask, 2] += (1.8 * np.exp(-0.5 * r2 / (2.0 ** 2)))[top_mask]
+
+        # Cut a clean rectangular open hole at x in [-10, 0], y in [-5, 5], z = +4.0 (perim = 40 mm < 60 mm)
+        cent0 = V0[F].mean(axis=1)
+        top_f = np.all(np.abs(V0[F, 2] - 4.0) < 1e-9, axis=1)
+        hole_cut = top_f & (cent0[:, 0] >= -10.0) & (cent0[:, 0] <= 0.0) & (cent0[:, 1] >= -5.0) & (cent0[:, 1] <= 5.0)
+        F_open = F[~hole_cut]
+        loops_in = hp.find_boundary_loops(F_open)
+        self.assertEqual(len(loops_in), 1)
+        perim_in = hp.loop_perimeter(V, loops_in[0])
+        self.assertLess(perim_in, 60.0)
+
+        # Magenta bump right next to the open hole (x in [0, 13], y in [-5, 5])
+        cent_open = V0[F_open].mean(axis=1)
+        top_open = np.all(np.abs(V0[F_open, 2] - 4.0) < 1e-9, axis=1)
+        mag_mask = top_open & (np.linalg.norm(cent_open[:, :2] - bump_xy, axis=1) <= 5.5)
+        self.assertGreater(int(mag_mask.sum()), 20)
+
+        # Confirm that carving this bump on its own has perim < 60 mm, while union with hole is > 60 mm.
+        res = hp.repair_mesh(
+            V, F_open, mm_per_unit=1.0,
+            cfg={"max_hole_perimeter_mm": 60.0, "fallback_fill_open_holes": True},
+            magenta_face_mask=mag_mask,
+        )
+        self.assertEqual(hp.find_boundary_loops(res["F"]), [], res["record"]["defects"])
+        self.assertEqual(res["record"]["failed_defects"], 0, res["record"]["defects"])
+        self.assertFalse(any(d.get("outcome") == "outline" for d in res["record"]["defects"]), res["record"]["defects"])
+
 
 if __name__ == "__main__":
     unittest.main()

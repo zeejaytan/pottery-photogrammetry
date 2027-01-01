@@ -779,13 +779,638 @@ def _magenta_mask_rgb(rgb: Any) -> Any:
     return (rgb[..., 0] > 160) & (rgb[..., 2] > 160) & (rgb[..., 1] < 95)
 
 
+def _magenta_edge_mask_rgb(rgb: Any) -> Any:
+    """Catch both strict sentinel magenta and JPEG-damped magenta border bleed."""
+    r = rgb[..., 0].astype("int16")
+    g = rgb[..., 1].astype("int16")
+    b = rgb[..., 2].astype("int16")
+    strict = (r > 160) & (b > 160) & (g < 95)
+    bleed = (r > 120) & (b > 120) & ((r - g) > 35) & ((b - g) > 35)
+    return strict | bleed
+
+
+def _detect_plate_stems(
+    patched_files: Sequence[Path],
+    split_dir: Path,
+    scaled_obj: Path | None = None,
+) -> set[str]:
+    """Identify base-plate component stems using extent, openness, and atlas colour."""
+    mesh_stats_by_stem: dict[str, dict[str, Any]] = {}
+    for p in patched_files:
+        stem = _sherd_stem_from_patched(p)
+        before_ply = split_dir / f"{stem}.ply"
+        src = before_ply if before_ply.is_file() else p
+        mesh_stats_by_stem[stem] = mesh_stats(src)
+    tex_stats: dict[str, dict[str, Any]] = {
+        stem: {"mean_bgr": [0.0, 0.0, 0.0], "mag_faces": 0, "dark_luma_faces": 0}
+        for stem in mesh_stats_by_stem
+    }
+    if scaled_obj is not None and scaled_obj.is_file():
+        try:
+            _, atlas = find_mtl_and_atlas(scaled_obj)
+            tex_stats = compute_component_texture_stats(scaled_obj, mesh_stats_by_stem, atlas)
+        except Exception:  # noqa: BLE001
+            pass
+    plate_stems: set[str] = set()
+    for p in patched_files:
+        stem = _sherd_stem_from_patched(p)
+        after_st = mesh_stats(p)
+        before_st = mesh_stats_by_stem.get(stem) or after_st
+        mean_bgr = tex_stats.get(stem, {}).get("mean_bgr", [0.0, 0.0, 0.0])
+        extent = after_st.get("extent_mm") or before_st.get("extent_mm") or [0.0, 0.0, 0.0]
+        watertight_after = bool(after_st.get("watertight", False))
+        try:
+            res = classify_component(mean_bgr, extent, watertight_after)
+            if res.get("is_plate_guess", False):
+                plate_stems.add(stem)
+        except Exception:  # noqa: BLE001
+            pass
+    return plate_stems
+
+
+def _fill_tile_from_mask(tile_rgb: Any, valid_mask: Any, fallback_rgb: Any) -> Any:
+    """Fill invalid pixels in a tile via nearest-neighbour EDT from valid pixels only."""
+    import numpy as np  # noqa: PLC0415
+
+    if bool(np.all(valid_mask)):
+        return tile_rgb
+    if not bool(np.any(valid_mask)):
+        out = tile_rgb.copy()
+        out[:] = fallback_rgb
+        return out
+    from scipy.ndimage import distance_transform_edt  # noqa: PLC0415
+
+    nn_y, nn_x = distance_transform_edt(~valid_mask, return_distances=False, return_indices=True)
+    out = tile_rgb.copy()
+    inv = ~valid_mask
+    out[inv] = tile_rgb[nn_y[inv], nn_x[inv]]
+    return out
+
+
+def _inpaint_unseen_patch_tile(
+    comp_V: Any,
+    comp_F: Any,
+    u_local_faces: Sequence[int],
+    face_adj: dict[int, list[int]],
+    is_seen_face: Any,
+    face_mat_idx: Any,
+    raw_atlases: Sequence[Any],
+    raw_mag_edges: Sequence[Any],
+    raw_uv_px: Any,
+    px_per_mm: float,
+    seen_fallback_fn: Any,
+    pad: int = 2,
+) -> tuple[Any, Any]:
+    """Create a local 2D tangent-plane tile for a 3D-connected unseen face component.
+
+    Samples real unaffected clay texture from a 2-ring collar of adjacent seen faces on
+    THIS SAME sherd and inpaints the unseen region strictly from that collar (never from
+    the base plate, neutral grey, or other sherds).
+    Returns (tile_rgb_uint8_with_pad, local_uv_px_Nx3x2_in_tile).
+    """
+    import cv2  # noqa: PLC0415
+    import numpy as np  # noqa: PLC0415
+    from collections import deque  # noqa: PLC0415
+
+    u_arr = np.asarray(u_local_faces, dtype=np.int64)
+    u_set = set(int(i) for i in u_arr)
+
+    # Gather 2-ring collar of adjacent seen faces on THIS SAME sherd.
+    collar_set: set[int] = set()
+    frontier = set(u_set)
+    visited = set(u_set)
+    for _ in range(2):
+        nxt: set[int] = set()
+        for fi in frontier:
+            for nb in face_adj.get(fi, ()):
+                if nb in visited:
+                    continue
+                visited.add(nb)
+                if bool(is_seen_face[nb]):
+                    collar_set.add(nb)
+                nxt.add(nb)
+        frontier = nxt
+    collar_arr = np.asarray(sorted(collar_set), dtype=np.int64) if collar_set else np.zeros(0, dtype=np.int64)
+
+    all_faces = np.concatenate([u_arr, collar_arr]) if len(collar_arr) else u_arr
+    all_verts = np.unique(comp_F[all_faces].reshape(-1))
+    pts3 = comp_V[all_verts]
+    ctr = pts3.mean(axis=0)
+    rel = pts3 - ctr
+    if len(pts3) >= 3:
+        _, _, vt_pca = np.linalg.svd(rel, full_matrices=False)
+        ax0, ax1 = vt_pca[0], vt_pca[1]
+    else:
+        ax0 = np.array([1.0, 0.0, 0.0])
+        ax1 = np.array([0.0, 1.0, 0.0])
+
+    # Project all vertices of u_comp + collar into 2D tangent plane (mm).
+    v_idx_map = {int(v): i for i, v in enumerate(all_verts)}
+    px2 = rel @ ax0
+    py2 = rel @ ax1
+    min_x, max_x = float(px2.min()), float(px2.max())
+    min_y, max_y = float(py2.min()), float(py2.max())
+    span_x = max(max_x - min_x, 1e-3)
+    span_y = max(max_y - min_y, 1e-3)
+    max_span = max(span_x, span_y)
+    scale_px = float(px_per_mm)
+    if max_span * scale_px > 512.0:
+        scale_px = 512.0 / max_span
+    elif max_span * scale_px < 16.0:
+        scale_px = 16.0 / max_span
+    iw = max(16, int(math.ceil(span_x * scale_px)) + 2)
+    ih = max(16, int(math.ceil(span_y * scale_px)) + 2)
+    tw = iw + 2 * pad
+    th = ih + 2 * pad
+
+    def _to_tile_xy(v_indices: Any) -> Any:
+        out = np.empty((len(v_indices), 3, 2), dtype=np.float32)
+        for ii, fi in enumerate(v_indices):
+            for cc in range(3):
+                li = v_idx_map[int(comp_F[fi, cc])]
+                out[ii, cc, 0] = (px2[li] - min_x) * scale_px + pad + 1.0
+                out[ii, cc, 1] = (py2[li] - min_y) * scale_px + pad + 1.0
+        return out
+
+    u_xy = _to_tile_xy(u_arr)
+    hole_mask = np.zeros((th, tw), dtype=np.uint8)
+    u_polys = np.round(u_xy).astype(np.int32)
+    for i in range(0, len(u_polys), 20000):
+        cv2.fillPoly(hole_mask, list(u_polys[i : i + 20000]), 1)
+    cv2.polylines(hole_mask, list(u_polys), True, 1, 1)
+
+    canvas = np.zeros((th, tw, 3), dtype=np.uint8)
+    valid_collar = np.zeros((th, tw), dtype=bool)
+    if len(collar_arr) > 0:
+        c_xy = _to_tile_xy(collar_arr)
+        for idx_c, fi in enumerate(collar_arr):
+            mi = int(face_mat_idx[fi])
+            if mi < 0 or mi >= len(raw_atlases):
+                continue
+            src_img = raw_atlases[mi]
+            src_mag = raw_mag_edges[mi]
+            sH, sW = src_img.shape[:2]
+            src_tri = np.asarray(raw_uv_px[fi], dtype=np.float32)
+            dst_tri = c_xy[idx_c]
+            dx0 = max(0, int(np.floor(dst_tri[:, 0].min())))
+            dx1 = min(tw - 1, int(np.ceil(dst_tri[:, 0].max())))
+            dy0 = max(0, int(np.floor(dst_tri[:, 1].min())))
+            dy1 = min(th - 1, int(np.ceil(dst_tri[:, 1].max())))
+            if dx1 < dx0 or dy1 < dy0:
+                continue
+            bw = dx1 - dx0 + 1
+            bh = dy1 - dy0 + 1
+            dst_local = dst_tri - np.array([dx0, dy0], dtype=np.float32)
+            tri_mask = np.zeros((bh, bw), dtype=np.uint8)
+            tri_i = np.round(dst_local).astype(np.int32)
+            cv2.fillConvexPoly(tri_mask, tri_i, 1)
+            if not np.any(tri_mask):
+                cv2.polylines(tri_mask, [tri_i], True, 1, 1)
+            mask_b = tri_mask > 0
+            # Fast affine warp from source atlas crop for valid triangles; median fallback for slivers.
+            s_det = (src_tri[1, 0] - src_tri[0, 0]) * (src_tri[2, 1] - src_tri[0, 1]) - (src_tri[2, 0] - src_tri[0, 0]) * (src_tri[1, 1] - src_tri[0, 1])
+            d_det = (dst_local[1, 0] - dst_local[0, 0]) * (dst_local[2, 1] - dst_local[0, 1]) - (dst_local[2, 0] - dst_local[0, 0]) * (dst_local[1, 1] - dst_local[0, 1])
+            if abs(s_det) > 0.25 and abs(d_det) > 0.25:
+                sx0 = max(0, int(np.floor(src_tri[:, 0].min())) - 1)
+                sx1 = min(sW - 1, int(np.ceil(src_tri[:, 0].max())) + 1)
+                sy0 = max(0, int(np.floor(src_tri[:, 1].min())) - 1)
+                sy1 = min(sH - 1, int(np.ceil(src_tri[:, 1].max())) + 1)
+                if sx1 >= sx0 and sy1 >= sy0:
+                    src_crop = src_img[sy0 : sy1 + 1, sx0 : sx1 + 1]
+                    src_mag_crop = src_mag[sy0 : sy1 + 1, sx0 : sx1 + 1]
+                    src_local = src_tri - np.array([sx0, sy0], dtype=np.float32)
+                    M = cv2.getAffineTransform(src_local, dst_local)
+                    warped = cv2.warpAffine(
+                        src_crop, M, (bw, bh),
+                        flags=cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE,
+                    )
+                    w_mag = cv2.warpAffine(
+                        src_mag_crop.astype(np.uint8), M, (bw, bh),
+                        flags=cv2.INTER_NEAREST, borderMode=cv2.BORDER_CONSTANT, borderValue=1,
+                    ) > 0
+                    upd = mask_b & (~w_mag)
+                    if np.any(upd):
+                        canvas[dy0 : dy1 + 1, dx0 : dx1 + 1][upd] = warped[upd]
+                        valid_collar[dy0 : dy1 + 1, dx0 : dx1 + 1][upd] = True
+            else:
+                sx = np.clip(np.round(src_tri[:, 0]).astype(np.int32), 0, sW - 1)
+                sy = np.clip(np.round(src_tri[:, 1]).astype(np.int32), 0, sH - 1)
+                ok = ~src_mag[sy, sx]
+                if np.any(ok):
+                    col = np.median(src_img[sy[ok], sx[ok]], axis=0).astype(np.uint8)
+                    canvas[dy0 : dy1 + 1, dx0 : dx1 + 1][mask_b] = col
+                    valid_collar[dy0 : dy1 + 1, dx0 : dx1 + 1][mask_b] = True
+
+    if np.any(valid_collar):
+        hole_bool = hole_mask > 0
+        # Seed background pixels with nearest valid collar pixel so Telea ONLY sees clay.
+        known_union = valid_collar
+        canvas = _fill_tile_from_mask(canvas, known_union, np.array([150, 125, 105], dtype=np.uint8))
+        # Ensure hole region itself does not overwrite valid collar pixels.
+        inpaint_mask = hole_bool & (~valid_collar)
+        if np.any(inpaint_mask):
+            inpainted = cv2.inpaint(canvas, inpaint_mask.astype(np.uint8) * 255, 7, cv2.INPAINT_TELEA)
+            canvas[inpaint_mask] = inpainted[inpaint_mask]
+            # Mild local clay-grain transfer from the collar into larger holes.
+            n_hole = int(inpaint_mask.sum())
+            n_col = int(valid_collar.sum())
+            if n_hole >= 25 and n_col >= 50:
+                cf = canvas.astype(np.float32)
+                smooth = cv2.GaussianBlur(cf, (0, 0), 3.0)
+                resid = cf - smooth
+                col_res = resid[valid_collar]
+                rng = np.random.default_rng(int(u_arr[0]) + 17 * len(u_arr))
+                pick = rng.integers(0, len(col_res), size=n_hole)
+                grain = np.zeros_like(cf)
+                grain[inpaint_mask] = col_res[pick] * 0.45
+                grain = cv2.GaussianBlur(grain, (0, 0), 0.8)
+                dist_in = cv2.distanceTransform(inpaint_mask.astype(np.uint8), cv2.DIST_L2, 3)
+                alpha = np.clip(dist_in / 2.5, 0.0, 1.0)[..., None]
+                blended = cf + grain * alpha
+                canvas[inpaint_mask] = np.clip(np.round(blended[inpaint_mask]), 0, 255).astype(np.uint8)
+        # Re-pad outer gutter from valid_collar | inpaint_mask.
+        canvas = _fill_tile_from_mask(canvas, valid_collar | inpaint_mask, np.array([150, 125, 105], dtype=np.uint8))
+    else:
+        fill_rgb = seen_fallback_fn(u_arr)
+        canvas[:] = fill_rgb
+
+    return canvas, u_xy
+
+
+def _shelf_pack_tiles(
+    tiles: list[tuple[int, int, Any, int]],
+    bg_rgb: Any,
+) -> tuple[Any, list[tuple[int, int]]]:
+    """Shelf-pack (h, w, rgb_tile, orig_idx) into one tight compact RGB image (mult of 16)."""
+    import numpy as np  # noqa: PLC0415
+
+    order = sorted(range(len(tiles)), key=lambda i: (-tiles[i][0], -tiles[i][1]))
+    total_area = sum(h * w for h, w, _, _ in tiles)
+    max_w = max(w for _, w, _, _ in tiles)
+    target_w = max(256, max_w, int(math.ceil(math.sqrt(max(1, total_area) * 1.15))))
+    target_w = ((target_w + 15) // 16) * 16
+    target_w = max(max_w, min(target_w, max(4096, max_w)))
+
+    def _try_pack(width: int) -> tuple[int, list[tuple[int, int]]]:
+        pos: list[tuple[int, int]] = [(0, 0)] * len(tiles)
+        cx, cy, row_h = 0, 0, 0
+        for ti in order:
+            th, tw, _, _ = tiles[ti]
+            if cx > 0 and cx + tw > width:
+                cy += row_h
+                cx = 0
+                row_h = 0
+            pos[ti] = (cx, cy)
+            cx += tw
+            if th > row_h:
+                row_h = th
+        return cy + row_h, pos
+
+    used_h, positions = _try_pack(target_w)
+    if used_h > 8192:
+        wider = max(target_w + 16, int(math.ceil(math.sqrt(max(1, total_area) * 1.35))))
+        wider = ((wider + 15) // 16) * 16
+        used_h, positions = _try_pack(wider)
+        target_w = wider
+
+    out_h = max(16, ((used_h + 15) // 16) * 16)
+    canvas = np.empty((out_h, target_w, 3), dtype=np.uint8)
+    canvas[:] = bg_rgb
+    for ti, (th, tw, img_tile, _) in enumerate(tiles):
+        dx, dy = positions[ti]
+        canvas[dy : dy + th, dx : dx + tw] = img_tile
+    return canvas, positions
+
+
+def _build_per_sherd_textured_output(
+    stem: str,
+    V_obj: Any,
+    VT: Any,
+    F_sub: Any,
+    FT_sub: Any,
+    mats_sub: Any,
+    mat_to_atlas_idx: dict[str, int],
+    raw_atlases: Sequence[Any],
+    raw_mag_edges: Sequence[Any],
+    raw_mag_strict: Sequence[Any],
+    scale_factor: float,
+    out_dir: Path,
+    patched_dir: Path,
+    pad: int = 2,
+) -> dict[str, Any]:
+    """Build one compact standalone textured OBJ/MTL/JPG/scale.json for one clay sherd."""
+    import cv2  # noqa: PLC0415
+    import numpy as np  # noqa: PLC0415
+    from collections import defaultdict, deque  # noqa: PLC0415
+    from PIL import Image  # noqa: PLC0415
+
+    default_clay = np.array([150, 125, 105], dtype=np.uint8)
+    n_f = len(F_sub)
+    used_v, inv_v = np.unique(F_sub.reshape(-1), return_inverse=True)
+    inv_v = inv_v.reshape((-1, 3))
+    comp_V_mm = V_obj[used_v] * float(scale_factor)
+
+    face_mat_idx = np.array([mat_to_atlas_idx.get(str(m), -1) for m in mats_sub], dtype=np.int32)
+    valid_ft = (FT_sub >= 0).all(axis=1) & (FT_sub < len(VT)).all(axis=1) & (face_mat_idx >= 0)
+    raw_uv_px = np.zeros((n_f, 3, 2), dtype=np.float32)
+    is_seen = np.zeros(n_f, dtype=bool)
+    uv_area_px2 = np.zeros(n_f, dtype=np.float64)
+    mag_before_px = 0
+
+    # Classify seen vs unseen faces per raw atlas (read-only).
+    for mi in sorted(set(int(x) for x in face_mat_idx if x >= 0)):
+        sel_m = np.nonzero(valid_ft & (face_mat_idx == mi))[0]
+        if len(sel_m) == 0:
+            continue
+        img = raw_atlases[mi]
+        mag_s = raw_mag_strict[mi]
+        aH, aW = img.shape[:2]
+        uvs = VT[FT_sub[sel_m]]
+        px_x = uvs[:, :, 0] * aW
+        px_y = (1.0 - uvs[:, :, 1]) * aH
+        raw_uv_px[sel_m, :, 0] = px_x
+        raw_uv_px[sel_m, :, 1] = px_y
+        area2 = 0.5 * np.abs(
+            (px_x[:, 1] - px_x[:, 0]) * (px_y[:, 2] - px_y[:, 0])
+            - (px_x[:, 2] - px_x[:, 0]) * (px_y[:, 1] - px_y[:, 0])
+        )
+        uv_area_px2[sel_m] = area2
+        xi = np.clip(np.round(px_x).astype(np.int32), 0, aW - 1)
+        yi = np.clip(np.round(px_y).astype(np.int32), 0, aH - 1)
+        cx = np.clip(np.round(px_x.mean(axis=1)).astype(np.int32), 0, aW - 1)
+        cy = np.clip(np.round(px_y.mean(axis=1)).astype(np.int32), 0, aH - 1)
+        hit_mag = mag_s[cy, cx] | mag_s[yi[:, 0], xi[:, 0]] | mag_s[yi[:, 1], xi[:, 1]] | mag_s[yi[:, 2], xi[:, 2]]
+        mag_before_px += int(hit_mag.sum())
+        is_seen[sel_m] = (area2 >= 0.01) & (~hit_mag)
+
+    # Sherd-local median clay color and px/mm scale (from THIS sherd's seen faces only).
+    seen_all = np.nonzero(is_seen)[0]
+    tri3 = comp_V_mm[inv_v]
+    area3 = 0.5 * np.linalg.norm(np.cross(tri3[:, 1] - tri3[:, 0], tri3[:, 2] - tri3[:, 0]), axis=1)
+    if len(seen_all) > 0:
+        good_scale = is_seen & (area3 > 1e-4) & (uv_area_px2 > 0.05)
+        if np.any(good_scale):
+            px_per_mm = float(np.median(np.sqrt(uv_area_px2[good_scale] / area3[good_scale])))
+            px_per_mm = max(2.5, min(10.0, px_per_mm))
+        else:
+            px_per_mm = 5.0
+    else:
+        px_per_mm = 5.0
+
+    seen_cols_list: list[Any] = []
+    seen_pts_list: list[Any] = []
+    seen_face_rgb_map: dict[int, Any] = {}
+    for mi in sorted(set(int(x) for x in face_mat_idx[seen_all] if x >= 0)) if len(seen_all) else []:
+        s_m = np.nonzero(is_seen & (face_mat_idx == mi))[0]
+        if len(s_m) == 0:
+            continue
+        img = raw_atlases[mi]
+        mag_e = raw_mag_edges[mi]
+        aH, aW = img.shape[:2]
+        cx = np.clip(np.round(raw_uv_px[s_m, :, 0].mean(axis=1)).astype(np.int32), 0, aW - 1)
+        cy = np.clip(np.round(raw_uv_px[s_m, :, 1].mean(axis=1)).astype(np.int32), 0, aH - 1)
+        ok_c = ~mag_e[cy, cx]
+        if np.any(ok_c):
+            cols = img[cy[ok_c], cx[ok_c]]
+            seen_cols_list.append(cols)
+            seen_pts_list.append(tri3[s_m[ok_c]].mean(axis=1))
+    if seen_cols_list:
+        seen_cols_arr = np.vstack(seen_cols_list)
+        seen_pts_arr = np.vstack(seen_pts_list)
+        sherd_clay_rgb = np.median(seen_cols_arr, axis=0).astype(np.uint8)
+    else:
+        seen_cols_arr = np.zeros((0, 3), dtype=np.uint8)
+        seen_pts_arr = np.zeros((0, 3), dtype=np.float64)
+        sherd_clay_rgb = default_clay
+
+    # Extract exact integer seen UV islands (zero resampling blur, zero cross-sherd bleed).
+    tiles: list[tuple[int, int, Any, int]] = []
+    # Each entry maps to either ('seen', src_x, src_y, bw, bh, face_indices) or ('unseen', u_faces, u_xy)
+    tile_meta: list[tuple[str, Any]] = []
+    seen_tree_cache: list[Any] = [None]
+
+    def _seen_fallback(u_faces_arr: Any) -> Any:
+        if len(seen_cols_arr) == 0:
+            return sherd_clay_rgb
+        if seen_tree_cache[0] is None:
+            from scipy.spatial import cKDTree  # noqa: PLC0415
+
+            seen_tree_cache[0] = cKDTree(seen_pts_arr)
+        q = tri3[u_faces_arr].mean(axis=1).mean(axis=0)
+        k_nn = min(16, len(seen_cols_arr))
+        _, nn = seen_tree_cache[0].query(q, k=k_nn)
+        nn = np.atleast_1d(nn)
+        return np.median(seen_cols_arr[nn], axis=0).astype(np.uint8)
+
+    fallback_unseen: list[int] = []
+    for mi in sorted(set(int(x) for x in face_mat_idx[seen_all] if x >= 0)) if len(seen_all) else []:
+        s_m = np.nonzero(is_seen & (face_mat_idx == mi))[0]
+        if len(s_m) == 0:
+            continue
+        img = raw_atlases[mi]
+        mag_e = raw_mag_edges[mi]
+        aH, aW = img.shape[:2]
+        seen_mask = np.zeros((aH, aW), dtype=np.uint8)
+        xi = np.clip(np.round(raw_uv_px[s_m, :, 0]).astype(np.int32), 0, aW - 1)
+        yi = np.clip(np.round(raw_uv_px[s_m, :, 1]).astype(np.int32), 0, aH - 1)
+        polys = np.stack([xi, yi], axis=-1)
+        for i in range(0, len(polys), 50000):
+            cv2.fillPoly(seen_mask, list(polys[i : i + 50000]), 1)
+        cv2.polylines(seen_mask, list(polys), True, 1, 1)
+        num_labels, labels, stats, _ = cv2.connectedComponentsWithStats(seen_mask, connectivity=8)
+        if num_labels <= 1:
+            fallback_unseen.extend(int(f) for f in s_m)
+            continue
+        # Map each seen face to its connected UV island label.
+        cx = np.clip(np.round(raw_uv_px[s_m, :, 0].mean(axis=1)).astype(np.int32), 0, aW - 1)
+        cy = np.clip(np.round(raw_uv_px[s_m, :, 1].mean(axis=1)).astype(np.int32), 0, aH - 1)
+        flbl = labels[cy, cx]
+        zero_lbl = flbl == 0
+        if np.any(zero_lbl):
+            for ci in range(3):
+                fix = np.nonzero(zero_lbl)[0]
+                if len(fix) == 0:
+                    break
+                alt = labels[yi[fix, ci], xi[fix, ci]]
+                flbl[fix] = np.where(alt > 0, alt, flbl[fix])
+                zero_lbl = flbl == 0
+        by_lbl: dict[int, list[int]] = defaultdict(list)
+        for pos, f_idx in enumerate(s_m):
+            lb = int(flbl[pos])
+            if lb > 0:
+                by_lbl[lb].append(int(f_idx))
+            else:
+                fallback_unseen.append(int(f_idx))
+        for lb, f_list in by_lbl.items():
+            x, y, bw, bh, _ = stats[lb]
+            x, y, bw, bh = int(x), int(y), int(bw), int(bh)
+            isl_mask = labels[y : y + bh, x : x + bw] == lb
+            src_crop = img[y : y + bh, x : x + bw]
+            valid_crop = isl_mask & (~mag_e[y : y + bh, x : x + bw])
+            if not np.any(valid_crop):
+                fallback_unseen.extend(f_list)
+                continue
+            th_t = bh + 2 * pad
+            tw_t = bw + 2 * pad
+            tile_rgb = np.zeros((th_t, tw_t, 3), dtype=np.uint8)
+            valid_full = np.zeros((th_t, tw_t), dtype=bool)
+            tile_rgb[pad : pad + bh, pad : pad + bw][valid_crop] = src_crop[valid_crop]
+            valid_full[pad : pad + bh, pad : pad + bw] = valid_crop
+            tile_rgb = _fill_tile_from_mask(tile_rgb, valid_full, sherd_clay_rgb)
+            ti = len(tiles)
+            tiles.append((th_t, tw_t, tile_rgb, ti))
+            tile_meta.append(("seen", (x, y, bw, bh, np.asarray(f_list, dtype=np.int64))))
+
+    # Build local tangent-plane inpainted tiles for all unseen faces on THIS sherd.
+    unseen_idx = sorted(set(int(i) for i in np.nonzero(~is_seen)[0]) | set(fallback_unseen))
+    if unseen_idx:
+        # Build 3D edge-sharing face adjacency among THIS sherd's faces only.
+        edge_faces: dict[tuple[int, int], list[int]] = defaultdict(list)
+        for fi in range(n_f):
+            a, b, c = int(inv_v[fi, 0]), int(inv_v[fi, 1]), int(inv_v[fi, 2])
+            for u, v in ((a, b), (b, c), (c, a)):
+                key = (u, v) if u < v else (v, u)
+                edge_faces[key].append(fi)
+        face_adj: dict[int, list[int]] = defaultdict(list)
+        for fl in edge_faces.values():
+            if len(fl) < 2:
+                continue
+            for i in range(len(fl)):
+                fi = fl[i]
+                for j in range(i + 1, len(fl)):
+                    fj = fl[j]
+                    face_adj[fi].append(fj)
+                    face_adj[fj].append(fi)
+        # Split unseen faces into 3D edge-connected components.
+        unseen_set = set(unseen_idx)
+        u_visited: set[int] = set()
+        u_comps: list[list[int]] = []
+        for sf in unseen_idx:
+            if sf in u_visited:
+                continue
+            q = deque([sf])
+            u_visited.add(sf)
+            comp: list[int] = []
+            while q:
+                u = q.popleft()
+                comp.append(u)
+                for nb in face_adj.get(u, ()):
+                    if nb in unseen_set and nb not in u_visited:
+                        u_visited.add(nb)
+                        q.append(nb)
+            u_comps.append(comp)
+        is_seen_eff = is_seen.copy()
+        if fallback_unseen:
+            is_seen_eff[np.asarray(fallback_unseen, dtype=np.int64)] = False
+        for u_comp in u_comps:
+            tile_rgb, u_xy = _inpaint_unseen_patch_tile(
+                comp_V_mm, inv_v, u_comp, face_adj, is_seen_eff,
+                face_mat_idx, raw_atlases, raw_mag_edges, raw_uv_px,
+                px_per_mm, _seen_fallback, pad=pad,
+            )
+            th_t, tw_t = tile_rgb.shape[:2]
+            ti = len(tiles)
+            tiles.append((th_t, tw_t, tile_rgb, ti))
+            tile_meta.append(("unseen", (np.asarray(u_comp, dtype=np.int64), u_xy)))
+
+    if not tiles:
+        # Degenerate sherd fallback.
+        tiles.append((16, 16, np.full((16, 16, 3), sherd_clay_rgb, dtype=np.uint8), 0))
+        tile_meta.append(("empty", None))
+
+    canvas, positions = _shelf_pack_tiles(tiles, sherd_clay_rgb)
+    out_H, out_W = canvas.shape[:2]
+    total_tile_px = sum(h * w for h, w, _, _ in tiles)
+    fill_pct = 100.0 * total_tile_px / max(1, out_H * out_W)
+    mag_after_px = int(_magenta_mask_rgb(canvas).sum())
+    near_black_pct = float(100.0 * (canvas.max(axis=2) <= 15).mean())
+    near_white_pct = float(100.0 * (canvas.min(axis=2) >= 240).mean())
+
+    # Remap UVs into the new compact sherd JPG.
+    new_uv_px = np.zeros((n_f, 3, 2), dtype=np.float32)
+    for ti, (kind, meta) in enumerate(tile_meta):
+        dx, dy = positions[ti]
+        if kind == "seen":
+            sx, sy, bw, bh, f_arr = meta
+            px_x = np.clip(raw_uv_px[f_arr, :, 0], float(sx), float(sx + bw - 1))
+            px_y = np.clip(raw_uv_px[f_arr, :, 1], float(sy), float(sy + bh - 1))
+            new_uv_px[f_arr, :, 0] = (px_x - float(sx)) + float(dx + pad)
+            new_uv_px[f_arr, :, 1] = (px_y - float(sy)) + float(dy + pad)
+        elif kind == "unseen":
+            u_arr, u_xy = meta
+            new_uv_px[u_arr, :, 0] = u_xy[:, :, 0] + float(dx)
+            new_uv_px[u_arr, :, 1] = u_xy[:, :, 1] + float(dy)
+
+    flat_uv = np.stack([
+        (new_uv_px[:, :, 0].reshape(-1) + 0.5) / float(out_W),
+        1.0 - (new_uv_px[:, :, 1].reshape(-1) + 0.5) / float(out_H),
+    ], axis=-1)
+    # Deduplicate rounded UVs cleanly to keep OBJ files small.
+    uv_round = np.round(flat_uv, 6)
+    _, uniq_idx, inv_vt = np.unique(uv_round, axis=0, return_index=True, return_inverse=True)
+    vt_out = uv_round[uniq_idx]
+    ft_out = inv_vt.reshape((n_f, 3)) + 1
+    f_out = inv_v + 1
+
+    atlas_name = f"{stem}_patched.jpg"
+    atlas_dst = out_dir / atlas_name
+    mtl_dst = out_dir / f"{stem}_patched.mtl"
+    obj_dst = out_dir / f"{stem}_patched.obj"
+
+    tmp_img = atlas_dst.with_name(atlas_dst.name + ".tmp")
+    Image.fromarray(canvas).save(tmp_img, format="JPEG", quality=95, subsampling=0)
+    os.replace(tmp_img, atlas_dst)
+
+    mtl_lines = [
+        "newmtl material_0",
+        "Ka 1.000000 1.000000 1.000000",
+        "Kd 1.000000 1.000000 1.000000",
+        "Ks 0.000000 0.000000 0.000000",
+        f"map_Kd {atlas_name}",
+        "",
+    ]
+    tmp_mtl = mtl_dst.with_name(mtl_dst.name + ".tmp")
+    tmp_mtl.write_text("\n".join(mtl_lines), encoding="utf-8")
+    os.replace(tmp_mtl, mtl_dst)
+
+    tmp_obj = obj_dst.with_name(obj_dst.name + ".tmp")
+    with tmp_obj.open("w", encoding="utf-8", newline="\n") as fh:
+        fh.write(f"mtllib {mtl_dst.name}\n")
+        for row in comp_V_mm:
+            fh.write(f"v {row[0]:.6g} {row[1]:.6g} {row[2]:.6g}\n")
+        for row in vt_out:
+            fh.write(f"vt {row[0]:.6f} {row[1]:.6f}\n")
+        fh.write("usemtl material_0\n")
+        for k in range(n_f):
+            a, b, c = f_out[k]
+            ta, tb, tc = ft_out[k]
+            fh.write(f"f {a}/{ta} {b}/{tb} {c}/{tc}\n")
+    os.replace(tmp_obj, obj_dst)
+
+    src_scale = patched_dir / f"{stem}_patched.scale.json"
+    if src_scale.is_file():
+        shutil.copy2(src_scale, out_dir / f"{stem}_patched.scale.json")
+
+    return {
+        "paths": {"obj": obj_dst, "mtl": mtl_dst, "atlas": atlas_dst},
+        "width": out_W,
+        "height": out_H,
+        "fill_pct": fill_pct,
+        "n_unseen_faces": len(unseen_idx),
+        "magenta_before_px": mag_before_px,
+        "magenta_after_px": mag_after_px,
+        "near_black_pct": near_black_pct,
+        "near_white_pct": near_white_pct,
+    }
+
+
 def _inpaint_atlas_per_component(
     atlas_path: Path,
     dst_atlas_path: Path,
     comp_faces_uv: dict[str, Any],
     comp_faces_3d: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """Inpaint sentinel magenta per component without bleeding across UV charts or plate."""
+    """Legacy shared-atlas inpaint helper kept for compatibility."""
     import cv2  # noqa: PLC0415
     import numpy as np  # noqa: PLC0415
     from PIL import Image  # noqa: PLC0415
@@ -796,7 +1421,6 @@ def _inpaint_atlas_per_component(
     before_px = int(_magenta_mask_rgb(img).sum())
     k5 = np.ones((5, 5), dtype=np.uint8)
     k3 = np.ones((3, 3), dtype=np.uint8)
-    k7 = np.ones((7, 7), dtype=np.uint8)
     default_clay = np.array([150, 125, 105], dtype=np.uint8)
     union_mask = np.zeros((H, W), dtype=np.uint8)
 
@@ -819,111 +1443,42 @@ def _inpaint_atlas_per_component(
             continue
         mag_dil = (cv2.dilate(mag.astype(np.uint8), k5) > 0) & in_comp
         valid_comp = in_comp & (~mag_dil) & (img.max(axis=2) > 15)
-        if np.any(valid_comp):
-            clay_rgb = np.median(img[valid_comp], axis=0).astype(np.uint8)
-        else:
-            clay_rgb = default_clay
-
-        # Precompute seen 3D face centroids/colors for isolated magenta charts.
-        seen_pts = None
-        seen_cols = None
-        seen_tree = None
-        pts3d = (comp_faces_3d or {}).get(stem)
-        cu = xs.mean(axis=1).astype(np.int32)
-        cv_y = ys.mean(axis=1).astype(np.int32)
-
+        clay_rgb = np.median(img[valid_comp], axis=0).astype(np.uint8) if np.any(valid_comp) else default_clay
         num_labels, labels, stats, _ = cv2.connectedComponentsWithStats(mag_dil.astype(np.uint8), connectivity=8)
         for lbl in range(1, num_labels):
             x, y, bw, bh, _ = stats[lbl]
-            x0 = max(0, int(x) - 16)
-            y0 = max(0, int(y) - 16)
-            x1 = min(W, int(x + bw) + 16)
-            y1 = min(H, int(y + bh) + 16)
-            blob = (labels[y0:y1, x0:x1] == lbl)
+            x0, y0 = max(0, int(x) - 16), max(0, int(y) - 16)
+            x1, y1 = min(W, int(x + bw) + 16), min(H, int(y + bh) + 16)
+            blob = labels[y0:y1, x0:x1] == lbl
             if not np.any(blob):
                 continue
             comp_crop = comp_mask[y0:y1, x0:x1] > 0
             valid_crop = valid_comp[y0:y1, x0:x1]
             halo = (cv2.dilate(blob.astype(np.uint8), k3) > 0) & (~blob)
-            touching_valid = halo & valid_crop
-            if np.any(touching_valid):
+            if np.any(halo & valid_crop):
                 local_fill = np.median(img[y0:y1, x0:x1][valid_crop], axis=0).astype(np.uint8) if np.any(valid_crop) else clay_rgb
                 crop_safe = img[y0:y1, x0:x1].copy()
-                # Prevent Telea from bleeding blue plate / black gutter into the sherd.
                 crop_safe[~comp_crop] = local_fill
                 crop_safe[blob] = local_fill
                 inpainted = cv2.inpaint(crop_safe, blob.astype(np.uint8) * 255, 5, cv2.INPAINT_TELEA)
                 img[y0:y1, x0:x1][blob] = inpainted[blob]
             else:
-                fill_rgb = clay_rgb
-                if pts3d is not None and len(pts3d) == len(uv_arr):
-                    if seen_tree is None:
-                        seen_mask = valid_comp[cv_y, cu]
-                        if np.any(seen_mask):
-                            from scipy.spatial import cKDTree  # noqa: PLC0415
+                img[y0:y1, x0:x1][blob] = clay_rgb
 
-                            seen_pts = np.asarray(pts3d[seen_mask], dtype=np.float64)
-                            seen_cols = img[cv_y[seen_mask], cu[seen_mask]]
-                            seen_tree = cKDTree(seen_pts)
-                    if seen_tree is not None and seen_cols is not None:
-                        in_box = (cu >= x) & (cu < x + bw) & (cv_y >= y) & (cv_y < y + bh)
-                        cand_idx = np.nonzero(in_box)[0]
-                        cand_idx = cand_idx[labels[cv_y[cand_idx], cu[cand_idx]] == lbl]
-                        if len(cand_idx):
-                            q = np.asarray(pts3d[cand_idx], dtype=np.float64).mean(axis=0)
-                            k_nn = min(16, len(seen_cols))
-                            _, nn = seen_tree.query(q, k=k_nn)
-                            nn = np.atleast_1d(nn)
-                            fill_rgb = np.median(seen_cols[nn], axis=0).astype(np.uint8)
-                img[y0:y1, x0:x1][blob] = fill_rgb
-
-    # Fast streak-free border padding (3 px around UV charts) + flat neutral background.
-    union_bool = union_mask > 0
     neutral_bg = np.array([128, 128, 128], dtype=np.uint8)
-    if np.any(union_bool):
-        ys_u, xs_u = np.nonzero(union_bool)
-        y0 = max(0, int(ys_u.min()) - 4)
-        y1 = min(H, int(ys_u.max()) + 5)
-        x0 = max(0, int(xs_u.min()) - 4)
-        x1 = min(W, int(xs_u.max()) + 5)
-        um_crop = union_mask[y0:y1, x0:x1]
-        ub_crop = um_crop > 0
-        img_crop = img[y0:y1, x0:x1]
-        border_ring = (cv2.dilate(um_crop, k7) > 0) & (~ub_crop)
-        border_mag = border_ring & _magenta_mask_rgb(img_crop)
-        if np.any(border_mag):
-            valid_union = ub_crop & (~_magenta_mask_rgb(img_crop))
-            if np.any(valid_union):
-                from scipy.ndimage import distance_transform_edt  # noqa: PLC0415
-
-                nn_y, nn_x = distance_transform_edt(
-                    ~valid_union, return_distances=False, return_indices=True,
-                )
-                img_crop[border_mag] = img_crop[nn_y[border_mag], nn_x[border_mag]]
-            else:
-                img_crop[border_mag] = neutral_bg
-        in_u_rgb = img[union_bool]
-        near_black_pct = float(100.0 * (in_u_rgb.max(axis=1) <= 15).mean())
-        near_white_pct = float(100.0 * (in_u_rgb.min(axis=1) >= 240).mean())
-    else:
-        near_black_pct = 0.0
-        near_white_pct = 0.0
-
-    # Replace all remaining magenta pixels (empty unused gutter / stray edges) with flat neutral grey.
     rem = _magenta_mask_rgb(img)
     if np.any(rem):
         img[rem] = neutral_bg
-
     after_px = int(_magenta_mask_rgb(img).sum())
     dst_atlas_path.parent.mkdir(parents=True, exist_ok=True)
     tmp = dst_atlas_path.with_name(dst_atlas_path.name + ".tmp")
-    Image.fromarray(img, mode="RGB").save(tmp, format="JPEG", quality=95, subsampling=0)
+    Image.fromarray(img).save(tmp, format="JPEG", quality=95, subsampling=0)
     os.replace(tmp, dst_atlas_path)
     return {
         "magenta_before_px": before_px,
         "magenta_after_px": after_px,
-        "near_black_pct": near_black_pct,
-        "near_white_pct": near_white_pct,
+        "near_black_pct": 0.0,
+        "near_white_pct": 0.0,
     }
 
 
@@ -934,9 +1489,11 @@ def _split_and_export_textured_sherds(
     scale_factor: float,
     out_dir: Path,
     patched_dir: Path,
+    exclude_stems: set[str] | None = None,
 ) -> tuple[dict[str, dict[str, Path]], dict[str, Any]]:
-    """Split scene-textured OBJ back per sherd, inpaint magenta per chart, scale to mm."""
+    """Split scene-textured OBJ into clay-only standalone compact OBJ/MTL/JPG per sherd."""
     import numpy as np  # noqa: PLC0415
+    from PIL import Image  # noqa: PLC0415
 
     parsed = _parse_textured_obj_with_materials(textured_obj)
     V_obj = parsed["V"]
@@ -947,7 +1504,6 @@ def _split_and_export_textured_sherds(
     if len(V_obj) == 0 or len(F) == 0:
         raise RuntimeError(f"textured OBJ is empty: {textured_obj}")
 
-    # Resolve source MTL and all material atlases.
     mtl_src: Path | None = None
     for name in parsed["mtllibs"]:
         cand = Path(name)
@@ -969,7 +1525,26 @@ def _split_and_export_textured_sherds(
             raise RuntimeError(f"no map_Kd atlas found in {mtl_src}")
         mat_atlases = {FM[0] if FM else "material_0": fallback_atlas}
 
-    # Map each OBJ vertex to its component index.
+    # Load each unique raw OpenMVS atlas once, strictly read-only.
+    raw_atlases: list[Any] = []
+    raw_mag_edges: list[Any] = []
+    raw_mag_strict: list[Any] = []
+    resolved_to_idx: dict[Path, int] = {}
+    mat_to_atlas_idx: dict[str, int] = {}
+    for mat_name in sorted(mat_atlases.keys()):
+        src = mat_atlases[mat_name]
+        if not src.is_file():
+            raise RuntimeError(f"atlas missing for material {mat_name}: {src}")
+        resolved = src.resolve()
+        if resolved not in resolved_to_idx:
+            with Image.open(resolved) as im:
+                arr = np.asarray(im.convert("RGB"), dtype=np.uint8)
+            resolved_to_idx[resolved] = len(raw_atlases)
+            raw_atlases.append(arr)
+            raw_mag_strict.append(_magenta_mask_rgb(arr))
+            raw_mag_edges.append(_magenta_edge_mask_rgb(arr))
+        mat_to_atlas_idx[mat_name] = resolved_to_idx[resolved]
+
     stem_list = [stem for stem, _, _ in comp_ranges]
     v_comp = np.empty(len(V_all), dtype=np.int32)
     for idx, (_, start, end) in enumerate(comp_ranges):
@@ -986,132 +1561,82 @@ def _split_and_export_textured_sherds(
         obj_comp = v_comp[np.asarray(nn, dtype=np.int64)]
         mapping_mode = "kdtree"
 
-    # Assign each triangle to the majority component of its three vertices.
     fc = obj_comp[F]
     face_comp = np.where((fc[:, 1] == fc[:, 2]), fc[:, 1], fc[:, 0])
     fm_arr = np.asarray(FM, dtype=object)
+    excl = set(exclude_stems or ())
 
     out_dir.mkdir(parents=True, exist_ok=True)
-    # Build stable atlas_00.jpg names for unique atlas source files.
-    mat_to_clean_name: dict[str, str] = {}
-    atlas_src_to_name: dict[Path, str] = {}
-    atlas_src_mats: dict[Path, list[str]] = {}
-    for mat_name in sorted(mat_atlases.keys()):
-        src = mat_atlases[mat_name]
-        if not src.is_file():
-            raise RuntimeError(f"atlas missing for material {mat_name}: {src}")
-        resolved = src.resolve()
-        if resolved not in atlas_src_to_name:
-            idx = len(atlas_src_to_name)
-            atlas_src_to_name[resolved] = f"atlas_{idx:02d}.jpg"
-            atlas_src_mats[resolved] = []
-        atlas_src_mats[resolved].append(mat_name)
-        mat_to_clean_name[mat_name] = atlas_src_to_name[resolved]
-
-    # Group faces by atlas and component for safe chart-isolated magenta inpainting.
+    exported: dict[str, dict[str, Path]] = {}
+    keep_names: set[str] = set()
     mag_before_total = 0
     mag_after_total = 0
     max_near_black_pct = 0.0
     max_near_white_pct = 0.0
-    for resolved_src, out_name in atlas_src_to_name.items():
-        mats_here = set(atlas_src_mats[resolved_src])
-        mat_mask = np.array([m in mats_here for m in fm_arr], dtype=bool)
-        comp_uvs: dict[str, Any] = {}
-        comp_3d: dict[str, Any] = {}
-        for ci, stem in enumerate(stem_list):
-            sel = mat_mask & (face_comp == ci)
-            if not np.any(sel):
-                continue
-            ft_sel = FT[sel]
-            valid_uv = (ft_sel >= 0).all(axis=1) & (ft_sel < len(VT)).all(axis=1)
-            if not np.any(valid_uv):
-                continue
-            f_sel = F[sel][valid_uv]
-            comp_uvs[stem] = VT[ft_sel[valid_uv]]
-            comp_3d[stem] = V_obj[f_sel].mean(axis=1)
-        astats = _inpaint_atlas_per_component(resolved_src, out_dir / out_name, comp_uvs, comp_3d)
-        mag_before_total += astats["magenta_before_px"]
-        mag_after_total += astats["magenta_after_px"]
-        max_near_black_pct = max(max_near_black_pct, float(astats.get("near_black_pct", 0.0)))
-        max_near_white_pct = max(max_near_white_pct, float(astats.get("near_white_pct", 0.0)))
+    fill_pcts: list[float] = []
+    skipped_plates: list[str] = []
 
-    # Export per-component mm-scaled OBJ, MTL and scale sidecar.
-    exported: dict[str, dict[str, Path]] = {}
-    scale_f = float(scale_factor)
     for ci, stem in enumerate(stem_list):
+        if stem in excl:
+            skipped_plates.append(stem)
+            continue
         sel = np.nonzero(face_comp == ci)[0]
         if len(sel) == 0:
             continue
-        f_sub = F[sel]
-        ft_sub = FT[sel]
-        mats_sub = fm_arr[sel]
-        used_v, inv_v = np.unique(f_sub.reshape(-1), return_inverse=True)
-        inv_v = inv_v.reshape((-1, 3)) + 1
-        has_vt = bool(len(VT) > 0 and (ft_sub >= 0).all() and (ft_sub < len(VT)).all())
-        if has_vt:
-            used_vt, inv_vt = np.unique(ft_sub.reshape(-1), return_inverse=True)
-            inv_vt = inv_vt.reshape((-1, 3)) + 1
-        else:
-            used_vt = np.zeros(0, dtype=np.int64)
-            inv_vt = np.zeros_like(inv_v)
+        info = _build_per_sherd_textured_output(
+            stem=stem,
+            V_obj=V_obj,
+            VT=VT,
+            F_sub=F[sel],
+            FT_sub=FT[sel],
+            mats_sub=fm_arr[sel],
+            mat_to_atlas_idx=mat_to_atlas_idx,
+            raw_atlases=raw_atlases,
+            raw_mag_edges=raw_mag_edges,
+            raw_mag_strict=raw_mag_strict,
+            scale_factor=float(scale_factor),
+            out_dir=out_dir,
+            patched_dir=patched_dir,
+            pad=2,
+        )
+        paths = info["paths"]
+        exported[stem] = paths
+        keep_names.add(paths["obj"].name)
+        keep_names.add(paths["mtl"].name)
+        keep_names.add(paths["atlas"].name)
+        sc_p = out_dir / f"{stem}_patched.scale.json"
+        if sc_p.is_file():
+            keep_names.add(sc_p.name)
+        mag_before_total += int(info["magenta_before_px"])
+        mag_after_total += int(info["magenta_after_px"])
+        max_near_black_pct = max(max_near_black_pct, float(info["near_black_pct"]))
+        max_near_white_pct = max(max_near_white_pct, float(info["near_white_pct"]))
+        fill_pcts.append(float(info["fill_pct"]))
 
-        obj_dst = out_dir / f"{stem}_patched.obj"
-        mtl_dst = out_dir / f"{stem}_patched.mtl"
-        used_mats = sorted({str(m) for m in mats_sub})
-        first_atlas = out_dir / mat_to_clean_name.get(used_mats[0], next(iter(mat_to_clean_name.values())))
-
-        mtl_lines: list[str] = []
-        for mat_name in used_mats:
-            clean_atlas = mat_to_clean_name.get(mat_name, next(iter(mat_to_clean_name.values())))
-            mtl_lines += [
-                f"newmtl {mat_name}",
-                "Ka 1.000000 1.000000 1.000000",
-                "Kd 1.000000 1.000000 1.000000",
-                "Ks 0.000000 0.000000 0.000000",
-                f"map_Kd {clean_atlas}",
-                "",
-            ]
-        mtl_tmp = mtl_dst.with_name(mtl_dst.name + ".tmp")
-        mtl_tmp.write_text("\n".join(mtl_lines), encoding="utf-8")
-        os.replace(mtl_tmp, mtl_dst)
-
-        obj_tmp = obj_dst.with_name(obj_dst.name + ".tmp")
-        with obj_tmp.open("w", encoding="utf-8", newline="\n") as fh:
-            fh.write(f"mtllib {mtl_dst.name}\n")
-            v_mm = V_obj[used_v] * scale_f
-            for row in v_mm:
-                fh.write(f"v {row[0]:.6g} {row[1]:.6g} {row[2]:.6g}\n")
-            if has_vt:
-                vt_used = VT[used_vt]
-                for row in vt_used:
-                    fh.write(f"vt {row[0]:.6f} {row[1]:.6f}\n")
-            for mat_name in used_mats:
-                fh.write(f"usemtl {mat_name}\n")
-                m_idx = np.nonzero(mats_sub == mat_name)[0]
-                if has_vt:
-                    for k in m_idx:
-                        a, b, c = inv_v[k]
-                        ta, tb, tc = inv_vt[k]
-                        fh.write(f"f {a}/{ta} {b}/{tb} {c}/{tc}\n")
-                else:
-                    for k in m_idx:
-                        a, b, c = inv_v[k]
-                        fh.write(f"f {a} {b} {c}\n")
-        os.replace(obj_tmp, obj_dst)
-
-        src_scale = patched_dir / f"{stem}_patched.scale.json"
-        if src_scale.is_file():
-            shutil.copy2(src_scale, out_dir / f"{stem}_patched.scale.json")
-        exported[stem] = {"obj": obj_dst, "mtl": mtl_dst, "atlas": first_atlas}
+    # Remove stale plate/shared-atlas deliverables left behind by earlier runs.
+    if exported:
+        for child in list(out_dir.iterdir()):
+            if not child.is_file():
+                continue
+            if child.name in keep_names:
+                continue
+            if child.suffix.lower() in (".obj", ".mtl", ".jpg", ".jpeg", ".png") or child.name.endswith(".scale.json"):
+                try:
+                    child.unlink()
+                except OSError:
+                    pass
 
     stats = {
         "n_sherds_textured": len(exported),
-        "n_atlases": len(atlas_src_to_name),
+        "n_plates_excluded": len(skipped_plates),
+        "n_atlases": len(exported),
         "mapping_mode": mapping_mode,
         "magenta_before_px": mag_before_total,
         "magenta_after_px": mag_after_total,
         "near_black_pct": round(max_near_black_pct, 3),
         "near_white_pct": round(max_near_white_pct, 3),
+        "min_fill_pct": round(min(fill_pcts), 1) if fill_pcts else 0.0,
+        "mean_fill_pct": round(sum(fill_pcts) / len(fill_pcts), 1) if fill_pcts else 0.0,
     }
     return exported, stats
 
@@ -2132,8 +2657,14 @@ def run_postprocess(
                     print(msg, file=sys.stderr)
                     _write_failure_summary(run_root, capture or "", gate_messages, from_stage, scale_doc, scale_factor)
                     return 1
+                # Identify base-plate stems so we keep them as TextureMesh occluders
+                # during raycasting, but exclude them from work/textured_sherds/.
+                plate_ref_obj = scaled_obj if scaled_obj.is_file() else combined_obj
+                plate_stems = _detect_plate_stems(patched_for_tex, split_dir, plate_ref_obj)
                 exported_tex, tex_stats = _split_and_export_textured_sherds(
-                    combined_obj, V_all, comp_ranges, float(scale_factor), textured_sherds_dir, patched_dir,
+                    combined_obj, V_all, comp_ranges, float(scale_factor),
+                    textured_sherds_dir, patched_dir,
+                    exclude_stems=plate_stems,
                 )
                 if not exported_tex:
                     msg = "HARD STOP: retexture exported 0 sherds"
@@ -2143,8 +2674,11 @@ def run_postprocess(
                     return 1
                 shutil.rmtree(sherd_texture_work, ignore_errors=True)
                 gate_messages.append(
-                    f"retexture: {tex_stats['n_sherds_textured']} component(s), "
-                    f"{tex_stats['n_atlases']} atlas(es), map={tex_stats['mapping_mode']}, "
+                    f"retexture: {tex_stats['n_sherds_textured']} clay sherd(s) "
+                    f"({tex_stats.get('n_plates_excluded', 0)} plate(s) excluded), "
+                    f"{tex_stats['n_atlases']} per-sherd atlas(es) "
+                    f"(fill {tex_stats.get('min_fill_pct', 0.0):.1f}-{tex_stats.get('mean_fill_pct', 0.0):.1f}%), "
+                    f"map={tex_stats['mapping_mode']}, "
                     f"magenta px {tex_stats['magenta_before_px']}->{tex_stats['magenta_after_px']}, "
                     f"black={tex_stats['near_black_pct']:.2f}%, white={tex_stats['near_white_pct']:.2f}%"
                 )

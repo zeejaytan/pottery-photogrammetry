@@ -259,6 +259,17 @@ class PostprocessTests(unittest.TestCase):
             direct = postprocess.is_plate_guess([196.1, 195.0, 189.9], [45.01, 210.97, 156.29], False)
             self.assertTrue(direct["is_plate_guess"])
             self.assertEqual(direct["role_guess"], "PLATE")
+            # D01 thick grey plate (mid_dim=212.9 mm) must classify as PLATE, not SHERD.
+            d01_plate = postprocess.is_plate_guess([193.9, 189.4, 179.7], [45.3, 212.9, 235.4], False)
+            self.assertTrue(d01_plate["is_plate_guess"])
+            self.assertEqual(d01_plate["role_guess"], "PLATE")
+            # M04 large plate (mid_dim=225.6 mm) must also classify as PLATE.
+            m04_plate = postprocess.is_plate_guess([116.0, 97.0, 55.0], [45.7, 225.6, 232.0], False)
+            self.assertTrue(m04_plate["is_plate_guess"])
+            # Large closed clay sherd stays SHERD.
+            clay = postprocess.is_plate_guess([110.0, 130.0, 160.0], [116.5, 154.4, 130.0], True)
+            self.assertFalse(clay["is_plate_guess"])
+            self.assertEqual(clay["role_guess"], "SHERD")
 
     def test_uv_endpoints_and_scale_obj_preserve(self):
         self.assertEqual(postprocess.uv_pixel_index(10, 20, 0.0, 0.0), (0, 19))
@@ -711,20 +722,27 @@ class PostprocessTests(unittest.TestCase):
             self.assertFalse((run / "work" / "sherd_texture_work").exists())
 
             tex_dir = run / "work" / "textured_sherds"
-            atlas_clean = tex_dir / "atlas_00.jpg"
+            # Base plate excluded from exported textured_sherds/ (only clay sherd_01 exported).
+            self.assertFalse((tex_dir / "atlas_00.jpg").exists())
+            self.assertFalse((tex_dir / "sherd_02_comp001_patched.obj").exists())
+            self.assertFalse((tex_dir / "sherd_02_comp001_patched.jpg").exists())
+
+            atlas_clean = tex_dir / "sherd_01_comp000_patched.jpg"
             self.assertTrue(atlas_clean.is_file())
             clean_rgb = np.asarray(Image.open(atlas_clean).convert("RGB"))
-            # 0 magenta pixels remaining anywhere in atlas
+            # 0 magenta pixels remaining anywhere in sherd texture
             self.assertEqual(int(postprocess._magenta_mask_rgb(clean_rgb).sum()), 0)
-            # Inpainted spot inside clay chart stayed clay-colored, not blue plate!
-            patch_px = clean_rgb[40:48, 12:20].mean(axis=(0, 1))
-            self.assertGreater(float(patch_px[0]), float(patch_px[2]))  # R > B (clay, not blue)
+            # No blue plate bleed anywhere in sherd texture
+            self.assertEqual(int(((clean_rgb[..., 2].astype(int) - clean_rgb[..., 0].astype(int)) > 20).sum()), 0)
+            # Sherd texture stays warm clay
+            self.assertGreater(float(clean_rgb[..., 0].mean()), float(clean_rgb[..., 2].mean()))
 
             # Per-sherd OBJ, MTL, scale.json exist and OBJ is scaled back to mm
             s1_obj = tex_dir / "sherd_01_comp000_patched.obj"
             s1_mtl = tex_dir / "sherd_01_comp000_patched.mtl"
             self.assertTrue(s1_obj.is_file())
             self.assertTrue(s1_mtl.is_file())
+            self.assertIn("map_Kd sherd_01_comp000_patched.jpg", s1_mtl.read_text(encoding="utf-8"))
             self.assertTrue((tex_dir / "sherd_01_comp000_patched.scale.json").is_file())
             v_lines = [ln.split() for ln in s1_obj.read_text(encoding="utf-8").splitlines() if ln.startswith("v ")]
             max_coord = max(abs(float(tok)) for row in v_lines for tok in row[1:4])
@@ -732,16 +750,136 @@ class PostprocessTests(unittest.TestCase):
 
             manifest = QAManifest.model_validate(json.loads((run / "out" / "qa_manifest.json").read_text(encoding="utf-8")))
             s1 = next(s for s in manifest.sherds if s.sherd_id == "sherd_01")
+            s2 = next(s for s in manifest.sherds if s.sherd_id == "sherd_02")
             self.assertEqual(s1.textured_obj, "work/textured_sherds/sherd_01_comp000_patched.obj")
             self.assertEqual(s1.textured_mtl, "work/textured_sherds/sherd_01_comp000_patched.mtl")
-            self.assertEqual(s1.textured_atlas, "work/textured_sherds/atlas_00.jpg")
+            self.assertEqual(s1.textured_atlas, "work/textured_sherds/sherd_01_comp000_patched.jpg")
+            self.assertIsNone(s2.textured_obj)
             self.assertEqual(manifest.scene_renders.textured_overview, "out/renders/textured_sherds_overview.png")
             self.assertTrue((run / "out" / "renders" / "textured_sherds_overview.png").is_file())
             summary = json.loads((run / "out" / "run_summary.json").read_text(encoding="utf-8"))
             retex_msgs = [m for m in summary["stages"]["post"]["gate_messages"] if m.startswith("retexture:")]
             self.assertEqual(len(retex_msgs), 1)
+            self.assertIn("1 plate(s) excluded", retex_msgs[0])
             self.assertIn("black=", retex_msgs[0])
             self.assertIn("white=", retex_msgs[0])
+
+    def test_retexture_shared_degenerate_uv_isolates_clay_from_plate(self):
+        """Plate + 2 clay sherds share one collapsed 0-area UV pixel (0.5, 0.5).
+
+        Each clay sherd must get its own compact JPG, zero plate files, zero magenta,
+        zero blue plate pixels, and unseen faces must match its own surrounding clay.
+        """
+        with tempfile.TemporaryDirectory() as td:
+            td = Path(td)
+            tex_work = td / "tex_work"
+            out_dir = td / "textured_sherds"
+            patched_dir = td / "patched"
+            tex_work.mkdir(parents=True)
+            patched_dir.mkdir(parents=True)
+            # Stale files from an earlier shared-atlas export must be removed.
+            out_dir.mkdir(parents=True)
+            (out_dir / "atlas_00.jpg").write_bytes(b"stale")
+            (out_dir / "sherd_01_comp000_patched.obj").write_text("stale", encoding="utf-8")
+
+            # Raw 128x128 OpenMVS atlas:
+            # - top-left quadrant: blue plate [20, 70, 220]
+            # - bottom-left quadrant: warm terracotta sherd A [180, 110, 75]
+            # - bottom-right quadrant: pale buff sherd B [210, 190, 160]
+            # - exact collapsed degenerate pixel (64, 64) == sentinel magenta [255, 0, 255]
+            atlas = np.zeros((128, 128, 3), dtype=np.uint8)
+            atlas[:64, :64] = (20, 70, 220)
+            atlas[64:, :64] = (180, 110, 75)
+            atlas[64:, 64:] = (210, 190, 160)
+            atlas[:64, 64:] = (128, 128, 128)
+            atlas[64, 64] = (255, 0, 255)
+            atlas_p = tex_work / "scene_material_00_map_Kd.png"
+            Image.fromarray(atlas).save(atlas_p)
+            mtl_p = tex_work / "scene.mtl"
+            mtl_p.write_text(f"newmtl m0\nmap_Kd {atlas_p.name}\n", encoding="utf-8")
+
+            # 3 components: plate (4 faces), sherd A (4 faces, 1 unseen), sherd B (4 faces, 1 unseen)
+            V_plate = np.array([[0, 0, 0], [10, 0, 0], [10, 10, 0], [0, 10, 0], [0, 0, 1]], dtype=np.float64)
+            F_plate = np.array([[0, 1, 2], [0, 2, 3], [0, 1, 4], [1, 2, 4]], dtype=np.int64)
+            V_a = np.array([[100, 0, 0], [110, 0, 0], [100, 10, 0], [100, 0, 10]], dtype=np.float64)
+            F_a = np.array([[0, 1, 2], [0, 1, 3], [1, 2, 3], [0, 2, 3]], dtype=np.int64)
+            V_b = np.array([[200, 0, 0], [210, 0, 0], [200, 10, 0], [200, 0, 10]], dtype=np.float64)
+            F_b = np.array([[0, 1, 2], [0, 1, 3], [1, 2, 3], [0, 2, 3]], dtype=np.int64)
+
+            V_all = np.vstack([V_plate, V_a, V_b])
+            comp_ranges = [
+                ("sherd_01_comp000", 0, 5),
+                ("sherd_02_comp001", 5, 9),
+                ("sherd_03_comp002", 9, 13),
+            ]
+            # Write combined OBJ with collapsed shared UV (0.5, 0.5) on:
+            # - plate face 3
+            # - sherd A face 3 (unseen clamp face)
+            # - sherd B face 3 (unseen clamp face)
+            lines = [f"mtllib {mtl_p.name}"]
+            for x, y, z in V_all:
+                lines.append(f"v {x} {y} {z}")
+            # vt 1..3: plate blue region (top-left: u in 0.05..0.4, v in 0.6..0.95)
+            # vt 4..6: terracotta region (bottom-left: u in 0.05..0.4, v in 0.05..0.4)
+            # vt 7..9: pale buff region (bottom-right: u in 0.55..0.95, v in 0.05..0.4)
+            # vt 10: shared collapsed magenta pixel (0.5, 0.5)
+            lines += [
+                "vt 0.05 0.60", "vt 0.40 0.60", "vt 0.20 0.90",
+                "vt 0.05 0.05", "vt 0.40 0.05", "vt 0.20 0.38",
+                "vt 0.55 0.05", "vt 0.95 0.05", "vt 0.75 0.38",
+                "vt 0.50 0.50",
+                "usemtl m0",
+            ]
+            for i, f in enumerate(F_plate):
+                if i == 3:
+                    lines.append(f"f {f[0]+1}/10 {f[1]+1}/10 {f[2]+1}/10")
+                else:
+                    lines.append(f"f {f[0]+1}/1 {f[1]+1}/2 {f[2]+1}/3")
+            for i, f in enumerate(F_a):
+                if i == 3:
+                    lines.append(f"f {f[0]+6}/10 {f[1]+6}/10 {f[2]+6}/10")
+                else:
+                    lines.append(f"f {f[0]+6}/4 {f[1]+6}/5 {f[2]+6}/6")
+            for i, f in enumerate(F_b):
+                if i == 3:
+                    lines.append(f"f {f[0]+10}/10 {f[1]+10}/10 {f[2]+10}/10")
+                else:
+                    lines.append(f"f {f[0]+10}/7 {f[1]+10}/8 {f[2]+10}/9")
+            obj_p = tex_work / "scene.obj"
+            obj_p.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+            exported, stats = postprocess._split_and_export_textured_sherds(
+                obj_p, V_all, comp_ranges, 1.0, out_dir, patched_dir,
+                exclude_stems={"sherd_01_comp000"},
+            )
+            self.assertEqual(set(exported.keys()), {"sherd_02_comp001", "sherd_03_comp002"})
+            self.assertEqual(stats["n_plates_excluded"], 1)
+            # Stale files gone
+            self.assertFalse((out_dir / "atlas_00.jpg").exists())
+            self.assertFalse((out_dir / "sherd_01_comp000_patched.obj").exists())
+
+            # Check sherd A (warm terracotta) and sherd B (pale buff)
+            for stem, exp_rgb in (
+                ("sherd_02_comp001", (180, 110, 75)),
+                ("sherd_03_comp002", (210, 190, 160)),
+            ):
+                p = exported[stem]["atlas"]
+                obj = exported[stem]["obj"]
+                self.assertTrue(p.is_file())
+                arr = np.asarray(Image.open(p).convert("RGB"))
+                self.assertEqual(int(postprocess._magenta_mask_rgb(arr).sum()), 0)
+                # Zero blue-plate pixels anywhere in clay JPG
+                self.assertEqual(int(((arr[..., 2].astype(int) - arr[..., 0].astype(int)) > 15).sum()), 0)
+                # Every face (including face 3, formerly collapsed magenta!) samples this sherd's own clay
+                parsed = postprocess._parse_textured_obj_with_materials(obj)
+                H, W = arr.shape[:2]
+                uvs = parsed["VT"][parsed["FT"][3]]
+                cx = int(np.clip(round(uvs[:, 0].mean() * W), 0, W - 1))
+                cy = int(np.clip(round((1.0 - uvs[:, 1].mean()) * H), 0, H - 1))
+                px = arr[cy, cx].astype(float)
+                self.assertLess(np.linalg.norm(px - np.array(exp_rgb, dtype=float)), 18.0, (stem, px, exp_rgb))
+                if stem == "sherd_02_comp001":
+                    self.assertGreater(px[0], px[2] + 50.0)
 
     def test_explicit_retexture_hard_stops_without_dense_images(self):
         with tempfile.TemporaryDirectory() as td:

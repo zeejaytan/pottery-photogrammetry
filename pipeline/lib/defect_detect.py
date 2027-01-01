@@ -1748,6 +1748,231 @@ def map_magenta_faces_to_mesh(V_target, F_target, V_src, F_src, src_mag_mask, to
     return d <= float(tol_mm)
 
 
+def _split_face_indices_connected(F, face_indices):
+    """Split an array of face indices into 3D edge-connected components in O(|face_indices|)."""
+    cl = [int(i) for i in face_indices]
+    if len(cl) <= 1:
+        return [cl] if cl else []
+    edge_map = defaultdict(list)
+    for pos, fi in enumerate(cl):
+        a, b, c = int(F[fi, 0]), int(F[fi, 1]), int(F[fi, 2])
+        for u, v in ((a, b), (b, c), (c, a)):
+            key = (u, v) if u < v else (v, u)
+            edge_map[key].append(pos)
+    fadj = defaultdict(list)
+    for fl in edge_map.values():
+        if len(fl) < 2:
+            continue
+        for i in range(len(fl)):
+            pi = fl[i]
+            for j in range(i + 1, len(fl)):
+                pj = fl[j]
+                fadj[pi].append(pj)
+                fadj[pj].append(pi)
+    seen = [False] * len(cl)
+    comps = []
+    for start in range(len(cl)):
+        if seen[start]:
+            continue
+        q = deque([start])
+        seen[start] = True
+        comp = []
+        while q:
+            u = q.popleft()
+            comp.append(cl[u])
+            for nb in fadj[u]:
+                if not seen[nb]:
+                    seen[nb] = True
+                    q.append(nb)
+        comps.append(comp)
+    comps.sort(key=len, reverse=True)
+    return comps
+
+
+def _rescue_protruding_subbumps_from_seed(
+    V,
+    F,
+    adj,
+    normals,
+    fold,
+    areas,
+    total_area,
+    sub_faces,
+    clean_tree,
+    clean_pts,
+    clean_normals,
+    *,
+    min_seed_faces=6,
+    min_bump_height_mm=1.5,
+    spike_fold_height_mm=1.2,
+    spike_fold_deg=45.0,
+    skirt_min_height_mm=0.35,
+    skirt_max_dist_mm=6.0,
+    max_seed_span_mm=25.0,
+    max_area_frac=0.15,
+    max_hole_perimeter_mm=150.0,
+    large_span_mm=8.0,
+):
+    """Rescue sharp protruding clamp spikes sitting inside an oversized magenta strip.
+
+    Computes signed height of each vertex relative to nearby clean (non-magenta) clay
+    using median_i((V[v] - p_i) . n_i). Flat rim corners and shadow strips stay ~0 mm,
+    while protruding clamp spikes score strongly positive and are extracted as bounded
+    patches without removing the surrounding flat strip.
+    """
+    if clean_tree is None or len(clean_pts) < 10 or len(sub_faces) == 0:
+        return []
+    sub_arr = np.asarray(sub_faces, dtype=np.int64)
+    seed_v_set = set(int(v) for v in F[sub_arr].ravel())
+    if not seed_v_set:
+        return []
+    # Check oversized region vertices plus 1-ring border so spike shoulders are included.
+    cand_v_set = set(seed_v_set)
+    for v in seed_v_set:
+        cand_v_set.update(int(w) for w in adj[v])
+    cand_arr = np.asarray(sorted(cand_v_set), dtype=np.int64)
+    cand_pts = V[cand_arr]
+
+    k_q = min(48, len(clean_pts))
+    dists, idxs = clean_tree.query(cand_pts, k=k_q, distance_upper_bound=12.0)
+    if idxs.ndim == 1:
+        dists = dists[:, None]
+        idxs = idxs[:, None]
+
+    h_map = {}
+    for row_i, v in enumerate(cand_arr):
+        d_row = dists[row_i]
+        idx_row = idxs[row_i]
+        valid = np.isfinite(d_row) & (idx_row < len(clean_pts))
+        sel = valid & (d_row >= 2.0)
+        if int(sel.sum()) < 10:
+            sel = valid & (d_row >= 0.5)
+        if int(sel.sum()) < 10:
+            continue
+        nb_idx = idx_row[sel]
+        diff = cand_pts[row_i] - clean_pts[nb_idx]
+        dots = np.einsum("ij,ij->i", diff, clean_normals[nb_idx])
+        h_map[int(v)] = float(np.median(dots))
+
+    if not h_map:
+        return []
+
+    spike_verts = set()
+    for v in seed_v_set:
+        hv = h_map.get(v)
+        if hv is None:
+            continue
+        if hv >= float(min_bump_height_mm) or (
+            hv >= float(spike_fold_height_mm) and float(fold[v]) >= float(spike_fold_deg)
+        ):
+            spike_verts.add(v)
+    if not spike_verts:
+        return []
+
+    # Group spike seed vertices into connected components on the mesh.
+    raw_comps = connected_components_vertices(spike_verts, adj)
+    # Also compute h_local on 2 more rings around spike_verts if needed for skirt growth.
+    skirt_cand = set(spike_verts)
+    frontier = set(spike_verts)
+    for _ in range(4):
+        nxt = set()
+        for v in frontier:
+            for w in adj[v]:
+                w = int(w)
+                if w not in skirt_cand:
+                    skirt_cand.add(w)
+                    nxt.add(w)
+        frontier = nxt
+    need_h = sorted(v for v in skirt_cand if v not in h_map)
+    if need_h:
+        nh_arr = np.asarray(need_h, dtype=np.int64)
+        nh_pts = V[nh_arr]
+        nd, ni = clean_tree.query(nh_pts, k=k_q, distance_upper_bound=12.0)
+        if ni.ndim == 1:
+            nd = nd[:, None]
+            ni = ni[:, None]
+        for row_i, v in enumerate(nh_arr):
+            d_row = nd[row_i]
+            idx_row = ni[row_i]
+            valid = np.isfinite(d_row) & (idx_row < len(clean_pts))
+            sel = valid & (d_row >= 2.0)
+            if int(sel.sum()) < 10:
+                sel = valid & (d_row >= 0.5)
+            if int(sel.sum()) < 10:
+                continue
+            nb_idx = idx_row[sel]
+            diff = nh_pts[row_i] - clean_pts[nb_idx]
+            dots = np.einsum("ij,ij->i", diff, clean_normals[nb_idx])
+            h_map[int(v)] = float(np.median(dots))
+
+    rescued = []
+    for scomp in raw_comps:
+        s_set = set(int(v) for v in scomp)
+        s_pts = V[np.asarray(sorted(s_set), dtype=np.int64)]
+        s_tree = cKDTree(s_pts)
+        # Grow down the protruding spike skirt while height stays clearly above clay.
+        expanded = set(s_set)
+        q = deque(sorted(s_set))
+        while q:
+            u = q.popleft()
+            for w in adj[u]:
+                w = int(w)
+                if w in expanded:
+                    continue
+                hw = h_map.get(w)
+                if hw is None or hw < float(skirt_min_height_mm):
+                    continue
+                dw, _ = s_tree.query(V[w], k=1)
+                if float(dw) <= float(skirt_max_dist_mm):
+                    expanded.add(w)
+                    q.append(w)
+        # Add 1-ring collar to land cleanly on unaffected clay surrounding the spike.
+        for v in list(expanded):
+            expanded.update(int(w) for w in adj[v])
+        face_idx = _region_face_positions(F, expanded)
+        if len(face_idx) < int(min_seed_faces):
+            continue
+        arr = np.asarray(sorted(expanded), dtype=np.int64)
+        pts = V[arr]
+        span = float(np.linalg.norm(pts.max(axis=0) - pts.min(axis=0)))
+        if span > float(max_seed_span_mm):
+            continue
+        area = float(areas[face_idx].sum())
+        area_frac = area / total_area if total_area > 0 else 1.0
+        if area_frac > float(max_area_frac):
+            continue
+        if _region_boundary_perimeter(V, F, face_idx) > float(max_hole_perimeter_mm):
+            continue
+        center = pts.mean(axis=0)
+        ext = float(np.max(np.linalg.norm(pts - center, axis=1))) if len(arr) else 0.0
+        h_vals = [h_map[v] for v in s_set if v in h_map]
+        h_max = float(max(h_vals)) if h_vals else 0.0
+        if len(pts) >= 3:
+            P = pts - pts.mean(axis=0)
+            ev = np.sort(np.linalg.eigvalsh((P.T @ P) / max(len(P), 1)))
+            elong = math.sqrt(max(float(ev[-1]), 1e-12) / max(float(ev[-2]), 1e-12))
+        else:
+            elong = 1.0
+        rescued.append({
+            "id": 0,
+            "seed": "texture_magenta_spike_rescue",
+            "vertices": expanded,
+            "face_indices": face_idx,
+            "n_vertices_removed": int(len(expanded)),
+            "n_faces_removed": int(len(face_idx)),
+            "removed_area_mm2": float(area),
+            "center_mm": [float(x) for x in center],
+            "worst_deviation_mm": float(h_max),
+            "protrusion_extent_mm": float(ext),
+            "large": bool(ext > float(large_span_mm)),
+            "area_frac": float(area_frac),
+            "span_seed_mm": float(span),
+            "elong": float(elong),
+            "h_abs_max_mm": float(h_max),
+        })
+    return rescued
+
+
 def detect_magenta_seeded_patches(
     V,
     F,
@@ -1802,6 +2027,25 @@ def detect_magenta_seeded_patches(
     mag_faces = np.nonzero(mask)[0]
     if len(mag_faces) == 0:
         return result
+    # Clean (non-magenta) clay vertices and unit normals, built lazily only if needed.
+    clean_cache = [None]
+
+    def _get_clean_ref():
+        if clean_cache[0] is not None:
+            return clean_cache[0]
+        mag_vert = np.zeros(nv, dtype=bool)
+        mag_vert[F[mag_faces].ravel()] = True
+        clean_idx = np.nonzero(~mag_vert)[0]
+        if len(clean_idx) < 10:
+            clean_cache[0] = (None, np.zeros((0, 3)), np.zeros((0, 3)))
+        else:
+            c_pts = V[clean_idx]
+            c_n = normals[clean_idx]
+            c_len = np.linalg.norm(c_n, axis=1, keepdims=True)
+            c_n = c_n / np.maximum(c_len, 1e-15)
+            clean_cache[0] = (cKDTree(c_pts), c_pts, c_n)
+        return clean_cache[0]
+
     centroids = V[F[mag_faces]].mean(axis=1)
     ctree = cKDTree(centroids)
     nbrs = ctree.query_ball_tree(ctree, r=float(cluster_radius_mm))
@@ -1823,11 +2067,16 @@ def detect_magenta_seeded_patches(
                     q.append(j)
         clusters.append(comp)
     clusters.sort(key=len, reverse=True)
+    # Build queue of face-index arrays so oversized merged clusters can split into
+    # independent 3D edge-connected components before rejection.
+    work_queue = deque(
+        (mag_faces[np.asarray(comp, dtype=np.int64)], False) for comp in clusters
+    )
     accepted = []
-    for comp in clusters:
-        if len(comp) < int(min_seed_faces):
+    while work_queue:
+        cl_faces, already_split = work_queue.popleft()
+        if len(cl_faces) < int(min_seed_faces):
             continue
-        cl_faces = mag_faces[np.asarray(comp, dtype=np.int64)]
         seed_v_set = set(int(v) for v in F[cl_faces].ravel())
         seed_arr = np.asarray(sorted(seed_v_set), dtype=np.int64)
         pts_seed = V[seed_arr]
@@ -1880,6 +2129,40 @@ def detect_magenta_seeded_patches(
             elif span_seed < float(min_seed_span_mm):
                 reason = "seed-too-small"
         if reason is not None:
+            if reason in ("seed-too-long", "elongated"):
+                # 1) Split clusters merged only by cluster_radius_mm into 3D face-connected parts.
+                if not already_split:
+                    sub_comps = _split_face_indices_connected(F, cl_faces)
+                    if len(sub_comps) > 1:
+                        for sc in sub_comps:
+                            work_queue.append((np.asarray(sc, dtype=np.int64), True))
+                        continue
+                # 2) Rescue sharp protruding clamp spikes inside oversized magenta bands.
+                c_tree, c_pts, c_n = _get_clean_ref()
+                rescued = _rescue_protruding_subbumps_from_seed(
+                    V, F, adj, normals, fold, areas, total_area,
+                    cl_faces, c_tree, c_pts, c_n,
+                    min_seed_faces=6,
+                    min_bump_height_mm=max(1.5, float(elong_bump_min_height_mm)),
+                    spike_fold_height_mm=1.2,
+                    spike_fold_deg=45.0,
+                    skirt_min_height_mm=max(0.35, float(skirt_min_height_mm)),
+                    skirt_max_dist_mm=max(6.0, float(skirt_max_dist_mm)),
+                    max_seed_span_mm=float(max_seed_span_mm),
+                    max_area_frac=float(max_area_frac),
+                    max_hole_perimeter_mm=float(max_hole_perimeter_mm),
+                    large_span_mm=float(large_span_mm),
+                )
+                if rescued:
+                    for rec in rescued:
+                        f_idx = rec["face_indices"]
+                        if any(result["face_mask"][int(fi)] for fi in f_idx):
+                            continue
+                        arr = np.asarray(sorted(rec["vertices"]), dtype=np.int64)
+                        accepted.append(rec)
+                        result["face_mask"][f_idx] = True
+                        result["vertices_mask"][arr] = True
+                    continue
             skipped_rec["reason"] = reason
             result["skipped"].append(skipped_rec)
             continue

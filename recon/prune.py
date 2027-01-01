@@ -279,11 +279,16 @@ if summary_error:
     keeper_errors.append(summary_error)
 
 qa_path = run_dir / "out" / "qa_manifest.json"
+plate_stems = set()
 if not qa_path.is_file():
     keeper_errors.append("missing out/qa_manifest.json")
 else:
     try:
-        json.loads(qa_path.read_text(encoding="utf-8"))
+        qa_doc = json.loads(qa_path.read_text(encoding="utf-8"))
+        if isinstance(qa_doc, dict):
+            for sh_info in qa_doc.get("sherds") or []:
+                if isinstance(sh_info, dict) and sh_info.get("is_plate_guess") and sh_info.get("stem"):
+                    plate_stems.add(str(sh_info["stem"]))
     except Exception as exc:
         keeper_errors.append(f"invalid out/qa_manifest.json: {exc}")
 
@@ -366,7 +371,7 @@ else:
     objs = sorted(p for p in tex_dir.glob("*.obj") if p.is_file() and p.stat().st_size > 0)
     mtls_present = sorted(p for p in tex_dir.glob("*.mtl") if p.is_file() and p.stat().st_size > 0)
     atlases_present = sorted(
-        p for p in list(tex_dir.glob("atlas_*.jpg")) + list(tex_dir.glob("atlas_*.png"))
+        p for p in list(tex_dir.glob("*.jpg")) + list(tex_dir.glob("*.jpeg")) + list(tex_dir.glob("*.png"))
         if p.is_file() and p.stat().st_size > 0
     )
     if not objs:
@@ -374,9 +379,12 @@ else:
     if not mtls_present:
         keeper_errors.append("work/textured_sherds has no non-empty .mtl")
 
-    # Every patched sherd stem must have matching .obj and .mtl
+    # Every non-plate patched sherd stem must have matching .obj and .mtl
     for ply in patched_plys:
         stem = ply.stem
+        base_stem = stem[:-8] if stem.endswith("_patched") else stem
+        if base_stem in plate_stems or stem in plate_stems:
+            continue
         exp_obj = tex_dir / f"{stem}.obj"
         exp_mtl = tex_dir / f"{stem}.mtl"
         if not exp_obj.is_file() or exp_obj.stat().st_size == 0:
@@ -473,7 +481,7 @@ else:
     all_images_map = {p.resolve(): p for p in atlases_present}
     all_images_map.update(referenced_images)
     if not all_images_map:
-        keeper_errors.append("work/textured_sherds has no non-empty atlas_*.jpg/png or referenced map_Kd images")
+        keeper_errors.append("work/textured_sherds has no non-empty .jpg/.png texture images")
     else:
         for ip in sorted(all_images_map.values(), key=lambda p: p.name):
             if _verify_image_file(ip):

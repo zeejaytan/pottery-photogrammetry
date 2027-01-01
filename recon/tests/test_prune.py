@@ -458,6 +458,97 @@ class PruneTests(unittest.TestCase):
         self.assertIn("work/textured_sherds", script)
         self.assertIn("*.obj|*.mtl|*.jpg|*.png|*.scale.json", script)
 
+    def test_clay_only_per_sherd_textured_sherds_accepted_and_missing_clay_refused(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            runs_dir = root / "runs"
+            bdir = _make_clean_bins(root)
+            rid = "20261227-0126_02f3909_clayonly"
+            run = _populate_run(runs_dir, rid, include_textured=False)
+            # Mark sherd_01_comp000 as plate; add clay sherd_02_comp001.
+            (run / "out" / "qa_manifest.json").write_text(
+                json.dumps({
+                    "schema_version": "1.0",
+                    "run_id": rid,
+                    "overall_badge": "WARN",
+                    "sherds": [
+                        {"sherd_id": "sherd_01", "stem": "sherd_01_comp000", "is_plate_guess": True},
+                        {"sherd_id": "sherd_02", "stem": "sherd_02_comp001", "is_plate_guess": False},
+                    ],
+                }),
+                encoding="utf-8",
+            )
+            (run / "work" / "patched" / "sherd_02_comp001_patched.ply").write_bytes(
+                b"ply\nformat ascii 1.0\nend_header\n"
+            )
+            (run / "work" / "patched" / "sherd_02_comp001_patched.scale.json").write_text(
+                '{"units":"mm"}', encoding="utf-8"
+            )
+            tex_dir = run / "work" / "textured_sherds"
+            tex_dir.mkdir(parents=True)
+            (tex_dir / "sherd_02_comp001_patched.obj").write_text(
+                "mtllib sherd_02_comp001_patched.mtl\n"
+                "v 0 0 0\nv 1 0 0\nv 0 1 0\n"
+                "vt 0 0\nvt 1 0\nvt 0 1\n"
+                "usemtl material_0\nf 1/1 2/2 3/3\n",
+                encoding="utf-8",
+            )
+            (tex_dir / "sherd_02_comp001_patched.mtl").write_text(
+                "newmtl material_0\nmap_Kd sherd_02_comp001_patched.jpg\n",
+                encoding="utf-8",
+            )
+            (tex_dir / "sherd_02_comp001_patched.jpg").write_bytes(_valid_jpeg_bytes())
+
+            res = prune.prune_run(
+                rid, apply=True, force=True, runner=_make_stub_runner(bdir),
+                runs_dir=str(runs_dir), index_path=str(runs_dir / "index.tsv"),
+                artifacts_root=root / "artifacts",
+            )
+            self.assertTrue(res["ok"], res)
+            self.assertEqual(
+                res["verified_deliverables"],
+                {"patched_plys": 2, "textured_objs": 1, "textured_mtls": 1, "textured_atlases": 1},
+            )
+
+            # Corrupt the clay sherd's per-sherd JPG -> must refuse (rc 12).
+            rid2 = "20261227-0126_02f3909_claybad"
+            run2 = _populate_run(runs_dir, rid2, include_textured=False)
+            (run2 / "out" / "qa_manifest.json").write_text(
+                json.dumps({
+                    "schema_version": "1.0",
+                    "run_id": rid2,
+                    "overall_badge": "WARN",
+                    "sherds": [
+                        {"sherd_id": "sherd_01", "stem": "sherd_01_comp000", "is_plate_guess": True},
+                        {"sherd_id": "sherd_02", "stem": "sherd_02_comp001", "is_plate_guess": False},
+                    ],
+                }),
+                encoding="utf-8",
+            )
+            (run2 / "work" / "patched" / "sherd_02_comp001_patched.ply").write_bytes(
+                b"ply\nformat ascii 1.0\nend_header\n"
+            )
+            (run2 / "work" / "patched" / "sherd_02_comp001_patched.scale.json").write_text(
+                '{"units":"mm"}', encoding="utf-8"
+            )
+            tex2 = run2 / "work" / "textured_sherds"
+            tex2.mkdir(parents=True)
+            (tex2 / "sherd_02_comp001_patched.obj").write_text(
+                "mtllib sherd_02_comp001_patched.mtl\nv 0 0 0\nvt 0 0\nf 1/1 1/1 1/1\n", encoding="utf-8"
+            )
+            (tex2 / "sherd_02_comp001_patched.mtl").write_text(
+                "newmtl material_0\nmap_Kd sherd_02_comp001_patched.jpg\n", encoding="utf-8"
+            )
+            (tex2 / "sherd_02_comp001_patched.jpg").write_bytes(b"\xff\xd8bad")
+            res2 = prune.prune_run(
+                rid2, apply=True, force=True, runner=_make_stub_runner(bdir),
+                runs_dir=str(runs_dir), index_path=str(runs_dir / "index.tsv"),
+                artifacts_root=root / "artifacts",
+            )
+            self.assertFalse(res2["ok"])
+            self.assertEqual(res2["returncode"], 12)
+            self.assertTrue(any("sherd_02_comp001_patched.jpg" in e for e in res2["keeper_errors"]))
+
 
 if __name__ == "__main__":
     unittest.main()

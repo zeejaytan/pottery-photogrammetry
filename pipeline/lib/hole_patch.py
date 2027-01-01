@@ -1790,7 +1790,9 @@ def repair_mesh(
     thin_fin_face_mask = np.asarray(thin_fin_res["face_mask"], dtype=bool)
     removed_mask = stub_face_mask | closed_face_mask | thin_fin_face_mask
     # Never carve an unfillable outline gash: drop any removed connected component
-    # whose boundary perimeter exceeds the configured hole limit (ribbon cap for thin fins).
+    # whose own boundary perimeter exceeds the configured hole limit, AND any
+    # removed component(s) whose union with a pre-existing open hole produces a
+    # resulting boundary loop longer than that limit (e.g. A01 sherd_06).
     fin_perim_cap = max(float(cfg["max_hole_perimeter_mm"]), float(cfg["thin_fin_max_perimeter_mm"]))
     for comp_faces in dd.connected_components_faces(removed_mask, F):
         if not comp_faces:
@@ -1799,6 +1801,32 @@ def repair_mesh(
         perim_limit = fin_perim_cap if has_fin else float(cfg["max_hole_perimeter_mm"])
         if dd._region_boundary_perimeter(Vmm, F, comp_faces) > perim_limit:
             removed_mask[np.asarray(comp_faces, dtype=np.int64)] = False
+    for _guard_iter in range(16):
+        if not bool(removed_mask.any()):
+            break
+        rem_comps = dd.connected_components_faces(removed_mask, F)
+        if not rem_comps:
+            break
+        comp_vert_sets = [
+            set(int(v) for v in F[np.asarray(cf, dtype=np.int64)].ravel())
+            for cf in rem_comps
+        ]
+        comp_has_fin = [any(thin_fin_face_mask[int(fi)] for fi in cf) for cf in rem_comps]
+        dropped_any = False
+        for lp in find_boundary_loops(F[~removed_mask]):
+            if len(lp) < 3:
+                continue
+            lp_set = set(int(v) for v in lp)
+            touching = [ci for ci, vs in enumerate(comp_vert_sets) if vs.intersection(lp_set)]
+            if not touching:
+                continue
+            lim = fin_perim_cap if any(comp_has_fin[ci] for ci in touching) else float(cfg["max_hole_perimeter_mm"])
+            if loop_perimeter(Vmm, lp) > lim:
+                for ci in touching:
+                    removed_mask[np.asarray(rem_comps[ci], dtype=np.int64)] = False
+                dropped_any = True
+        if not dropped_any:
+            break
     removed_face_count = int(removed_mask.sum())
 
     # Removed components for kind/stat attribution, restricted to surviving faces.
@@ -2090,6 +2118,11 @@ def repair_mesh(
             else float(cfg["max_hole_perimeter_mm"])
         )
         if perimeter > loop_perim_limit:
+            if comp_ids:
+                # Safety net: if carved faces still somehow produced an oversized
+                # outline loop, roll them back rather than leaving an open gash.
+                _finish_failed("perimeter-too-long", surfaces=None, surface_kind="outline", method=None)
+                continue
             Fw = Fd
             face_origin = face_origin_d
             rec = _base_defect_record(
