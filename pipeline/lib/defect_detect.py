@@ -1973,6 +1973,146 @@ def _rescue_protruding_subbumps_from_seed(
     return rescued
 
 
+def _rescue_long_protruding_bar_from_seed(
+    V,
+    F,
+    adj,
+    normals,
+    fold,
+    areas,
+    total_area,
+    cl_faces,
+    mag_vert_mask,
+    *,
+    max_bar_span_mm=45.0,
+    min_seed_faces=6,
+    skirt_max_dist_mm=5.0,
+    max_area_frac=0.15,
+    max_hole_perimeter_mm=150.0,
+    large_span_mm=8.0,
+):
+    """Rescue a 25–45 mm protruding clamp bar whose raised flanks are non-magenta.
+
+    Fits an outer clean-clay quadric on low-fold, non-magenta same-side vertices
+    6–20 mm away (fallback 3–15 mm), avoiding the bar's own flanks. Requires the
+    whole strip (not just one spike) to protrude above the surrounding clay:
+    median >= 0.25 mm, p90 >= 1.0 mm, and max >= 1.5 mm.
+    """
+    if len(cl_faces) < int(min_seed_faces):
+        return None
+    seed_v_set = set(int(v) for v in F[cl_faces].ravel())
+    if not seed_v_set:
+        return None
+    seed_arr = np.asarray(sorted(seed_v_set), dtype=np.int64)
+    pts_seed = V[seed_arr]
+    span_seed = float(np.linalg.norm(pts_seed.max(axis=0) - pts_seed.min(axis=0)))
+    if span_seed > float(max_bar_span_mm):
+        return None
+    avg_n = normals[seed_arr].mean(axis=0)
+    nlen = float(np.linalg.norm(avg_n))
+    if not np.isfinite(nlen) or nlen < 1e-9:
+        return None
+    avg_n = avg_n / nlen
+    Nn_unit = normals / np.maximum(np.linalg.norm(normals, axis=1, keepdims=True), 1e-15)
+    stree = cKDTree(pts_seed)
+    d_all, _ = stree.query(V, k=1)
+
+    base_ok = (~mag_vert_mask) & (fold <= 25.0) & ((Nn_unit @ avg_n) >= 0.5)
+    sel = np.nonzero(base_ok & (d_all >= 6.0) & (d_all <= 20.0))[0]
+    if len(sel) < 30:
+        sel = np.nonzero(base_ok & (d_all >= 3.0) & (d_all <= 15.0))[0]
+    if len(sel) < 30:
+        return None
+
+    e1, e2, n = _frame_from_normal(avg_n)
+    center_seed = pts_seed.mean(axis=0)
+    P = V[sel] - center_seed
+    coef, rms, ninl, ntot = _robust_quadric_fit(P @ e1, P @ e2, P @ n, threshold=0.35)
+    if coef is None:
+        return None
+    inlier_frac = float(ninl) / max(1, ntot)
+    if not np.isfinite(rms) or ninl < 25 or inlier_frac < 0.40 or rms > 0.35:
+        return None
+
+    outer_ref = {
+        "origin": center_seed,
+        "e1": e1,
+        "e2": e2,
+        "n": n,
+        "coef": coef,
+        "rms": float(rms),
+        "inlier_frac": float(inlier_frac),
+        "n_points": int(ntot),
+        "fit_ok": True,
+    }
+    h_outer = _height_above_reference(V, outer_ref)
+    h_seed = h_outer[seed_arr]
+    h_med = float(np.median(h_seed))
+    h_p90 = float(np.percentile(h_seed, 90))
+    h_max = float(np.max(h_seed))
+    if not (h_med >= 0.25 and h_p90 >= 1.0 and h_max >= 1.5):
+        return None
+
+    n_dot = Nn_unit @ n
+    fold_ok = (fold <= 45.0) | ((h_outer >= 0.35) & (n_dot > 0.20))
+    smax_candidates = []
+    for sm in (max(7.5, float(skirt_max_dist_mm)), float(skirt_max_dist_mm)):
+        if sm not in smax_candidates:
+            smax_candidates.append(sm)
+
+    for smax in smax_candidates:
+        ok = (d_all <= smax) & (h_outer >= 0.25) & fold_ok
+        expanded = set(seed_v_set)
+        q = deque(sorted(seed_v_set))
+        while q:
+            u = q.popleft()
+            for w in adj[u]:
+                w = int(w)
+                if w not in expanded and ok[w]:
+                    expanded.add(w)
+                    q.append(w)
+        # 1-ring clean collar onto unaffected clay
+        for v in list(expanded):
+            expanded.update(int(w) for w in adj[v])
+        face_idx = _region_face_positions(F, expanded)
+        if not face_idx:
+            continue
+        area = float(areas[face_idx].sum())
+        area_frac = area / total_area if total_area > 0 else 1.0
+        if area_frac > float(max_area_frac):
+            continue
+        if _region_boundary_perimeter(V, F, face_idx) > float(max_hole_perimeter_mm):
+            continue
+        arr = np.asarray(sorted(expanded), dtype=np.int64)
+        pts = V[arr]
+        center = pts.mean(axis=0)
+        ext = float(np.max(np.linalg.norm(pts - center, axis=1))) if len(arr) else 0.0
+        if len(pts_seed) >= 3:
+            Ps = pts_seed - pts_seed.mean(axis=0)
+            ev = np.sort(np.linalg.eigvalsh((Ps.T @ Ps) / max(len(Ps), 1)))
+            elong = math.sqrt(max(float(ev[-1]), 1e-12) / max(float(ev[-2]), 1e-12))
+        else:
+            elong = 1.0
+        return {
+            "id": 0,
+            "seed": "texture_magenta_long_bar_rescue",
+            "vertices": expanded,
+            "face_indices": face_idx,
+            "n_vertices_removed": int(len(expanded)),
+            "n_faces_removed": int(len(face_idx)),
+            "removed_area_mm2": float(area),
+            "center_mm": [float(x) for x in center],
+            "worst_deviation_mm": float(h_max),
+            "protrusion_extent_mm": float(ext),
+            "large": bool(ext > float(large_span_mm)),
+            "area_frac": float(area_frac),
+            "span_seed_mm": float(span_seed),
+            "elong": float(elong),
+            "h_abs_max_mm": float(h_max),
+        }
+    return None
+
+
 def detect_magenta_seeded_patches(
     V,
     F,
@@ -2137,7 +2277,28 @@ def detect_magenta_seeded_patches(
                         for sc in sub_comps:
                             work_queue.append((np.asarray(sc, dtype=np.int64), True))
                         continue
-                # 2) Rescue sharp protruding clamp spikes inside oversized magenta bands.
+                # 2) Rescue a 25-45 mm protruding clamp bar whose raised flanks are non-magenta.
+                mag_vert_mask = np.zeros(nv, dtype=bool)
+                mag_vert_mask[F[mag_faces].ravel()] = True
+                bar_rec = _rescue_long_protruding_bar_from_seed(
+                    V, F, adj, normals, fold, areas, total_area,
+                    cl_faces, mag_vert_mask,
+                    max_bar_span_mm=45.0,
+                    min_seed_faces=6,
+                    skirt_max_dist_mm=float(skirt_max_dist_mm),
+                    max_area_frac=float(max_area_frac),
+                    max_hole_perimeter_mm=float(max_hole_perimeter_mm),
+                    large_span_mm=float(large_span_mm),
+                )
+                if bar_rec is not None:
+                    f_idx = bar_rec["face_indices"]
+                    if not any(result["face_mask"][int(fi)] for fi in f_idx):
+                        arr = np.asarray(sorted(bar_rec["vertices"]), dtype=np.int64)
+                        accepted.append(bar_rec)
+                        result["face_mask"][f_idx] = True
+                        result["vertices_mask"][arr] = True
+                        continue
+                # 3) Rescue sharp protruding clamp spikes inside oversized magenta bands.
                 c_tree, c_pts, c_n = _get_clean_ref()
                 rescued = _rescue_protruding_subbumps_from_seed(
                     V, F, adj, normals, fold, areas, total_area,

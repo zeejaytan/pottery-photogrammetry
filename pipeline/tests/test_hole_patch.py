@@ -2652,6 +2652,56 @@ class HolePatchTests(unittest.TestCase):
         self.assertEqual(res["record"]["failed_defects"], 0, res["record"]["defects"])
         self.assertFalse(any(d.get("outcome") == "outline" for d in res["record"]["defects"]), res["record"]["defects"])
 
+    def test_open_hole_fallback_multisurface_uses_c0_without_overshoot(self):
+        from unittest import mock
+
+        V, F = box_surface(60, 40, 8, 1.0)
+        F = cut_faces_near(V, F, (0, -20, 4), 6.0)
+        orig = hp._quadric_intersection_nearest
+
+        def far_along_edge(anchor, sa, sb):
+            q = orig(anchor, sa, sb)
+            if q is None:
+                return None
+            return np.asarray(q, dtype=np.float64) + np.array([20.0, 0.0, 0.0])
+
+        with mock.patch.object(hp, "_quadric_intersection_nearest", side_effect=far_along_edge):
+            res = hp.repair_mesh(V, F, mm_per_unit=1.0, cfg={"fallback_fill_open_holes": True})
+
+        self.assertFalse(res["failed"], res["record"]["defects"])
+        self.assertEqual(len(res["record"]["defects"]), 1)
+        d = res["record"]["defects"][0]
+        self.assertEqual(d["outcome"], "repaired-fallback")
+        self.assertEqual(d["method"], "cgal-liepa-fallback-c0")
+        self.assertEqual(hp.find_boundary_loops(res["F"]), [])
+        self.assertLessEqual(float(res["V"][:, 2].max()), 4.05)
+
+    def test_long_protruding_clamp_bar_patched_completely(self):
+        # 70x45x8 slab with a 35 mm-long smooth clamp bar on top face (z=+4.0).
+        # Only the narrow center strip (|y| <= 2.0) is magenta; raised flanks (2.0 < |y| <= 4.5)
+        # are non-magenta, mimicking photographed grey clamp flanks.
+        V0, F = box_surface(70.0, 45.0, 8.0, 1.0)
+        V = V0.copy()
+        top_mask = V0[:, 2] > 3.5
+        ax = np.abs(V0[:, 0])
+        ay = np.abs(V0[:, 1])
+        tx = np.clip((17.5 - ax) / 3.0, 0.0, 1.0)
+        ty = np.cos(0.5 * math.pi * np.clip(ay / 4.5, 0.0, 1.0))
+        bar_h = 3.0 * tx * np.where(ay < 4.5, ty, 0.0)
+        V[top_mask, 2] += bar_h[top_mask]
+
+        cent = V0[F].mean(axis=1)
+        top_face = np.all(np.abs(V0[F, 2] - 4.0) < 1e-9, axis=1)
+        bar_mask = top_face & (np.abs(cent[:, 0]) <= 17.5) & (np.abs(cent[:, 1]) <= 2.0)
+        self.assertGreater(int(bar_mask.sum()), 80)
+
+        res = hp.repair_mesh(V, F, mm_per_unit=1.0, cfg={}, magenta_face_mask=bar_mask)
+        self.assertFalse(res["failed"], res["record"]["defects"])
+        self.assertEqual(hp.find_boundary_loops(res["F"]), [])
+        self.assertTrue(hp._check_manifold_and_unique(res["F"]))
+        self.assertGreaterEqual(len(res["record"]["defects"]), 1)
+        self.assertLess(float(res["V"][:, 2].max()), 4.5)
+
 
 if __name__ == "__main__":
     unittest.main()

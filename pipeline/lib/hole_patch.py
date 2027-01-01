@@ -1428,13 +1428,28 @@ def _smooth_thin_fin_fill(V_in, F_in, loop, new_v_list, new_f_list, n_orig, span
     return V_s
 
 
-def _attempt_open_hole_fallback(Vd_base, Fd_base, face_origin_base, inferred_base, loop, span, n_orig):
-    """Try CGAL Liepa fill at continuity=1 then continuity=0 for a refused open hole.
+def _attempt_open_hole_fallback(
+    Vd_base,
+    Fd_base,
+    face_origin_base,
+    inferred_base,
+    loop,
+    span,
+    n_orig,
+    surfaces=None,
+    prefer_c0=False,
+):
+    """Try CGAL Liepa fill for a refused open hole (C0 directly when prefer_c0 is set).
 
+    When trying continuity=1 with `surfaces`, reject fills that overshoot the rim
+    along any surface normal beyond max(0.5, 0.03 * span) and fall back to C0.
     Returns (V2, F2, face_origin_out, inferred_out, new_v, new_f, used_continuity)
-    on success, or None if both attempts fail envelope/manifold/duplicate checks.
+    on success, or None if all attempts fail envelope/manifold/duplicate checks.
     """
-    for cont in (1, 0):
+    cont_order = (0,) if prefer_c0 else (1, 0)
+    loop_arr = np.asarray(loop, dtype=np.int64)
+    overshoot_tol = max(0.5, 0.03 * float(span))
+    for cont in cont_order:
         try:
             V2, F2, new_v, new_f = cg.fill_hole(
                 Vd_base.copy(), Fd_base.copy(), loop, continuity=cont
@@ -1442,6 +1457,31 @@ def _attempt_open_hole_fallback(Vd_base, Fd_base, face_origin_base, inferred_bas
             new_v_list = [int(x) for x in new_v]
             new_f_list = [int(x) for x in new_f]
             _check_patch_envelope(V2, loop, new_v_list, span)
+            if cont == 1 and surfaces and new_v_list and len(loop_arr):
+                new_arr = np.asarray(
+                    [vid for vid in new_v_list if 0 <= vid < len(V2)], dtype=np.int64
+                )
+                if len(new_arr):
+                    overshot = False
+                    for surf in surfaces:
+                        n_raw = surf.get("normal") if isinstance(surf, dict) else None
+                        if n_raw is None:
+                            continue
+                        n_vec = np.asarray(n_raw, dtype=np.float64).reshape(-1)
+                        n_len = float(np.linalg.norm(n_vec))
+                        if n_vec.shape != (3,) or not np.isfinite(n_len) or n_len < 1e-9:
+                            continue
+                        n_unit = n_vec / n_len
+                        rim_proj = V2[loop_arr] @ n_unit
+                        new_proj = V2[new_arr] @ n_unit
+                        if (
+                            float(new_proj.max()) > float(rim_proj.max()) + overshoot_tol
+                            or float(new_proj.min()) < float(rim_proj.min()) - overshoot_tol
+                        ):
+                            overshot = True
+                            break
+                    if overshot:
+                        continue
             if not _check_manifold_and_unique(F2):
                 continue
             fo_out = face_origin_base.copy()
@@ -2993,6 +3033,8 @@ def repair_mesh(
                 fb_res = _attempt_open_hole_fallback(
                     Vw, Fd_pre_fill, face_origin_pre_fill, inferred_set,
                     loop, span, n_orig,
+                    surfaces=surfaces,
+                    prefer_c0=bool(is_open_hole_fb and len(surfaces) >= 2),
                 )
             if fb_res is not None:
                 V2, F2, fo_fb, inf_fb, new_v_fb, new_f_fb, used_cont = fb_res
