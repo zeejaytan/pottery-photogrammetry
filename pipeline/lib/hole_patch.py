@@ -1095,6 +1095,7 @@ DEFAULTS = {
     "group_spread_deg": 45.0,
     "surface_split_deg": 60.0,
     "max_hole_perimeter_mm": 150.0,
+    "long_bar_max_perimeter_mm": 220.0,
     "large_span_mm": 8.0,
     "max_bulge_mm": 0.1,
     "rim_trim_mm": 0.0,
@@ -1828,17 +1829,41 @@ def repair_mesh(
         if thin_fin_res["skipped"]:
             record["skipped_thin_fins"] = thin_fin_res["skipped"]
     thin_fin_face_mask = np.asarray(thin_fin_res["face_mask"], dtype=bool)
+    long_bar_face_mask = np.zeros(len(F), dtype=bool)
+    for rec in closed_res.get("patches", []):
+        if rec.get("seed") == "texture_magenta_long_bar_rescue":
+            f_arr = np.asarray(rec.get("face_indices", []), dtype=np.int64)
+            if len(f_arr):
+                long_bar_face_mask[f_arr] = True
+    orig_open_verts = set()
+    for _olp in find_boundary_loops(F):
+        if len(_olp) >= 3:
+            orig_open_verts.update(int(v) for v in _olp)
     removed_mask = stub_face_mask | closed_face_mask | thin_fin_face_mask
     # Never carve an unfillable outline gash: drop any removed connected component
     # whose own boundary perimeter exceeds the configured hole limit, AND any
     # removed component(s) whose union with a pre-existing open hole produces a
     # resulting boundary loop longer than that limit (e.g. A01 sherd_06).
+    # Closed long-bar clamp rescues not touching a pre-existing open hole may
+    # use long_bar_max_perimeter_mm (capped at 1.5x max_hole_perimeter_mm).
     fin_perim_cap = max(float(cfg["max_hole_perimeter_mm"]), float(cfg["thin_fin_max_perimeter_mm"]))
+    long_bar_perim_cap = max(
+        float(cfg["max_hole_perimeter_mm"]),
+        min(float(cfg["long_bar_max_perimeter_mm"]), 1.5 * float(cfg["max_hole_perimeter_mm"])),
+    )
     for comp_faces in dd.connected_components_faces(removed_mask, F):
         if not comp_faces:
             continue
         has_fin = any(thin_fin_face_mask[int(fi)] for fi in comp_faces)
-        perim_limit = fin_perim_cap if has_fin else float(cfg["max_hole_perimeter_mm"])
+        has_long_bar = any(long_bar_face_mask[int(fi)] for fi in comp_faces)
+        comp_verts = set(int(v) for v in F[np.asarray(comp_faces, dtype=np.int64)].ravel())
+        touches_orig_open = bool(orig_open_verts and comp_verts.intersection(orig_open_verts))
+        if has_fin:
+            perim_limit = fin_perim_cap
+        elif has_long_bar and not touches_orig_open:
+            perim_limit = long_bar_perim_cap
+        else:
+            perim_limit = float(cfg["max_hole_perimeter_mm"])
         if dd._region_boundary_perimeter(Vmm, F, comp_faces) > perim_limit:
             removed_mask[np.asarray(comp_faces, dtype=np.int64)] = False
     for _guard_iter in range(16):
@@ -1852,6 +1877,7 @@ def repair_mesh(
             for cf in rem_comps
         ]
         comp_has_fin = [any(thin_fin_face_mask[int(fi)] for fi in cf) for cf in rem_comps]
+        comp_has_long_bar = [any(long_bar_face_mask[int(fi)] for fi in cf) for cf in rem_comps]
         dropped_any = False
         for lp in find_boundary_loops(F[~removed_mask]):
             if len(lp) < 3:
@@ -1860,7 +1886,13 @@ def repair_mesh(
             touching = [ci for ci, vs in enumerate(comp_vert_sets) if vs.intersection(lp_set)]
             if not touching:
                 continue
-            lim = fin_perim_cap if any(comp_has_fin[ci] for ci in touching) else float(cfg["max_hole_perimeter_mm"])
+            touches_orig_open = bool(orig_open_verts and lp_set.intersection(orig_open_verts))
+            if any(comp_has_fin[ci] for ci in touching):
+                lim = fin_perim_cap
+            elif any(comp_has_long_bar[ci] for ci in touching) and not touches_orig_open:
+                lim = long_bar_perim_cap
+            else:
+                lim = float(cfg["max_hole_perimeter_mm"])
             if loop_perimeter(Vmm, lp) > lim:
                 for ci in touching:
                     removed_mask[np.asarray(rem_comps[ci], dtype=np.int64)] = False
@@ -2151,12 +2183,20 @@ def repair_mesh(
             defect_id += 1
             return None
 
-        # Outline (not a hole); thin-fin ribbons use their dedicated ribbon perimeter cap.
-        loop_perim_limit = (
-            max(float(cfg["max_hole_perimeter_mm"]), float(cfg["thin_fin_max_perimeter_mm"]))
-            if kind == "thin-fin"
-            else float(cfg["max_hole_perimeter_mm"])
+        # Outline (not a hole); thin-fin ribbons and closed long-bar clamp rescues
+        # use their dedicated perimeter caps.
+        has_long_bar_comp = any(
+            removed_components[ci]["stats"].get("seed") == "texture_magenta_long_bar_rescue"
+            for ci in comp_ids
+            if 0 <= ci < len(removed_components)
         )
+        touches_orig_open = bool(orig_open_verts and set(int(v) for v in loop).intersection(orig_open_verts))
+        if kind == "thin-fin":
+            loop_perim_limit = fin_perim_cap
+        elif has_long_bar_comp and not touches_orig_open:
+            loop_perim_limit = long_bar_perim_cap
+        else:
+            loop_perim_limit = float(cfg["max_hole_perimeter_mm"])
         if perimeter > loop_perim_limit:
             if comp_ids:
                 # Safety net: if carved faces still somehow produced an oversized

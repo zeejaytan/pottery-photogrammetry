@@ -2702,6 +2702,42 @@ class HolePatchTests(unittest.TestCase):
         self.assertGreaterEqual(len(res["record"]["defects"]), 1)
         self.assertLess(float(res["V"][:, 2].max()), 4.5)
 
+    def test_long_bar_merged_with_adjacent_clamp_pad_within_bar_perimeter_cap(self):
+        # 70x45x8 slab with a 32 mm raised clamp bar (x in [-16, 16], y in [-4, 4])
+        # touching an adjacent 14 mm clamp pad (x in [14, 24], y in [4, 16]).
+        # With max_hole_perimeter_mm=115.0 and long_bar_max_perimeter_mm=170.0,
+        # each individual patch is under 115 mm (110.6 & 70.9) while their merged
+        # union loop is 119.5 mm (between 115 and 170 mm); the closed long-bar cap
+        # must repair both cleanly.
+        V0, F = box_surface(70.0, 45.0, 8.0, 1.0)
+        V = V0.copy()
+        top_mask = V0[:, 2] > 3.5
+        ax = np.abs(V0[:, 0])
+        ay = np.abs(V0[:, 1])
+        tx = np.clip((16.0 - ax) / 3.0, 0.0, 1.0)
+        ty = np.cos(0.5 * math.pi * np.clip(ay / 4.5, 0.0, 1.0))
+        bar_h = 3.0 * tx * np.where(ay < 4.5, ty, 0.0)
+        pad_r = np.sqrt((V0[:, 0] - 18.0) ** 2 + (V0[:, 1] - 8.0) ** 2)
+        pad_h = 2.0 * np.exp(-0.5 * (pad_r / 2.5) ** 2)
+        V[top_mask, 2] += np.maximum(bar_h, pad_h)[top_mask]
+
+        cent = V0[F].mean(axis=1)
+        top_face = np.all(np.abs(V0[F, 2] - 4.0) < 1e-9, axis=1)
+        bar_mask = top_face & (np.abs(cent[:, 0]) <= 16.0) & (np.abs(cent[:, 1]) <= 2.0)
+        pad_mask = top_face & (np.hypot(cent[:, 0] - 18.0, cent[:, 1] - 8.0) <= 5.5)
+        mag_mask = bar_mask | pad_mask
+
+        res = hp.repair_mesh(
+            V, F, mm_per_unit=1.0,
+            cfg={"max_hole_perimeter_mm": 115.0, "long_bar_max_perimeter_mm": 170.0},
+            magenta_face_mask=mag_mask,
+        )
+        self.assertFalse(res["failed"], res["record"]["defects"])
+        self.assertEqual(hp.find_boundary_loops(res["F"]), [])
+        self.assertTrue(hp._check_manifold_and_unique(res["F"]))
+        self.assertGreaterEqual(len(res["record"]["defects"]), 1)
+        self.assertLess(float(res["V"][:, 2].max()), 4.5)
+
 
 if __name__ == "__main__":
     unittest.main()
