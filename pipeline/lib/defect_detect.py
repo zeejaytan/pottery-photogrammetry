@@ -2368,6 +2368,9 @@ def detect_magenta_seeded_patches(
                             lf_tree, lf_pts, lf_n, r_min=2.0, r_max=7.0,
                         )
                         if h_loc_chk and max(h_loc_chk.values()) >= 0.45:
+                            h_tooth_max = float(max(h_loc_chk.values()))
+                            h_abs_max = h_tooth_max
+                            h_pos_max = h_tooth_max
                             reason = None
         if reason is not None:
             if reason in ("seed-too-long", "elongated"):
@@ -3118,7 +3121,44 @@ def detect_dark_rubber_protrusions(
     adj = vertex_adjacency_arrays(V, F)
     edge_faces = face_edge_maps(F)
 
-    comps = connected_components_faces(mask, F)
+    # Height-first filtering: compute local vertex height above clean low-fold
+    # clay (using each vertex's own normal with a consensus-normal fallback) and
+    # keep only tall dark faces BEFORE connected-components so flat dark charred
+    # clay backs (e.g. D01 s03/s06) cannot swallow protruding rubber prongs.
+    cand_verts = np.unique(F[mask].ravel())
+    vh = np.full(nv, -999.0, dtype=np.float64)
+    balls = clean_tree.query_ball_point(V[cand_verts], r=float(r_max))
+    for ri, v in enumerate(cand_verts):
+        v = int(v)
+        ii = balls[ri]
+        if len(ii) < 8:
+            continue
+        ii = np.asarray(ii, dtype=np.int64)
+        d = np.linalg.norm(c_pts[ii] - V[v], axis=1)
+        ok = d >= float(r_min)
+        if int(ok.sum()) < 8:
+            ok = d >= 0.8
+        if int(ok.sum()) < 8:
+            continue
+        nbi = ii[ok]
+        same = (c_n[nbi] @ n_unit[v]) >= 0.35
+        if int(same.sum()) < 6:
+            mn = c_n[nbi].mean(axis=0)
+            ml = float(np.linalg.norm(mn))
+            if ml > 1e-9:
+                mn = mn / ml
+                same = (c_n[nbi] @ mn) >= 0.35
+        if int(same.sum()) < 6:
+            continue
+        nbi = nbi[same]
+        dots = np.einsum("ij,ij->i", V[v][None, :] - c_pts[nbi], c_n[nbi])
+        vh[v] = float(np.median(dots))
+
+    tall_mask = mask & ((vh[F] >= float(min_vert_height_mm)).sum(axis=1) >= 2)
+    if not bool(tall_mask.any()):
+        return result
+
+    comps = connected_components_faces(tall_mask, F)
     comps.sort(key=len, reverse=True)
     accepted = []
     for cf in comps:
@@ -3148,11 +3188,9 @@ def detect_dark_rubber_protrusions(
             continue
         seed_n = seed_n / sn_len
 
-        h_seed = _local_clean_clay_heights(
-            V, seed_arr, seed_n, clean_tree, c_pts, c_n,
-            r_min=float(r_min), r_max=float(r_max),
-        )
-        if len(h_seed) < 2:
+        hv = vh[seed_arr]
+        hv = hv[hv > -100.0]
+        if len(hv) < 2:
             result["skipped"].append({
                 "seed": "dark_rubber_protrusion",
                 "reason": "no-clean-ref",
@@ -3160,10 +3198,9 @@ def detect_dark_rubber_protrusions(
                 "center_mm": [float(x) for x in center_seed],
             })
             continue
-        h_vals = np.asarray(list(h_seed.values()), dtype=np.float64)
-        n_tall = int((h_vals >= float(min_vert_height_mm)).sum())
-        h_p90 = float(np.percentile(h_vals, 90))
-        h_max = float(h_vals.max())
+        n_tall = int((hv >= float(min_vert_height_mm)).sum())
+        h_p90 = float(np.percentile(hv, 90))
+        h_max = float(hv.max())
         fmax = float(fold[seed_arr].max())
         if n_tall < 2 or h_p90 < float(min_p90_height_mm) or fmax < float(min_max_fold_deg):
             result["skipped"].append({

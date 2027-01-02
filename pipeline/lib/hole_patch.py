@@ -1999,24 +1999,70 @@ def repair_mesh(
         float(cfg["max_hole_perimeter_mm"]),
         min(float(cfg["long_bar_max_perimeter_mm"]), 1.5 * float(cfg["max_hole_perimeter_mm"])),
     )
-    for comp_faces in dd.connected_components_faces(removed_mask, F):
-        if not comp_faces:
-            continue
-        has_fin = any(thin_fin_face_mask[int(fi)] for fi in comp_faces)
-        has_long_bar = any(long_bar_face_mask[int(fi)] for fi in comp_faces)
-        comp_verts = set(int(v) for v in F[np.asarray(comp_faces, dtype=np.int64)].ravel())
-        touches_orig_open = bool(orig_open_verts and comp_verts.intersection(orig_open_verts))
-        if has_fin:
-            perim_limit = fin_perim_cap
-        elif has_long_bar and not touches_orig_open:
-            perim_limit = long_bar_perim_cap
-        else:
-            perim_limit = float(cfg["max_hole_perimeter_mm"])
-        if dd._region_boundary_perimeter(Vmm, F, comp_faces) > perim_limit:
-            removed_mask[np.asarray(comp_faces, dtype=np.int64)] = False
-    for _guard_iter in range(16):
+    # Build active source-patch list so over-perimeter merged unions peel the
+    # single lowest-priority patch (e.g. a sprawling low skirt bridging two sharp
+    # protrusions like D01 sherd_03) instead of dropping every patch together.
+    active_sources = []
+    for _src_list, _src_kind in (
+        (stub_res.get("stubs", []), "stub"),
+        (closed_res.get("patches", []), "closed-patch"),
+        (thin_fin_res.get("fins", []), "thin-fin"),
+    ):
+        for _rec in _src_list:
+            _fset = set(int(fi) for fi in _rec.get("face_indices", []))
+            if not _fset:
+                continue
+            _wdev = float(_rec.get("worst_deviation_mm", 0.0) or 0.0)
+            active_sources.append({
+                "faces": _fset,
+                "active": True,
+                "priority": (1 if _wdev >= 1.2 else 0, -len(_fset), _wdev),
+            })
+
+    def _rebuild_removed_mask():
+        new_m = np.zeros(len(F), dtype=bool)
+        for _s in active_sources:
+            if _s["active"] and _s["faces"]:
+                new_m[np.fromiter(_s["faces"], dtype=np.int64)] = True
+        return new_m
+
+    def _peel_one_or_drop(target_faces):
+        t_set = set(int(fi) for fi in target_faces)
+        hit = [s for s in active_sources if s["active"] and s["faces"].intersection(t_set)]
+        if len(hit) >= 2:
+            victim = min(hit, key=lambda s: s["priority"])
+            victim["active"] = False
+            return _rebuild_removed_mask()
+        for s in hit:
+            s["active"] = False
+        new_m = removed_mask.copy()
+        new_m[np.asarray(sorted(t_set), dtype=np.int64)] = False
+        return new_m
+
+    max_peel_iters = len(active_sources) + 16
+    for _peel_iter in range(max_peel_iters):
         if not bool(removed_mask.any()):
             break
+        changed = False
+        for comp_faces in dd.connected_components_faces(removed_mask, F):
+            if not comp_faces:
+                continue
+            has_fin = any(thin_fin_face_mask[int(fi)] for fi in comp_faces)
+            has_long_bar = any(long_bar_face_mask[int(fi)] for fi in comp_faces)
+            comp_verts = set(int(v) for v in F[np.asarray(comp_faces, dtype=np.int64)].ravel())
+            touches_orig_open = bool(orig_open_verts and comp_verts.intersection(orig_open_verts))
+            if has_fin:
+                perim_limit = fin_perim_cap
+            elif has_long_bar and not touches_orig_open:
+                perim_limit = long_bar_perim_cap
+            else:
+                perim_limit = float(cfg["max_hole_perimeter_mm"])
+            if dd._region_boundary_perimeter(Vmm, F, comp_faces) > perim_limit:
+                removed_mask = _peel_one_or_drop(comp_faces)
+                changed = True
+                break
+        if changed:
+            continue
         rem_comps = dd.connected_components_faces(removed_mask, F)
         if not rem_comps:
             break
@@ -2026,7 +2072,6 @@ def repair_mesh(
         ]
         comp_has_fin = [any(thin_fin_face_mask[int(fi)] for fi in cf) for cf in rem_comps]
         comp_has_long_bar = [any(long_bar_face_mask[int(fi)] for fi in cf) for cf in rem_comps]
-        dropped_any = False
         for lp in find_boundary_loops(F[~removed_mask]):
             if len(lp) < 3:
                 continue
@@ -2042,10 +2087,13 @@ def repair_mesh(
             else:
                 lim = float(cfg["max_hole_perimeter_mm"])
             if loop_perimeter(Vmm, lp) > lim:
+                union_faces = []
                 for ci in touching:
-                    removed_mask[np.asarray(rem_comps[ci], dtype=np.int64)] = False
-                dropped_any = True
-        if not dropped_any:
+                    union_faces.extend(rem_comps[ci])
+                removed_mask = _peel_one_or_drop(union_faces)
+                changed = True
+                break
+        if not changed:
             break
     removed_face_count = int(removed_mask.sum())
 
@@ -3429,36 +3477,41 @@ def repair_mesh(
                             for ci in comp_ids
                             if 0 <= ci < len(removed_components)
                         )
-                        has_dark_rub_core = False
                         loop_rem_f = _loop_removed_faces(loop_before_trim)
-                        if (
-                            dark_rub_mask_in is not None
-                            and len(dark_rub_mask_in) == len(F)
-                            and loop_rem_f
-                        ):
-                            rem_arr = np.asarray(sorted(loop_rem_f), dtype=np.int64)
-                            n_dr = int(dark_rub_mask_in[rem_arr].sum())
-                            has_dark_rub_core = (
-                                n_dr >= 30
-                                or (len(rem_arr) > 0 and float(n_dr) / float(len(rem_arr)) >= 0.08)
-                            )
-                        if not (is_dark_rub_comp or has_dark_rub_core):
+                        rem_v_ids = (
+                            np.unique(F[np.asarray(sorted(loop_rem_f), dtype=np.int64)].ravel())
+                            if loop_rem_f else np.empty(0, dtype=np.int64)
+                        )
+                        # Only bypass the corner-scoop guard for proven protruding dark rubber
+                        # or a reflex/doubled-back clamp fold (>= 110 deg, e.g. D01 s06 def 0
+                        # at 177.6 deg). Flat dark charred clay (s08/s09) never bypasses.
+                        is_folded_clamp_stub = bool(
+                            len(rem_v_ids) and float(fold_in[rem_v_ids].max()) >= 110.0
+                        )
+                        if not (is_dark_rub_comp or is_folded_clamp_stub):
                             new_int_arr = np.asarray(
                                 [int(v) for v in new_v_fb if int(v) >= n_orig and 0 <= int(v) < len(V2)],
                                 dtype=np.int64,
                             )
                             if len(new_int_arr):
-                                surf_offs = np.stack([
-                                    np.array([surface_offset(s, V2[vid]) for vid in new_int_arr], dtype=np.float64)
-                                    for s in surfaces
-                                ], axis=0)
-                                max_off = surf_offs.max(axis=0)
-                                nearest_idx = np.argmin(np.abs(surf_offs), axis=0)
-                                signed_d = surf_offs[nearest_idx, np.arange(len(new_int_arr))]
+                                n_in_unit = normals_in / np.maximum(
+                                    np.linalg.norm(normals_in, axis=1, keepdims=True), 1e-15
+                                )
+                                if len(rem_v_ids) >= 3:
+                                    orig_tree = cKDTree(Vmm[rem_v_ids])
+                                    _, nn_idx = orig_tree.query(V2[new_int_arr], k=1)
+                                    orig_v = rem_v_ids[nn_idx]
+                                else:
+                                    orig_tree = cKDTree(Vmm)
+                                    _, orig_v = orig_tree.query(V2[new_int_arr], k=1)
+                                sd_orig = np.einsum(
+                                    "ij,ij->i",
+                                    V2[new_int_arr] - Vmm[orig_v],
+                                    n_in_unit[orig_v],
+                                )
                                 if (
-                                    float(np.percentile(signed_d, 10)) < -1.2
-                                    or float(signed_d.min()) < -2.0
-                                    or float(np.percentile(max_off, 10)) < -1.2
+                                    float(np.percentile(sd_orig, 10)) < -1.2
+                                    or float(sd_orig.min()) < -2.0
                                 ):
                                     bad_fb = True
                     if bad_fb:

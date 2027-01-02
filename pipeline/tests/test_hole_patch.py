@@ -3156,6 +3156,7 @@ class HolePatchTests(unittest.TestCase):
                 "vertices": verts,
                 "n_vertices_removed": len(verts),
                 "removed_area_mm2": float(dd.face_areas(V, F[mag_mask]).sum()),
+                "seed": "dark_rubber_protrusion",
             }],
             "skipped": [],
         }
@@ -3253,23 +3254,28 @@ class HolePatchTests(unittest.TestCase):
 
         cent = V0[F].mean(axis=1)
         top_f = np.all(np.abs(V0[F, 2] - 4.0) < 1e-9, axis=1)
-        # Nub A dark mask (jet-black protruding clamp nub).
+        # Nub A dark mask (jet-black protruding clamp nub) edge-connected directly
+        # to a giant flat dark-clay sheet (simulating Rabati charred-clay backs).
         mask_a = top_f & (np.hypot(cent[:, 0] + 5.0, cent[:, 1]) <= 1.6)
+        flat_dark_sheet = top_f & (cent[:, 0] <= 0.0)
         # Spot B dark mask (flat dark charred clay on the same top face).
         mask_b = top_f & (np.hypot(cent[:, 0] - 6.0, cent[:, 1]) <= 2.2)
         # Spot C dark mask (small low dark speck: < 20 faces).
         mask_c = top_f & (np.hypot(cent[:, 0] - 0.0, cent[:, 1] - 5.0) <= 0.8)
         self.assertGreaterEqual(int(mask_a.sum()), 20)
+        self.assertGreaterEqual(int(flat_dark_sheet.sum()), 100)
         self.assertGreaterEqual(int(mask_b.sum()), 25)
         self.assertLess(int(mask_c.sum()), 20)
 
-        dark_mask = mask_a | mask_b | mask_c
+        dark_mask = mask_a | flat_dark_sheet | mask_b | mask_c
         res = dd.detect_dark_rubber_protrusions(V, F, dark_mask)
         self.assertEqual(len(res["patches"]), 1, res.get("skipped"))
         rec = res["patches"][0]
         self.assertEqual(rec["seed"], "dark_rubber_protrusion")
-        # Must cover Nub A and must NOT touch Spot B (flat dark clay) or Spot C (tiny speck).
+        # Must cover Nub A, must NOT swallow the connected flat dark-clay sheet,
+        # and must NOT touch Spot B (flat dark clay) or Spot C (tiny speck).
         self.assertTrue(bool((res["face_mask"] & mask_a).any()))
+        self.assertLess(int((res["face_mask"] & flat_dark_sheet).sum()), int(0.5 * flat_dark_sheet.sum()))
         self.assertFalse(bool((res["face_mask"] & mask_b).any()))
         self.assertFalse(bool((res["face_mask"] & mask_c).any()))
 
@@ -3394,30 +3400,128 @@ class HolePatchTests(unittest.TestCase):
                 return None
             return np.asarray(q, dtype=np.float64) + np.array([25.0, 0.0, 0.0])
 
-        # (a) Clay corner (no dark rubber) -> chordless C0 scoops deeply inward and MUST be rolled back.
+        # (a) Smooth clay corner WITH flat dark charred clay (fold < 110 deg) ->
+        # raw dark-pixel overlap must NOT bypass the scoop guard; C0 MUST roll back.
+        flat_char_dark = corner_m.copy()
         with mock.patch.object(dd, "detect_magenta_seeded_patches", return_value=fake_corner), \
              mock.patch.object(hp, "_quadric_intersection_nearest", side_effect=far_along_edge):
             res_clay = hp.repair_mesh(
                 V, F, mm_per_unit=1.0,
                 cfg={"fallback_fill_closed_patches": True},
                 magenta_face_mask=corner_m,
+                dark_rubber_face_mask=flat_char_dark,
             )
         self.assertTrue(res_clay["failed"], res_clay["record"]["defects"])
         self.assertTrue(res_clay["record"]["defects"][0].get("rolled_back"), res_clay["record"]["defects"])
 
-        # (b) Proven black-rubber corner (>= 30 dark faces / >= 8%) -> C0 fallback MUST be allowed.
-        dark_mask = corner_m.copy()
-        with mock.patch.object(dd, "detect_magenta_seeded_patches", return_value=fake_corner), \
+        # (b) Proven protruding black-rubber detector component -> C0 fallback MUST be allowed.
+        fake_rub = {
+            "face_mask": corner_m,
+            "patches": [{
+                "face_indices": fids,
+                "n_faces_removed": len(fids),
+                "vertices": verts,
+                "n_vertices_removed": len(verts),
+                "removed_area_mm2": float(dd.face_areas(V, F[corner_m]).sum()),
+                "seed": "dark_rubber_protrusion",
+            }],
+            "skipped": [],
+        }
+        with mock.patch.object(dd, "detect_magenta_seeded_patches", return_value=fake_rub), \
              mock.patch.object(hp, "_quadric_intersection_nearest", side_effect=far_along_edge):
             res_rub = hp.repair_mesh(
                 V, F, mm_per_unit=1.0,
                 cfg={"fallback_fill_closed_patches": True},
                 magenta_face_mask=corner_m,
-                dark_rubber_face_mask=dark_mask,
+                dark_rubber_face_mask=flat_char_dark,
             )
         self.assertFalse(res_rub["failed"], res_rub["record"]["defects"])
         self.assertEqual(hp.find_boundary_loops(res_rub["F"]), [])
         self.assertTrue(str(res_rub["record"]["defects"][0]["method"]).startswith("closed-patch-cgal-c"))
+
+        # (c) Folded/doubled-back clamp stub on the corner (>= 110 deg fold) -> C0 MUST be allowed.
+        V_fold = V.copy()
+        # Push one interior corner vertex sideways/down across its neighbor to create
+        # a doubled-back reflex fold (>= 110 deg, like D01 s06 def 0 at 177.6 deg).
+        in_corner = np.nonzero(
+            (V[:, 0] >= 16.0) & (V[:, 0] <= 18.0) & (V[:, 1] <= -11.0) & (V[:, 1] >= -13.0) & (V[:, 2] == 6.0)
+        )[0]
+        self.assertGreater(len(in_corner), 0)
+        V_fold[in_corner[0]] = V_fold[in_corner[0]] + np.array([2.5, -2.5, 0.4])
+        rem_vs = np.unique(F[corner_m].ravel())
+        f_chk = float(dd.compute_vertex_fold_deg(V_fold, F)[rem_vs].max())
+        self.assertGreaterEqual(f_chk, 110.0, f"Fixture must produce >= 110 deg fold, got {f_chk:.1f}")
+        with mock.patch.object(dd, "detect_magenta_seeded_patches", return_value=fake_corner), \
+             mock.patch.object(hp, "_quadric_intersection_nearest", side_effect=far_along_edge):
+            res_fld = hp.repair_mesh(
+                V_fold, F, mm_per_unit=1.0,
+                cfg={"fallback_fill_closed_patches": True},
+                magenta_face_mask=corner_m,
+                dark_rubber_face_mask=None,
+            )
+        self.assertFalse(res_fld["failed"], res_fld["record"]["defects"])
+        self.assertEqual(hp.find_boundary_loops(res_fld["F"]), [])
+
+    def test_merged_closed_patches_exceeding_perimeter_peels_low_priority_instead_of_dropping_all(self):
+        from unittest import mock
+
+        V, F = box_surface(100.0, 80.0, 10.0, 2.0)
+        cent = V[F].mean(axis=1)
+        top_f = np.all(np.abs(V[F, 2] - 5.0) < 1e-9, axis=1)
+
+        # Three patches touching edge-to-edge on top face whose individual perimeters are
+        # each < 140 mm, while their merged union perimeter exceeds 140 mm:
+        #   patch A (left, tall 2.4 mm bump, small)
+        #   patch B (center bridge, low 0.8 mm bump, sprawling — MUST be peeled)
+        #   patch C (right, tall 1.6 mm bump, small)
+        m_a = top_f & (cent[:, 0] >= -34.0) & (cent[:, 0] <= -14.0) & (np.abs(cent[:, 1]) <= 6.0)
+        m_b = top_f & (cent[:, 0] >= -14.0) & (cent[:, 0] <= 14.0) & (np.abs(cent[:, 1]) <= 18.0)
+        m_c = top_f & (cent[:, 0] >= 14.0) & (cent[:, 0] <= 30.0) & (np.abs(cent[:, 1]) <= 6.0)
+
+        def _rec(pid, mask, h_max):
+            fids = np.nonzero(mask)[0].tolist()
+            verts = set(int(v) for v in F[mask].ravel())
+            return {
+                "id": pid,
+                "seed": "texture_magenta",
+                "face_indices": fids,
+                "n_faces_removed": len(fids),
+                "vertices": verts,
+                "n_vertices_removed": len(verts),
+                "removed_area_mm2": float(dd.face_areas(V, F[mask]).sum()),
+                "worst_deviation_mm": float(h_max),
+                "center_mm": V[F[mask]].mean(axis=1).mean(axis=0).tolist(),
+            }
+
+        p_a = _rec(0, m_a, 2.4)
+        p_b = _rec(1, m_b, 0.8)
+        p_c = _rec(2, m_c, 1.6)
+        union_m = m_a | m_b | m_c
+        union_perim = dd._region_boundary_perimeter(V, F, np.nonzero(union_m)[0].tolist())
+        perim_a = dd._region_boundary_perimeter(V, F, p_a["face_indices"])
+        perim_b = dd._region_boundary_perimeter(V, F, p_b["face_indices"])
+        perim_c = dd._region_boundary_perimeter(V, F, p_c["face_indices"])
+        self.assertLess(max(perim_a, perim_b, perim_c), 140.0)
+        self.assertGreater(union_perim, 140.0, f"union_perim={union_perim}")
+
+        fake_closed = {
+            "face_mask": union_m,
+            "patches": [p_a, p_b, p_c],
+            "skipped": [],
+        }
+        with mock.patch.object(dd, "detect_magenta_seeded_patches", return_value=fake_closed):
+            res = hp.repair_mesh(
+                V, F, mm_per_unit=1.0,
+                cfg={"max_hole_perimeter_mm": 140.0},
+                magenta_face_mask=union_m,
+            )
+        self.assertFalse(res["failed"], res["record"]["defects"])
+        self.assertEqual(hp.find_boundary_loops(res["F"]), [])
+        self.assertGreater(res["record"]["removed_faces_total"], 0)
+        ctrs = [np.asarray(d["center_mm"]) for d in res["record"]["defects"] if not d.get("failed")]
+        self.assertTrue(any(c[0] < -14.0 for c in ctrs), f"patch A dropped: {ctrs}")
+        self.assertTrue(any(c[0] > 14.0 for c in ctrs), f"patch C dropped: {ctrs}")
+        self.assertFalse(any(-10.0 <= c[0] <= 10.0 for c in ctrs), f"patch B should be peeled: {ctrs}")
 
 
 if __name__ == "__main__":
