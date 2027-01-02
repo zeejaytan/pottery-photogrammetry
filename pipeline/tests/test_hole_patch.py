@@ -2739,5 +2739,124 @@ class HolePatchTests(unittest.TestCase):
         self.assertLess(float(res["V"][:, 2].max()), 4.5)
 
 
+    def test_ridged_sherd_no_ref_magenta_clamp_skirt_removes_spike_and_preserves_ridge(self):
+        # 70x50x10 slab with a pronounced lengthwise natural clay wave/ridge on z=+5.0
+        # so the 12 mm global quadric ref around a clamp seed beside it returns None,
+        # mirroring D02 sherd_02. The steep ridge-facing flank of the clamp stub is
+        # left non-magenta, and a 2-face non-magenta pinhole sits inside the magenta core.
+        V0, F = box_surface(70.0, 50.0, 10.0, 1.0)
+        top_mask = V0[:, 2] > 4.5
+        y = V0[:, 1]
+        x = V0[:, 0]
+        wave = (
+            2.5 * np.exp(-0.5 * ((y + 2.5) / 2.0) ** 2)
+            - 2.5 * np.exp(-0.5 * ((y + 8.5) / 2.0) ** 2)
+        )
+        V_wave = V0.copy()
+        V_wave[top_mask, 2] += wave[top_mask]
+
+        tx = np.clip((10.0 - np.abs(x)) / 2.0, 0.0, 1.0)
+        ty = np.where((y >= 2.0) & (y <= 10.0), np.sin(math.pi * np.clip((y - 2.0) / 8.0, 0.0, 1.0)), 0.0)
+        stub = 3.5 * tx * ty
+        V = V_wave.copy()
+        V[top_mask, 2] += stub[top_mask]
+
+        cent = V0[F].mean(axis=1)
+        top_face = np.all(np.abs(V0[F, 2] - 5.0) < 1e-9, axis=1)
+        mag_mask = top_face & (np.abs(cent[:, 0]) <= 8.0) & (cent[:, 1] >= 4.0) & (cent[:, 1] <= 9.0)
+        pinhole = top_face & (cent[:, 0] >= 0.0) & (cent[:, 0] <= 1.0) & (cent[:, 1] >= 6.0) & (cent[:, 1] <= 7.0)
+        self.assertEqual(int(pinhole.sum()), 2)
+        mag_mask = mag_mask & (~pinhole)
+        self.assertGreater(int(mag_mask.sum()), 60)
+
+        # Confirm the raw magenta seed indeed has ref is None (no global quadric fit).
+        normals_in = dd.compute_vertex_normals(V, F)
+        fold_in = dd.compute_vertex_fold_deg(V, F)
+        adj_in = dd.vertex_adjacency_arrays(V, F)
+        seed_v = set(int(v) for v in F[mag_mask].ravel())
+        from scipy.spatial import cKDTree
+        ref = dd._reference_frame_for_region(V, normals_in, cKDTree(V), seed_v, normals_in, adj=adj_in, fold=fold_in)
+        self.assertIsNone(ref, "Fixture must trigger the ref=None branch (natural ridge beside clamp)")
+
+        res = hp.repair_mesh(V, F, mm_per_unit=1.0, cfg={}, magenta_face_mask=mag_mask)
+        self.assertFalse(res["failed"], res["record"]["defects"])
+        self.assertEqual(len(res["record"]["defects"]), 1, res["record"]["defects"])
+        self.assertEqual(hp.find_boundary_loops(res["F"]), [])
+        self.assertTrue(hp._check_manifold_and_unique(res["F"]))
+
+        Vout, Fout = res["V"], res["F"]
+        vo = res["vertex_attrs"]["origin"]
+        # Clamp zone excess above the underlying natural wave must be < 0.5 mm.
+        clamp_zone = (np.abs(Vout[:, 0]) <= 11.0) & (Vout[:, 1] >= 1.5) & (Vout[:, 1] <= 10.5) & (Vout[:, 2] > 4.0)
+        wave_out = (
+            2.5 * np.exp(-0.5 * ((Vout[:, 1] + 2.5) / 2.0) ** 2)
+            - 2.5 * np.exp(-0.5 * ((Vout[:, 1] + 8.5) / 2.0) ** 2)
+        )
+        excess = Vout[clamp_zone, 2] - (5.0 + wave_out[clamp_zone])
+        self.assertGreater(len(excess), 0)
+        self.assertLess(float(excess.max()), 0.5, f"Clamp spike survived: max excess={excess.max():.2f} mm")
+
+        fold_out = dd.compute_vertex_fold_deg(Vout, Fout)
+        # Ignore sub-0.05 mm^2 flat in-plane CGAL corner slivers; no real wall fold may remain.
+        f_areas = dd.face_areas(Vout, Fout)
+        fn_out = dd._face_normals(Vout, Fout)
+        ef_out = dd.face_edge_maps(Fout)
+        cz_set = set(int(v) for v in np.nonzero(clamp_zone)[0])
+        real_folds = []
+        for (u, v), fl in ef_out.items():
+            if len(fl) != 2 or (u not in cz_set and v not in cz_set):
+                continue
+            if f_areas[fl[0]] < 0.05 or f_areas[fl[1]] < 0.05:
+                continue
+            ang = math.degrees(math.acos(max(-1.0, min(1.0, float(np.dot(fn_out[fl[0]], fn_out[fl[1]]))))))
+            real_folds.append(ang)
+        self.assertGreater(len(real_folds), 0)
+        self.assertLess(max(real_folds), 55.0)
+        self.assertLess(float(np.percentile(fold_out[clamp_zone], 95)), 35.0)
+
+        # Natural ridge crest (y near -2.5 mm) must remain untouched (origin == 0).
+        ridge_crest = (np.abs(Vout[:, 0]) <= 12.0) & (np.abs(Vout[:, 1] + 2.5) <= 1.2) & (Vout[:, 2] > 4.0)
+        self.assertGreater(int(ridge_crest.sum()), 20)
+        self.assertTrue(np.all(vo[ridge_crest] == 0))
+        wave_ridge = (
+            2.5 * np.exp(-0.5 * ((Vout[ridge_crest, 1] + 2.5) / 2.0) ** 2)
+            - 2.5 * np.exp(-0.5 * ((Vout[ridge_crest, 1] + 8.5) / 2.0) ** 2)
+        )
+        self.assertLess(float(np.max(np.abs(Vout[ridge_crest, 2] - (5.0 + wave_ridge)))), 0.15)
+
+    def test_ridged_sherd_no_ref_flat_magenta_patch_does_not_eat_ridge(self):
+        # Same ridged/wavy slab with a flat magenta patch (no protrusion) beside the ridge.
+        V0, F = box_surface(70.0, 50.0, 10.0, 1.0)
+        top_mask = V0[:, 2] > 4.5
+        y = V0[:, 1]
+        wave = (
+            2.5 * np.exp(-0.5 * ((y + 2.5) / 2.0) ** 2)
+            - 2.5 * np.exp(-0.5 * ((y + 8.5) / 2.0) ** 2)
+        )
+        V = V0.copy()
+        V[top_mask, 2] += wave[top_mask]
+
+        cent = V0[F].mean(axis=1)
+        top_face = np.all(np.abs(V0[F, 2] - 5.0) < 1e-9, axis=1)
+        mag_mask = top_face & (np.abs(cent[:, 0]) <= 8.0) & (cent[:, 1] >= 4.0) & (cent[:, 1] <= 9.0)
+        self.assertGreater(int(mag_mask.sum()), 60)
+
+        normals_in = dd.compute_vertex_normals(V, F)
+        fold_in = dd.compute_vertex_fold_deg(V, F)
+        adj_in = dd.vertex_adjacency_arrays(V, F)
+        seed_v = set(int(v) for v in F[mag_mask].ravel())
+        from scipy.spatial import cKDTree
+        ref = dd._reference_frame_for_region(V, normals_in, cKDTree(V), seed_v, normals_in, adj=adj_in, fold=fold_in)
+        self.assertIsNone(ref)
+
+        res = hp.repair_mesh(V, F, mm_per_unit=1.0, cfg={}, magenta_face_mask=mag_mask)
+        self.assertFalse(res["failed"], res["record"]["defects"])
+        Vout = res["V"]
+        vo = res["vertex_attrs"]["origin"]
+        ridge_crest = (np.abs(Vout[:, 0]) <= 12.0) & (np.abs(Vout[:, 1] + 2.5) <= 1.2) & (Vout[:, 2] > 4.0)
+        self.assertGreater(int(ridge_crest.sum()), 20)
+        self.assertTrue(np.all(vo[ridge_crest] == 0))
+
+
 if __name__ == "__main__":
     unittest.main()

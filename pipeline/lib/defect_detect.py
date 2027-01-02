@@ -2113,6 +2113,49 @@ def _rescue_long_protruding_bar_from_seed(
     return None
 
 
+def _local_clean_clay_heights(
+    V,
+    candidate_indices,
+    seed_normal,
+    clean_tree,
+    clean_pts,
+    clean_normals,
+    r_min=2.0,
+    r_max=7.0,
+):
+    """Per-vertex median signed height above nearby same-side low-fold clean clay."""
+    out = {}
+    if clean_tree is None or len(clean_pts) < 8:
+        return out
+    cand_arr = np.asarray(candidate_indices, dtype=np.int64)
+    if len(cand_arr) == 0:
+        return out
+    pts = V[cand_arr]
+    k_q = min(64, len(clean_pts))
+    ds, iis = clean_tree.query(pts, k=k_q, distance_upper_bound=float(r_max))
+    if iis.ndim == 1:
+        ds = ds[:, None]
+        iis = iis[:, None]
+    sn = np.asarray(seed_normal, dtype=np.float64)
+    for ri, v in enumerate(cand_arr):
+        d = ds[ri]
+        ii = iis[ri]
+        valid = np.isfinite(d) & (ii < len(clean_pts))
+        ok = valid & (d >= float(r_min))
+        if int(ok.sum()) < 8:
+            ok = valid & (d >= 0.8)
+        if int(ok.sum()) < 8:
+            continue
+        nbi = ii[ok]
+        same = (clean_normals[nbi] @ sn) >= 0.35
+        if int(same.sum()) < 6:
+            continue
+        nbi = nbi[same]
+        dots = np.einsum("ij,ij->i", pts[ri] - clean_pts[nbi], clean_normals[nbi])
+        out[int(v)] = float(np.median(dots))
+    return out
+
+
 def detect_magenta_seeded_patches(
     V,
     F,
@@ -2169,6 +2212,8 @@ def detect_magenta_seeded_patches(
         return result
     # Clean (non-magenta) clay vertices and unit normals, built lazily only if needed.
     clean_cache = [None]
+    clean_lowfold_cache = [None]
+    edge_faces_cache = [None]
 
     def _get_clean_ref():
         if clean_cache[0] is not None:
@@ -2185,6 +2230,27 @@ def detect_magenta_seeded_patches(
             c_n = c_n / np.maximum(c_len, 1e-15)
             clean_cache[0] = (cKDTree(c_pts), c_pts, c_n)
         return clean_cache[0]
+
+    def _get_clean_lowfold_ref():
+        if clean_lowfold_cache[0] is not None:
+            return clean_lowfold_cache[0]
+        mag_vert = np.zeros(nv, dtype=bool)
+        mag_vert[F[mag_faces].ravel()] = True
+        clean_idx = np.nonzero((~mag_vert) & (fold <= 25.0))[0]
+        if len(clean_idx) < 10:
+            clean_lowfold_cache[0] = (None, np.zeros((0, 3)), np.zeros((0, 3)))
+        else:
+            c_pts = V[clean_idx]
+            c_n = normals[clean_idx]
+            c_len = np.linalg.norm(c_n, axis=1, keepdims=True)
+            c_n = c_n / np.maximum(c_len, 1e-15)
+            clean_lowfold_cache[0] = (cKDTree(c_pts), c_pts, c_n)
+        return clean_lowfold_cache[0]
+
+    def _get_edge_faces():
+        if edge_faces_cache[0] is None:
+            edge_faces_cache[0] = face_edge_maps(F)
+        return edge_faces_cache[0]
 
     centroids = V[F[mag_faces]].mean(axis=1)
     ctree = cKDTree(centroids)
@@ -2337,7 +2403,11 @@ def detect_magenta_seeded_patches(
                 ((d_seed <= 3.5) & (np.abs(h_ref) >= float(skirt_min_height_mm)))
                 | ((d_seed > 3.5) & (d_seed <= float(skirt_max_dist_mm)) & (h_ref >= float(skirt_min_height_mm)))
             )
-            fold_ok = (fold <= float(skirt_max_fold_deg)) | ((h_ref >= 0.25) & (n_dot > 0.35))
+            fold_ok = (
+                (fold <= float(skirt_max_fold_deg))
+                | ((h_ref >= 0.25) & (n_dot > 0.35))
+                | ((h_ref >= 0.60) & (n_dot > -0.25))
+            )
             ok = height_ok & fold_ok & (d_seed <= float(skirt_max_dist_mm))
             q = deque(sorted(seed_v_set))
             while q:
@@ -2349,6 +2419,38 @@ def detect_magenta_seeded_patches(
                     if ok[w]:
                         expanded_v.add(w)
                         q.append(w)
+        else:
+            # When the global 12 mm quadric ref fails (e.g. a natural clay ridge
+            # beside the clamp footprint like D02 sherd_02), grow the clamp skirt
+            # using local tangent-plane height against nearby low-fold clean clay.
+            seed_n = normals[seed_arr].mean(axis=0)
+            sn_len = float(np.linalg.norm(seed_n))
+            lf_tree, lf_pts, lf_n = _get_clean_lowfold_ref()
+            if lf_tree is not None and np.isfinite(sn_len) and sn_len > 1e-9:
+                seed_n = seed_n / sn_len
+                smax_local = max(6.0, float(skirt_max_dist_mm))
+                d_seed, _ = cKDTree(pts_seed).query(V, k=1)
+                cand_idx = np.nonzero(d_seed <= smax_local)[0]
+                h_local = _local_clean_clay_heights(
+                    V, cand_idx, seed_n, lf_tree, lf_pts, lf_n, r_min=2.0, r_max=7.0
+                )
+                n_unit = normals / np.maximum(np.linalg.norm(normals, axis=1, keepdims=True), 1e-15)
+                n_dot_seed = n_unit @ seed_n
+                local_thr = max(0.35, float(skirt_min_height_mm))
+                q = deque(sorted(seed_v_set))
+                while q:
+                    v = q.popleft()
+                    for w in adj[v]:
+                        w = int(w)
+                        if w in expanded_v:
+                            continue
+                        if (
+                            d_seed[w] <= smax_local
+                            and n_dot_seed[w] > -0.35
+                            and h_local.get(w, -999.0) >= local_thr
+                        ):
+                            expanded_v.add(w)
+                            q.append(w)
         for v in list(expanded_v):
             expanded_v.update(int(w) for w in adj[v])
         # Conditional rim-foot cleanup (1 pass): absorb adjacent outer-slope
@@ -2377,6 +2479,16 @@ def detect_magenta_seeded_patches(
         face_idx = _region_face_positions(F, expanded_v)
         if not face_idx:
             continue
+        if len(face_idx) >= 20:
+            pmask = np.zeros(nf, dtype=bool)
+            pmask[np.asarray(face_idx, dtype=np.int64)] = True
+            pmask_clean = _cleanup_thin_fin_component(
+                pmask, F, _get_edge_faces(), max_island_faces=20, max_pinch_passes=3
+            )
+            added_mask = pmask_clean & (~pmask)
+            if bool(added_mask.any()) and not bool((added_mask & result["face_mask"]).any()):
+                face_idx = np.nonzero(pmask_clean)[0].tolist()
+                expanded_v = set(int(v) for v in F[pmask_clean].ravel())
         area = float(areas[face_idx].sum())
         area_frac = area / total_area if total_area > 0 else 1.0
         if area_frac > float(max_area_frac):
