@@ -99,12 +99,18 @@ def _clean_frame_list(frames: Sequence[str] | str | None) -> list[str]:
 def detect_suspected_wing_mismatch(
     sherd_stats: dict[str, Any] | None,
     patch_data: dict[str, Any] | None = None,
+    *,
+    before_stats: dict[str, Any] | None = None,
 ) -> tuple[bool, str | None]:
     """Flag a non-plate sherd whose failure signature matches a moved-sherd wing fusion."""
     st = sherd_stats if isinstance(sherd_stats, dict) else {}
     pd = patch_data if isinstance(patch_data, dict) else {}
     watertight_after = bool(st.get("watertight", st.get("watertight_after", False)))
     if watertight_after:
+        return False, None
+    # A sherd that was already watertight before patching cannot be a wing mismatch
+    # from capture/MVS; any post-patch non-manifold/open edges are patcher artifacts.
+    if isinstance(before_stats, dict) and bool(before_stats.get("watertight", False)):
         return False, None
     nm = int(st.get("non_manifold_edges", 0) or 0)
     bnd = int(st.get("boundary_edges", 0) or 0)

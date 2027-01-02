@@ -2333,7 +2333,20 @@ def detect_magenta_seeded_patches(
             if len(cl_faces) < int(min_seed_faces_no_ref):
                 reason = "no-ref-small"
             elif span_seed < float(min_seed_span_mm):
+                # Accept a sharp small clamp tooth (e.g. D01 sherd_03, 19 faces, 89 deg fold)
+                # when ref is None and local clean-clay height confirms a real protrusion.
                 reason = "seed-too-small"
+                if len(cl_faces) >= 10 and float(np.max(fold[seed_arr])) >= 55.0:
+                    lf_tree, lf_pts, lf_n = _get_clean_lowfold_ref()
+                    seed_n_chk = normals[seed_arr].mean(axis=0)
+                    sn_len_chk = float(np.linalg.norm(seed_n_chk))
+                    if lf_tree is not None and np.isfinite(sn_len_chk) and sn_len_chk > 1e-9:
+                        h_loc_chk = _local_clean_clay_heights(
+                            V, seed_arr, seed_n_chk / sn_len_chk,
+                            lf_tree, lf_pts, lf_n, r_min=2.0, r_max=7.0,
+                        )
+                        if h_loc_chk and max(h_loc_chk.values()) >= 0.45:
+                            reason = None
         if reason is not None:
             if reason in ("seed-too-long", "elongated"):
                 # 1) Split clusters merged only by cluster_radius_mm into 3D face-connected parts.

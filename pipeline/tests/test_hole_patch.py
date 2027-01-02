@@ -2857,6 +2857,343 @@ class HolePatchTests(unittest.TestCase):
         self.assertGreater(int(ridge_crest.sum()), 20)
         self.assertTrue(np.all(vo[ridge_crest] == 0))
 
+    # --- Wave 5 D01 Fixes 1-4 & 6 acceptance tests ---
+
+    def test_multi_loop_atomic_rollback_reverts_sibling_patch(self):
+        # A carved ring-shaped component creates two boundary loops (small inner
+        # loop + larger outer loop). When the outer loop fails, the inner loop's
+        # already-committed patch faces must ALSO be rolled back so no orphaned
+        # double-skin cap creates non-manifold edges on top of restored originals.
+        from unittest import mock
+
+        V, F = box_surface(60.0, 40.0, 8.0, 1.0)
+        cent = V[F].mean(axis=1)
+        top_face = np.all(np.abs(V[F, 2] - 4.0) < 1e-9, axis=1)
+        # Annular mask on top face: r in [2.0, 7.0] leaves a small inner island
+        # (inner loop) plus an outer loop.
+        r = np.hypot(cent[:, 0], cent[:, 1])
+        mag_mask = top_face & (r >= 2.0) & (r <= 7.0)
+        fids = np.nonzero(mag_mask)[0].tolist()
+        verts = set(int(v) for v in F[mag_mask].ravel())
+        fake_closed = {
+            "face_mask": mag_mask,
+            "patches": [{
+                "face_indices": fids,
+                "n_faces_removed": len(fids),
+                "vertices": verts,
+                "n_vertices_removed": len(verts),
+                "removed_area_mm2": float(dd.face_areas(V, F[mag_mask]).sum()),
+            }],
+            "skipped": [],
+        }
+        loops_found = hp.find_boundary_loops(F[~mag_mask])
+        self.assertEqual(len(loops_found), 2, "Fixture must produce 2 boundary loops")
+        # Force the second (larger/later) loop to fail during surface fitting.
+        orig_group = hp.group_surfaces
+        call_count = [0]
+
+        def fail_on_second(*args, **kwargs):
+            call_count[0] += 1
+            if call_count[0] >= 2:
+                raise RuntimeError("surfaces-unclear")
+            return orig_group(*args, **kwargs)
+
+        with mock.patch.object(dd, "detect_magenta_seeded_patches", return_value=fake_closed), \
+             mock.patch.object(hp, "group_surfaces", side_effect=fail_on_second):
+            res = hp.repair_mesh(V, F, mm_per_unit=1.0, cfg={}, magenta_face_mask=mag_mask)
+
+        self.assertTrue(res["failed"])
+        self.assertEqual(hp.find_boundary_loops(res["F"]), [])
+        self.assertTrue(hp._check_manifold_and_unique(res["F"]))
+        self.assertEqual(len(res["F"]), len(F), "Sibling patch faces must be fully reverted")
+        self.assertTrue(all(d.get("rolled_back") for d in res["record"]["defects"]))
+        self.assertTrue(any(d.get("reason") == "sibling-loop-rollback" for d in res["record"]["defects"]))
+
+    def test_universal_manifold_guard_rejects_bad_closed_patch(self):
+        from unittest import mock
+
+        V, F = box_surface(60.0, 40.0, 8.0, 1.0)
+        cent = V[F].mean(axis=1)
+        top_face = np.all(np.abs(V[F, 2] - 4.0) < 1e-9, axis=1)
+        mag_mask = top_face & (np.abs(cent[:, 0]) <= 3.0) & (np.abs(cent[:, 1]) <= 3.0)
+        fids = np.nonzero(mag_mask)[0].tolist()
+        verts = set(int(v) for v in F[mag_mask].ravel())
+        fake_closed = {
+            "face_mask": mag_mask,
+            "patches": [{
+                "face_indices": fids,
+                "n_faces_removed": len(fids),
+                "vertices": verts,
+                "n_vertices_removed": len(verts),
+                "removed_area_mm2": float(dd.face_areas(V, F[mag_mask]).sum()),
+            }],
+            "skipped": [],
+        }
+        orig_check = hp._check_manifold_and_unique
+        check_calls = [0]
+
+        def fail_post_fill(F_arr):
+            check_calls[0] += 1
+            if check_calls[0] == 1:
+                return orig_check(F_arr)
+            return False
+
+        with mock.patch.object(dd, "detect_magenta_seeded_patches", return_value=fake_closed), \
+             mock.patch.object(hp, "_check_manifold_and_unique", side_effect=fail_post_fill):
+            res = hp.repair_mesh(V, F, mm_per_unit=1.0, cfg={}, magenta_face_mask=mag_mask)
+
+        self.assertTrue(res["failed"])
+        self.assertEqual(res["record"]["defects"][0]["reason"], "non-manifold-patch-edge")
+        self.assertTrue(res["record"]["defects"][0].get("rolled_back"))
+
+    def test_part_patch_is_degenerate_checks(self):
+        # Simple 2x2 flat patch grid centered at origin.
+        V = np.array([
+            [-2.0, -2.0, 0.0], [0.0, -2.0, 0.0], [2.0, -2.0, 0.0],
+            [-2.0,  0.0, 0.0], [0.0,  0.0, 0.0], [2.0,  0.0, 0.0],
+            [-2.0,  2.0, 0.0], [0.0,  2.0, 0.0], [2.0,  2.0, 0.0],
+        ], dtype=np.float64)
+        F = np.array([
+            [0, 1, 4], [0, 4, 3], [1, 2, 5], [1, 5, 4],
+            [3, 4, 7], [3, 7, 6], [4, 5, 8], [4, 8, 7],
+        ], dtype=np.int64)
+        outline = [0, 1, 2, 5, 8, 7, 6, 3]
+        surf = hp.fit_quadric_surface(V[outline], np.array([0.0, 0.0, 1.0]))
+        part_faces = set(range(len(F)))
+
+        # (a) Smooth flat patch -> False
+        self.assertFalse(hp._part_patch_is_degenerate(
+            V, F, part_faces, outline, [4], rim_med_edge=2.0, part_span=5.6, surf=surf,
+        ))
+
+        # (b) Tangential sideways blade sticking out past bbox with stretched edge -> True
+        V_blade = V.copy()
+        V_blade[4] = [10.0, 0.0, 0.0]
+        self.assertTrue(hp._part_patch_is_degenerate(
+            V_blade, F, part_faces, outline, [4], rim_med_edge=2.0, part_span=5.6, surf=surf,
+        ))
+
+        # (c) Severe inward dip (dip > 1.5 mm) -> True
+        V_dip = V.copy()
+        V_dip[4] = [0.0, 0.0, -2.5]
+        self.assertTrue(hp._part_patch_is_degenerate(
+            V_dip, F, part_faces, outline, [4], rim_med_edge=2.0, part_span=5.6, surf=surf,
+        ))
+
+        # (d) Severe self-folding (> 5 interior edges > 120 deg) -> True
+        # Build a 3-row pleated sheet so the steep hinge edges belong to interior
+        # vertices (not outline vertices).
+        V_fold = np.array(
+            [[0.25 * float(i), 0.0, 2.0 if (i % 2 == 0) else -2.0] for i in range(9)]
+            + [[0.25 * float(i), 1.0, 2.0 if (i % 2 == 0) else -2.0] for i in range(9)]
+            + [[0.25 * float(i), 2.0, 2.0 if (i % 2 == 0) else -2.0] for i in range(9)],
+            dtype=np.float64,
+        )
+        F_fold = []
+        for r in range(2):
+            for i in range(8):
+                a, b = r * 9 + i, r * 9 + i + 1
+                c, d = (r + 1) * 9 + i, (r + 1) * 9 + i + 1
+                F_fold.append([a, b, c])
+                F_fold.append([b, d, c])
+        F_fold = np.asarray(F_fold, dtype=np.int64)
+        outline_fold = [0, 1, 2, 3, 4, 5, 6, 7, 8, 17, 26, 25, 24, 23, 22, 21, 20, 19, 18, 9]
+        interior_fold = list(range(10, 17))
+        f120_d, _ = hp._patch_fold_and_edge_stats(V_fold, F_fold, set(range(len(F_fold))), outline_fold)
+        self.assertGreater(f120_d, 5, f"Expected >5 interior >120deg folds, got {f120_d}")
+        self.assertTrue(hp._part_patch_is_degenerate(
+            V_fold, F_fold, set(range(len(F_fold))), outline_fold,
+            interior_fold, rim_med_edge=1.0, part_span=10.0, max_fold120=5,
+        ))
+
+    def test_step8_inward_dip_clamp_limits_deep_dip_keeps_gentle(self):
+        from unittest import mock
+
+        V, F = box_surface(60.0, 40.0, 8.0, 1.0)
+        cent = V[F].mean(axis=1)
+        top_face = np.all(np.abs(V[F, 2] - 4.0) < 1e-9, axis=1)
+        mag_mask = top_face & (np.abs(cent[:, 0]) <= 3.0) & (np.abs(cent[:, 1]) <= 3.0)
+        fids = np.nonzero(mag_mask)[0].tolist()
+        verts = set(int(v) for v in F[mag_mask].ravel())
+        fake_closed = {
+            "face_mask": mag_mask,
+            "patches": [{
+                "face_indices": fids,
+                "n_faces_removed": len(fids),
+                "vertices": verts,
+                "n_vertices_removed": len(verts),
+                "removed_area_mm2": float(dd.face_areas(V, F[mag_mask]).sum()),
+            }],
+            "skipped": [],
+        }
+        orig_fair = cg.fair
+
+        def dip_fair(Vd, Fd, targets, continuity=1):
+            Vout = orig_fair(Vd, Fd, targets, continuity=continuity)
+            # Push interior vertices deeply inward (-2.2 mm) in Step 8 test.
+            for vid in targets:
+                Vout[int(vid), 2] -= 2.2
+            return Vout
+
+        # On a single-surface face patch, dip clamp keeps dip <= max_dip_mm.
+        with mock.patch.object(dd, "detect_magenta_seeded_patches", return_value=fake_closed), \
+             mock.patch.object(cg, "fill_hole", wraps=cg.fill_hole):
+            res = hp.repair_mesh(V, F, mm_per_unit=1.0, cfg={"max_dip_mm": 0.6}, magenta_face_mask=mag_mask)
+        self.assertFalse(res["failed"], res["record"]["defects"])
+        self.assertLessEqual(float(res["record"]["defects"][0]["dip_mm"]), 0.6 + 0.05)
+
+        # Verify on an edge patch (multi-part Step 8) that inward dip is clamped to <= 0.6 mm.
+        edge_mask = top_face & (np.abs(cent[:, 0]) <= 3.0) & (cent[:, 1] <= -16.0)
+        side_mask = np.all(np.abs(V[F, 1] + 20.0) < 1e-9, axis=1) & (np.abs(cent[:, 0]) <= 3.0) & (cent[:, 2] >= 1.0)
+        em = edge_mask | side_mask
+        efids = np.nonzero(em)[0].tolist()
+        everts = set(int(v) for v in F[em].ravel())
+        fake_edge = {
+            "face_mask": em,
+            "patches": [{
+                "face_indices": efids,
+                "n_faces_removed": len(efids),
+                "vertices": everts,
+                "n_vertices_removed": len(everts),
+                "removed_area_mm2": float(dd.face_areas(V, F[em]).sum()),
+            }],
+            "skipped": [],
+        }
+        with mock.patch.object(dd, "detect_magenta_seeded_patches", return_value=fake_edge), \
+             mock.patch.object(cg, "fair", side_effect=dip_fair):
+            res_e = hp.repair_mesh(V, F, mm_per_unit=1.0, cfg={"max_dip_mm": 0.6}, magenta_face_mask=em)
+        self.assertFalse(res_e["failed"], res_e["record"]["defects"])
+        self.assertLessEqual(float(res_e["record"]["defects"][0]["dip_mm"]), 0.65)
+
+    def test_scale_aware_open_hole_perimeter_limit(self):
+        # Large slab (~180x140x12 mm, diag ~228 mm) with a clean interior flat hole
+        # on the TOP face only of perimeter ~160 mm (span ~45 mm <= 0.45 * diag).
+        V, F = box_surface(180.0, 140.0, 12.0, 2.0)
+        top_face = np.all(np.abs(V[F, 2] - 6.0) < 1e-9, axis=1)
+        cent = V[F].mean(axis=1)
+        keep = ~(top_face & (np.hypot(cent[:, 0], cent[:, 1]) <= 24.0))
+        F_open = F[keep]
+        loops = hp.find_boundary_loops(F_open)
+        self.assertEqual(len(loops), 1)
+        perim = hp.loop_perimeter(V, loops[0])
+        self.assertGreater(perim, 150.0)
+        self.assertLess(perim, 215.0)
+        res = hp.repair_mesh(
+            V, F_open, mm_per_unit=1.0,
+            cfg={"max_hole_perimeter_mm": 150.0, "open_hole_max_perimeter_mm": 220.0},
+        )
+        self.assertFalse(res["failed"], res["record"]["defects"])
+        self.assertEqual(hp.find_boundary_loops(res["F"]), [])
+        self.assertEqual(res["record"]["defects"][0]["outcome"], "repaired")
+
+        # Open-sheet outer shell outline (span > 0.45 * diag, perim > 150 mm) must
+        # STILL be skipped as "outline".
+        V_s, F_s = box_surface(100.0, 80.0, 10.0, 2.0)
+        F_sheet = F_s[np.any(V_s[F_s, 2] > -4.9, axis=1)]
+        loops_s = hp.find_boundary_loops(F_sheet)
+        self.assertEqual(len(loops_s), 1)
+        res_s = hp.repair_mesh(
+            V_s, F_sheet, mm_per_unit=1.0,
+            cfg={"max_hole_perimeter_mm": 150.0, "open_hole_max_perimeter_mm": 220.0},
+        )
+        self.assertEqual(res_s["record"]["defects"][0]["outcome"], "outline")
+
+    def test_magenta_sharp_small_tooth_accepted_and_flat_speckle_skipped(self):
+        # 50x40x8 slab with a natural ridge beside the magenta seed (so ref is None).
+        V0, F = box_surface(50.0, 40.0, 8.0, 1.0)
+        top_mask = V0[:, 2] > 3.5
+        y = V0[:, 1]
+        x = V0[:, 0]
+        wave = (
+            2.5 * np.exp(-0.5 * ((y + 3.0) / 2.0) ** 2)
+            - 2.5 * np.exp(-0.5 * ((y + 8.0) / 2.0) ** 2)
+        )
+        V_wave = V0.copy()
+        V_wave[top_mask, 2] += wave[top_mask]
+
+        # Sharp small clamp tooth (12..19 faces, span < 5 mm, fold >= 55 deg, h_local >= 0.45 mm).
+        tooth = 1.6 * np.exp(-0.5 * (np.hypot(x - 0.5, y - 6.5) / 0.9) ** 2)
+        V_tooth = V_wave.copy()
+        V_tooth[top_mask, 2] += tooth[top_mask]
+        cent = V0[F].mean(axis=1)
+        top_face = np.all(np.abs(V0[F, 2] - 4.0) < 1e-9, axis=1)
+        # 2x3 = 6 quads = 12 faces, span ~3.6 mm < 5 mm
+        mag_small = top_face & (cent[:, 0] >= -0.5) & (cent[:, 0] <= 1.5) & (cent[:, 1] >= 5.0) & (cent[:, 1] <= 8.0)
+        self.assertTrue(10 <= int(mag_small.sum()) <= 19, int(mag_small.sum()))
+
+        # Confirm fixture produces ref=None on the flat wave case so the test exercises
+        # the ref=None tooth rescue vs seed-too-small branch.
+        res_tooth = dd.detect_magenta_seeded_patches(V_tooth, F, mag_small)
+        self.assertEqual(len(res_tooth["patches"]), 1, res_tooth["skipped"])
+
+        # Same small magenta patch WITHOUT any tooth (flat speckle) must be skipped
+        # (either 'seed-too-small' when ref is None or 'flat-no-bump' when ref fits).
+        res_flat = dd.detect_magenta_seeded_patches(V_wave, F, mag_small)
+        self.assertEqual(len(res_flat["patches"]), 0)
+        self.assertTrue(
+            any(s.get("reason") in ("seed-too-small", "flat-no-bump") for s in res_flat["skipped"]),
+            res_flat["skipped"],
+        )
+
+    def test_closed_patch_c0_fallback_opt_in(self):
+        from unittest import mock
+
+        V, F = box_surface(60.0, 40.0, 8.0, 1.0)
+        cent = V[F].mean(axis=1)
+        top_face = np.all(np.abs(V[F, 2] - 4.0) < 1e-9, axis=1)
+        side_face = np.all(np.abs(V[F, 1] + 20.0) < 1e-9, axis=1)
+        mag_mask = (
+            (top_face & (np.abs(cent[:, 0]) <= 3.0) & (cent[:, 1] <= -16.0))
+            | (side_face & (np.abs(cent[:, 0]) <= 3.0) & (cent[:, 2] >= 1.0))
+        )
+        fids = np.nonzero(mag_mask)[0].tolist()
+        verts = set(int(v) for v in F[mag_mask].ravel())
+        fake_closed = {
+            "face_mask": mag_mask,
+            "patches": [{
+                "face_indices": fids,
+                "n_faces_removed": len(fids),
+                "vertices": verts,
+                "n_vertices_removed": len(verts),
+                "removed_area_mm2": float(dd.face_areas(V, F[mag_mask]).sum()),
+            }],
+            "skipped": [],
+        }
+        orig_q = hp._quadric_intersection_nearest
+
+        def far_along_edge(anchor, sa, sb):
+            q = orig_q(anchor, sa, sb)
+            if q is None:
+                return None
+            return np.asarray(q, dtype=np.float64) + np.array([20.0, 0.0, 0.0])
+
+        # With fallback_fill_closed_patches=True, C0 Liepa fallback closes watertight.
+        with mock.patch.object(dd, "detect_magenta_seeded_patches", return_value=fake_closed), \
+             mock.patch.object(hp, "_quadric_intersection_nearest", side_effect=far_along_edge):
+            res_on = hp.repair_mesh(
+                V, F, mm_per_unit=1.0,
+                cfg={"fallback_fill_closed_patches": True},
+                magenta_face_mask=mag_mask,
+            )
+        self.assertFalse(res_on["failed"], res_on["record"]["defects"])
+        self.assertEqual(hp.find_boundary_loops(res_on["F"]), [])
+        self.assertTrue(hp._check_manifold_and_unique(res_on["F"]))
+        d_on = res_on["record"]["defects"][0]
+        self.assertEqual(d_on["outcome"], "repaired-fallback")
+        self.assertTrue(d_on["fallback"])
+        self.assertTrue(str(d_on["method"]).startswith("closed-patch-cgal-c"))
+
+        # With default (fallback_fill_closed_patches=False), rolls back strictly.
+        with mock.patch.object(dd, "detect_magenta_seeded_patches", return_value=fake_closed), \
+             mock.patch.object(hp, "_quadric_intersection_nearest", side_effect=far_along_edge):
+            res_off = hp.repair_mesh(
+                V, F, mm_per_unit=1.0,
+                cfg={},
+                magenta_face_mask=mag_mask,
+            )
+        self.assertTrue(res_off["failed"])
+        self.assertTrue(res_off["record"]["defects"][0]["rolled_back"])
+
 
 if __name__ == "__main__":
     unittest.main()

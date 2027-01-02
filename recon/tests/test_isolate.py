@@ -74,6 +74,30 @@ class IsolateTests(unittest.TestCase):
         )
         self.assertFalse(sm_flag)
 
+        # Single clean interior open hole (like D01 sherd_01: 0 non-manifold edges, 51 boundary edges)
+        hole_flag, _ = isolate.detect_suspected_wing_mismatch(
+            {"watertight": False, "non_manifold_edges": 0, "boundary_edges": 51},
+            {"n_failed": 0, "n_rolled_back": 0},
+        )
+        self.assertFalse(hole_flag)
+
+        # Sherd that was watertight BEFORE patching (like D01 sherd_09 rollback bug)
+        wt_before_flag, _ = isolate.detect_suspected_wing_mismatch(
+            {"watertight": False, "non_manifold_edges": 20, "boundary_edges": 0},
+            {"n_failed": 2, "n_rolled_back": 2},
+            before_stats={"watertight": True},
+        )
+        self.assertFalse(wt_before_flag)
+
+        # Genuine winged sherd (open before AND non-manifold/rolled-back after)
+        wing_flag, wing_why = isolate.detect_suspected_wing_mismatch(
+            {"watertight": False, "non_manifold_edges": 25, "boundary_edges": 40},
+            {"n_failed": 1, "n_rolled_back": 1},
+            before_stats={"watertight": False},
+        )
+        self.assertTrue(wing_flag)
+        self.assertIn("non_manifold_edges=25", wing_why)
+
     def test_build_isolate_plan_dry_run_valid_bash_and_zero_ssh(self):
         plan = isolate.build_isolate_plan(
             "20261227-0126_02f3909_default",

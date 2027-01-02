@@ -577,7 +577,7 @@ def mesh_stats(path: str | os.PathLike[str]) -> dict[str, Any]:
         edges = np.concatenate([F[:, [0, 1]], F[:, [1, 2]], F[:, [2, 0]]], axis=0)
         edges = np.sort(edges, axis=1)
         _, counts = np.unique(edges, axis=0, return_counts=True)
-        stats["non_manifold_edges"] = int(np.sum(counts != 2))
+        stats["non_manifold_edges"] = int(np.sum(counts > 2))
         stats["boundary_edges"] = int(np.sum(counts == 1))
         stats["watertight"] = bool(len(counts) > 0 and np.all(counts == 2))
     return stats
@@ -2742,6 +2742,8 @@ def run_postprocess(
                     reasons.append("non_watertight")
                 if int(after_stats.get("non_manifold_edges", 0)) > 0:
                     reasons.append(f"non_manifold_edges={int(after_stats['non_manifold_edges'])}")
+                if int(after_stats.get("boundary_edges", 0)) > 0:
+                    reasons.append(f"boundary_edges={int(after_stats['boundary_edges'])}")
                 if int(after_stats.get("duplicate_faces", 0)) > 0:
                     reasons.append(f"duplicate_faces={int(after_stats['duplicate_faces'])}")
                 if int(pdata["n_rolled_back"]) > 0:
@@ -2757,7 +2759,9 @@ def run_postprocess(
                     badge = "WARN"
                 from .isolate import detect_suspected_wing_mismatch  # noqa: PLC0415
 
-                is_wing, _wing_why = detect_suspected_wing_mismatch(after_stats, pdata)
+                is_wing, _wing_why = detect_suspected_wing_mismatch(
+                    after_stats, pdata, before_stats=before_stats
+                )
                 if is_wing:
                     rid_hint = _run_id_from_selected(run_root, before_files)
                     reasons.append(f"suspected_wing_mismatch (try: recon isolate {rid_hint} {sherd_id})")

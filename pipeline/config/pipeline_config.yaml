@@ -235,8 +235,10 @@ patch_clamp_holes:
   group_spread_deg: 45.0          # normal group accepted when all members lie within this of mean
   surface_split_deg: 60.0         # two groups are separate surfaces if means differ by more than this
   max_hole_perimeter_mm: 150.0    # longer loop is an open-sheet outline, not filled
+  open_hole_max_perimeter_mm: 220.0  # scale-aware ceiling for clean interior open holes on large sherds
   large_span_mm: 8.0              # larger holes/stubs get the large flag (repaired anyway)
   max_bulge_mm: 0.1               # max outward offset of any patched vertex above a fitted surface
+  max_dip_mm: 0.6                 # max inward dip of multi-part edge patches below rim baseline
   rim_trim_mm: 0.0                # width trimmed round each rim before filling
   edge_entry_tol_mm: 1.0          # max gap between quadric intersection and scanned edge at entry
   edge_max_surface_rms_mm: 0.60   # reject rough non-clamp corners when continuing edges
@@ -245,6 +247,10 @@ patch_clamp_holes:
   # 2026-12-28: a non-watertight sherd is unusable; prefer C1->C0 Liepa fill
   # tagged origin=1, inferred_edge=1, outcome=repaired-fallback).
   fallback_fill_open_holes: true
+  # Controlled C0 Liepa fallback trim for rolled-back closed clamp patches
+  # (conservator decision 2027-01-02: remove clear non-clay black clamp residue
+  # like D01 sherd_06 rather than rolling it back onto the sherd).
+  fallback_fill_closed_patches: true
   # Fold-seeded coarse thin-fin trimmer (conservator decision 2026-12-30:
   # OpenMVS --remove-spurious cannot separate A04 sherd_11/sherd_08 bridging
   # fins from smooth unfolded sherd_10 side walls; >120 deg fold + double-sided

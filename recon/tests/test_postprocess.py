@@ -233,7 +233,28 @@ class PostprocessTests(unittest.TestCase):
             self.assertEqual(open_sherd.badge, "NEEDS_EYE")
             self.assertFalse(open_sherd.watertight_after)
             self.assertTrue(any("watertight" in r for r in open_sherd.badge_reasons))
-            self.assertTrue(any("non_manifold_edges" in r for r in open_sherd.badge_reasons))
+            self.assertTrue(any("boundary_edges" in r for r in open_sherd.badge_reasons))
+            self.assertFalse(any("non_manifold_edges" in r for r in open_sherd.badge_reasons))
+
+    def test_mesh_stats_separates_non_manifold_from_boundary_edges(self):
+        with tempfile.TemporaryDirectory() as td:
+            open_ply = Path(td) / "open.ply"
+            write_ascii_ply(open_ply, [(0, 0, 0), (1, 0, 0), (0, 1, 0)], [(0, 1, 2)])
+            st_open = postprocess.mesh_stats(open_ply)
+            self.assertFalse(st_open["watertight"])
+            self.assertEqual(st_open["non_manifold_edges"], 0)
+            self.assertEqual(st_open["boundary_edges"], 3)
+
+            nm_ply = Path(td) / "nm.ply"
+            write_ascii_ply(
+                nm_ply,
+                [(0, 0, 0), (1, 0, 0), (0, 1, 0), (0, -1, 0), (0, 0, 1)],
+                [(0, 1, 2), (0, 1, 3), (0, 1, 4)],
+            )
+            st_nm = postprocess.mesh_stats(nm_ply)
+            self.assertFalse(st_nm["watertight"])
+            self.assertEqual(st_nm["non_manifold_edges"], 1)
+            self.assertEqual(st_nm["boundary_edges"], 6)
 
     def test_grey_d05_plate_is_classified_plate(self):
         with tempfile.TemporaryDirectory() as td:
@@ -626,8 +647,9 @@ class PostprocessTests(unittest.TestCase):
                     {"id": 1, "kind": "hole", "failed": True, "rolled_back": True, "outcome": "failed: edge-does-not-continue"},
                 ],
             })
-            # Overwrite patched tetra with open non-watertight faces (clay-sized)
+            # Overwrite before & patched meshes with open non-watertight faces (clay-sized)
             clay_v = [(0, 0, 0), (40, 0, 0), (40, 40, 0), (0, 40, 0), (0, 0, 12), (40, 0, 12), (40, 40, 12), (0, 40, 12)]
+            write_ascii_ply(run / "work" / "split_sherds_mm" / "sherd_01_comp000.ply", clay_v, BOX_F_OPEN)
             write_ascii_ply(run / "work" / "patched" / "sherd_01_comp000_patched.ply", clay_v, BOX_F_OPEN)
             with mock.patch.object(postprocess.subprocess, "run", return_value=SimpleNamespace(returncode=3, stdout="", stderr="")):
                 rc = postprocess.main(["--run-dir", str(run), "--from", "patch", "--capture", "17062026/D04"])

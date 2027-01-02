@@ -1095,13 +1095,16 @@ DEFAULTS = {
     "group_spread_deg": 45.0,
     "surface_split_deg": 60.0,
     "max_hole_perimeter_mm": 150.0,
+    "open_hole_max_perimeter_mm": 220.0,
     "long_bar_max_perimeter_mm": 220.0,
     "large_span_mm": 8.0,
     "max_bulge_mm": 0.1,
+    "max_dip_mm": 0.6,
     "rim_trim_mm": 0.0,
     "edge_entry_tol_mm": 1.0,
     "edge_max_surface_rms_mm": 0.60,
     "fallback_fill_open_holes": False,
+    "fallback_fill_closed_patches": False,
     "min_observed_views": 3,
     "visibility_max_incidence_deg": 70.0,
     "visibility_out_of_mask_frac": 0.5,
@@ -1315,6 +1318,120 @@ FALLBACK_ELIGIBLE_REASONS = frozenset({
     "non-manifold-patch-edge",
     "patch-out-of-bounds",
 })
+
+
+def _patch_fold_and_edge_stats(V, Fd, patch_faces, outline=None, include_outline=False):
+    """Return (fold120_count, max_edge_mm) for patch_faces.
+
+    By default only counts interior patch-to-patch dihedral folds (>120 deg) so
+    a legitimate sharp clay rim/chord crease between two orthogonal walls is never
+    misclassified as a self-folded patch.  Set include_outline=True to also check
+    edges shared along `outline` with adjacent faces in Fd.
+    """
+    pf_set = set(int(fi) for fi in patch_faces if 0 <= int(fi) < len(Fd))
+    if not pf_set:
+        return 0, 0.0
+    outline_edges = set()
+    if outline is not None:
+        _out = [int(v) for v in outline]
+        _m = len(_out)
+        for _i in range(_m):
+            _u, _v = _out[_i], _out[(_i + 1) % _m]
+            outline_edges.add((_u, _v) if _u < _v else (_v, _u))
+    p_ef = defaultdict(list)
+    rim_edges = set()
+    max_edge = 0.0
+    for fi in pf_set:
+        a, b, c = int(Fd[fi, 0]), int(Fd[fi, 1]), int(Fd[fi, 2])
+        for u, v in ((a, b), (b, c), (c, a)):
+            ln = float(np.linalg.norm(V[v] - V[u]))
+            if ln > max_edge:
+                max_edge = ln
+            ek = (u, v) if u < v else (v, u)
+            p_ef[ek].append(fi)
+            if ek in outline_edges:
+                rim_edges.add(ek)
+    if include_outline and rim_edges:
+        for fi_o in range(len(Fd)):
+            if fi_o in pf_set:
+                continue
+            a, b, c = int(Fd[fi_o, 0]), int(Fd[fi_o, 1]), int(Fd[fi_o, 2])
+            for u, v in ((a, b), (b, c), (c, a)):
+                ek = (u, v) if u < v else (v, u)
+                if ek in rim_edges:
+                    p_ef[ek].append(fi_o)
+
+    def _tri_area_and_unit_n(fi_p):
+        a, b, c = Fd[fi_p]
+        cr = np.cross(V[b] - V[a], V[c] - V[a])
+        ln = float(np.linalg.norm(cr))
+        if ln <= 1e-15:
+            return 0.0, None
+        return 0.5 * ln, cr / ln
+
+    fold120 = 0
+    cos120 = -0.5
+    for ek, fl in p_ef.items():
+        if not include_outline and ek in rim_edges:
+            continue
+        if len(fl) != 2:
+            continue
+        a1, n1 = _tri_area_and_unit_n(fl[0])
+        a2, n2 = _tri_area_and_unit_n(fl[1])
+        if n1 is None or n2 is None or a1 < 0.05 or a2 < 0.05:
+            continue
+        if float(np.dot(n1, n2)) < cos120:
+            fold120 += 1
+    return fold120, max_edge
+
+
+def _part_patch_is_degenerate(
+    V_cand,
+    Fd,
+    part_faces,
+    part_outline,
+    targets,
+    rim_med_edge,
+    part_span,
+    surf=None,
+    max_fold120=5,
+    max_bulge_pre=2.0,
+    max_dip_pre=1.5,
+):
+    """Return True if a faired part patch shows sideways blowout, stretched edges, folds, or extreme dip/bulge."""
+    if not part_faces or not part_outline:
+        return False
+    out_arr = np.asarray([int(v) for v in part_outline if 0 <= int(v) < len(V_cand)], dtype=np.int64)
+    if len(out_arr) < 3:
+        return False
+    # 1) Tangential / bbox overshoot guard
+    pad = max(2.0, 0.30 * float(part_span))
+    bmin = V_cand[out_arr].min(axis=0) - pad
+    bmax = V_cand[out_arr].max(axis=0) + pad
+    tgt_list = [int(v) for v in (targets or []) if 0 <= int(v) < len(V_cand)]
+    if tgt_list:
+        pts_t = V_cand[np.asarray(tgt_list, dtype=np.int64)]
+        if bool(np.any(pts_t < bmin)) or bool(np.any(pts_t > bmax)):
+            return True
+    # 2) Stretched blowout edges & 3) Severe self-folding (>120 deg)
+    fold120, max_edge = _patch_fold_and_edge_stats(V_cand, Fd, part_faces, part_outline)
+    edge_limit = max(3.5, 4.5 * float(rim_med_edge), 0.35 * float(part_span))
+    if max_edge > edge_limit:
+        return True
+    if fold120 > int(max_fold120):
+        return True
+    # 4) Extreme normal overshoot / inward dip relative to harmonic rim extension
+    if surf is not None and tgt_list:
+        H_bnd = _harmonic_boundary_offsets(
+            V_cand, Fd, set(tgt_list), set(int(v) for v in part_outline), surf
+        )
+        for vid in tgt_list:
+            if vid not in H_bnd:
+                continue
+            rel = float(surface_offset(surf, V_cand[vid])) - H_bnd[vid]
+            if rel > float(max_bulge_pre) or rel < -float(max_dip_pre):
+                return True
+    return False
 
 
 def _check_manifold_and_unique(F):
@@ -1598,6 +1715,7 @@ def repair_mesh(
     req_geometry = req_mode == "geometry"
     Vmm = V * scale
     n_faces_in = len(F)
+    sherd_bbox_diag = float(np.linalg.norm(Vmm.max(axis=0) - Vmm.min(axis=0))) if len(Vmm) else 0.0
 
     # ---- Step 1: winding consistency ------------------------------------------------
     import trimesh
@@ -2016,15 +2134,106 @@ def repair_mesh(
     total_removed_vertices = 0
     restored_orig_faces = set()
 
+    # Group boundary loops that share the exact same non-empty carved connected
+    # component so a failure on one loop rolls back all sibling loops atomically
+    # (prevents orphaned double-skin caps and non-manifold edges like D01 sherd_09).
+    loop_groups = []
+    _sig_to_group = {}
+    for lp in loops:
+        sig = frozenset(_loop_removed_faces(lp))
+        if sig:
+            if sig not in _sig_to_group:
+                _sig_to_group[sig] = len(loop_groups)
+                loop_groups.append((sig, [lp]))
+            else:
+                loop_groups[_sig_to_group[sig]][1].append(lp)
+        else:
+            loop_groups.append((sig, [lp]))
+
+    loop_queue = []
+    for _g_idx, (_g_sig, _g_loops) in enumerate(loop_groups):
+        for _l_pos, _lp in enumerate(_g_loops):
+            loop_queue.append((_g_idx, _g_sig, _l_pos == 0, _l_pos == len(_g_loops) - 1, len(_g_loops) > 1, _lp))
+
+    active_group_snap = None
+    active_group_idx = None
+    skip_group_idx = None
+
+    def _rollback_active_group():
+        nonlocal Vw, Fw, face_origin, inferred_set, total_removed_faces, restored_orig_faces, any_failed, active_group_snap
+        if active_group_snap is None:
+            return
+        snap = active_group_snap
+        g_sig = snap["sig"]
+        Vw = snap["Vw"].copy()
+        Fw = snap["Fw"].copy()
+        face_origin = snap["face_origin"].copy()
+        inferred_set = set(snap["inferred_set"])
+        total_removed_faces = snap["total_removed_faces"]
+        restored_orig_faces = set(snap["restored_orig_faces"])
+        # Restore ALL original faces from the group's carved component once.
+        existing_tri_keys = {
+            tuple(sorted((int(t[0]), int(t[1]), int(t[2]))))
+            for t in Fw
+        }
+        restore_fids = sorted(
+            fi for fi in g_sig
+            if fi not in restored_orig_faces
+            and tuple(sorted((int(F[fi, 0]), int(F[fi, 1]), int(F[fi, 2])))) not in existing_tri_keys
+        )
+        if restore_fids:
+            Fw = np.vstack([Fw, F[np.asarray(restore_fids, dtype=np.int64)]])
+            face_origin = np.concatenate([
+                face_origin,
+                np.zeros(len(restore_fids), dtype=np.uint8),
+            ])
+            restored_orig_faces.update(restore_fids)
+            total_removed_faces = max(0, total_removed_faces - len(restore_fids))
+        # Convert any already-committed sibling defect records to rolled-back.
+        for d_idx in range(snap["n_defects"], len(defects)):
+            drec = defects[d_idx]
+            if not drec.get("failed", False):
+                drec["outcome"] = "failed: sibling-loop-rollback"
+                drec["failed"] = True
+                drec["reason"] = "sibling-loop-rollback"
+                drec["area_added_mm2"] = 0.0
+                drec["inferred_edge_length_mm"] = 0.0
+                drec["bulge_before_mm"] = 0.0
+                drec["bulge_after_mm"] = 0.0
+                drec["dip_mm"] = 0.0
+                drec["_new_vertices"] = []
+                if d_idx < len(defect_samples):
+                    defect_samples[d_idx]["new"] = []
+            drec["rolled_back"] = True
+            drec["n_faces_removed"] = 0
+            drec["n_vertices_removed"] = 0
+            drec["removed_area_mm2"] = 0.0
+        any_failed = True
+        active_group_snap = None
+
     # We process boundary loops; rim trim could alter loops, handled locally.
-    pending_loops = list(loops)
+    pending_loops = list(loop_queue)
     processed_loops = []
     loop_attempts = 0
     while pending_loops:
         loop_attempts += 1
         if loop_attempts > len(loops) + 20:
             break
-        loop = pending_loops.pop(0)
+        g_idx, g_sig, g_first, g_last, is_multi_loop_group, loop = pending_loops.pop(0)
+        if skip_group_idx is not None and g_idx == skip_group_idx:
+            continue
+        if is_multi_loop_group and g_first:
+            active_group_idx = g_idx
+            active_group_snap = {
+                "sig": g_sig,
+                "Vw": Vw.copy(),
+                "Fw": Fw.copy(),
+                "face_origin": face_origin.copy(),
+                "inferred_set": set(inferred_set),
+                "n_defects": len(defects),
+                "total_removed_faces": total_removed_faces,
+                "restored_orig_faces": set(restored_orig_faces),
+            }
         # Stale/pinch loop guard: earlier defects may have filled or altered edges
         # of a loop recorded before processing.  Verify every consecutive edge is
         # still a single-incident boundary edge of the current Fw.
@@ -2045,6 +2254,9 @@ def repair_mesh(
                     still_boundary += 1
             if still_boundary == 0:
                 # Already closed by an earlier defect: skip cleanly.
+                if is_multi_loop_group and g_last and active_group_idx == g_idx:
+                    active_group_snap = None
+                    active_group_idx = None
                 continue
             if still_boundary < n_loop_chk:
                 old_set_chk = set(int(x) for x in loop)
@@ -2056,6 +2268,9 @@ def repair_mesh(
                         best_share_chk = share_chk
                         best_loop_chk = cand_chk
                 if best_loop_chk is None or best_share_chk <= 0:
+                    if is_multi_loop_group and g_last and active_group_idx == g_idx:
+                        active_group_snap = None
+                        active_group_idx = None
                     continue
                 loop = best_loop_chk
         if len(loop) < 3 or len(set(loop)) != len(loop):
@@ -2072,6 +2287,10 @@ def repair_mesh(
             defect_samples.append({"new": [], "surrounding": []})
             any_failed = True
             defect_id += 1
+            if is_multi_loop_group and active_group_idx == g_idx:
+                _rollback_active_group()
+                skip_group_idx = g_idx
+                active_group_idx = None
             continue
         comp_ids = _loop_components(loop)
         loop_before_trim = list(loop)
@@ -2080,6 +2299,7 @@ def repair_mesh(
         # carved original faces and never leaves an open hole behind.
         Fw_before_defect = Fw.copy()
         face_origin_before_defect = face_origin.copy()
+        was_clean_before = _check_manifold_and_unique(Fw_before_defect)
         Vd = Vw.copy()
         Fd = Fw.copy()
         face_origin_d = face_origin.copy()
@@ -2130,7 +2350,7 @@ def repair_mesh(
         center = Vd[np.asarray(loop, dtype=np.int64)].mean(axis=0)
 
         def _finish_failed(reason, surfaces=None, surface_kind=None, method=None):
-            nonlocal defect_id, any_failed, Fw, face_origin, Vw, total_removed_faces
+            nonlocal defect_id, any_failed, Fw, face_origin, Vw, total_removed_faces, skip_group_idx, active_group_idx
             # Revert any rim trim/partial fill for this defect and restore all
             # original carved faces belonging to its removed components so a
             # refused defect never leaves an open hole in the mesh.
@@ -2166,7 +2386,7 @@ def repair_mesh(
                 surfaces=surfaces, surface_kind=surface_kind, method=method,
             )
             rec.update(agg)
-            if restore_fids:
+            if restore_fids or (is_multi_loop_group and active_group_idx == g_idx):
                 rec["rolled_back"] = True
                 rec["n_faces_removed"] = 0
                 rec["n_vertices_removed"] = 0
@@ -2181,6 +2401,10 @@ def repair_mesh(
             defect_samples.append({"new": [], "surrounding": [int(v) for v in loop]})
             any_failed = True
             defect_id += 1
+            if is_multi_loop_group and active_group_idx == g_idx:
+                _rollback_active_group()
+                skip_group_idx = g_idx
+                active_group_idx = None
             return None
 
         # Outline (not a hole); thin-fin ribbons and closed long-bar clamp rescues
@@ -2195,6 +2419,11 @@ def repair_mesh(
             loop_perim_limit = fin_perim_cap
         elif has_long_bar_comp and not touches_orig_open:
             loop_perim_limit = long_bar_perim_cap
+        elif kind == "hole" and not comp_ids and sherd_bbox_diag > 0.0 and span <= 0.45 * sherd_bbox_diag:
+            loop_perim_limit = max(
+                float(cfg["max_hole_perimeter_mm"]),
+                min(float(cfg["open_hole_max_perimeter_mm"]), 0.85 * sherd_bbox_diag),
+            )
         else:
             loop_perim_limit = float(cfg["max_hole_perimeter_mm"])
         if perimeter > loop_perim_limit:
@@ -2686,16 +2915,58 @@ def repair_mesh(
                             Fd_fair = Fd[keep_fair]
                         else:
                             Fd_fair = Fd
-                        Vfair = cg.fair(Vd, Fd_fair, targets, continuity=1)
-                        # CGAL fairing can drift flat-surface vertices far along the
-                        # surface; reject such a move and keep the refined position so
-                        # the Step 8 envelope guard still means something.
                         rim_center, env_limit = _patch_envelope(Vd, loop, span)
-                        for vid in targets:
-                            vid = int(vid)
-                            if 0 <= vid < len(Vfair):
-                                if float(np.linalg.norm(Vfair[vid] - rim_center)) > env_limit:
-                                    Vfair[vid] = Vd[vid]
+                        part_pts_chk = Vd[np.asarray(outline, dtype=np.int64)]
+                        part_span_chk = float(np.linalg.norm(part_pts_chk.max(axis=0) - part_pts_chk.min(axis=0))) if len(part_pts_chk) else span
+                        if len(part_pts_chk) >= 2:
+                            rim_med_chk = float(np.median(np.linalg.norm(np.roll(part_pts_chk, -1, axis=0) - part_pts_chk, axis=1)))
+                        else:
+                            rim_med_chk = 1.0
+                        s_part_chk = surfaces[lab] if (0 <= int(lab) < len(surfaces)) else None
+                        Vfair = None
+                        try:
+                            Vfair = cg.fair(Vd, Fd_fair, targets, continuity=1)
+                            for vid in targets:
+                                vid = int(vid)
+                                if 0 <= vid < len(Vfair):
+                                    if float(np.linalg.norm(Vfair[vid] - rim_center)) > env_limit:
+                                        Vfair[vid] = Vd[vid]
+                            if _part_patch_is_degenerate(
+                                Vfair, Fd, this_part_faces, outline, targets,
+                                rim_med_chk, part_span_chk, surf=s_part_chk,
+                            ):
+                                Vfair = None
+                        except Exception:
+                            Vfair = None
+                        if Vfair is None:
+                            Vfair = cg.fair(Vd, Fd_fair, targets, continuity=0)
+                            for vid in targets:
+                                vid = int(vid)
+                                if 0 <= vid < len(Vfair):
+                                    if float(np.linalg.norm(Vfair[vid] - rim_center)) > env_limit:
+                                        Vfair[vid] = Vd[vid]
+                            if _part_patch_is_degenerate(
+                                Vfair, Fd, this_part_faces, outline, targets,
+                                rim_med_chk, part_span_chk, surf=s_part_chk,
+                            ):
+                                t_set_fb = set(targets)
+                                nb_fb = defaultdict(set)
+                                for fi_fb in this_part_faces:
+                                    if 0 <= int(fi_fb) < len(Fd):
+                                        a_fb, b_fb, c_fb = int(Fd[fi_fb, 0]), int(Fd[fi_fb, 1]), int(Fd[fi_fb, 2])
+                                        for vp_fb, o1_fb, o2_fb in ((a_fb, b_fb, c_fb), (b_fb, c_fb, a_fb), (c_fb, a_fb, b_fb)):
+                                            if vp_fb in t_set_fb:
+                                                nb_fb[vp_fb].add(o1_fb)
+                                                nb_fb[vp_fb].add(o2_fb)
+                                for _lp_pass in range(2):
+                                    upd_fb = []
+                                    for vp_fb in targets:
+                                        nbs = nb_fb.get(vp_fb)
+                                        if nbs:
+                                            avg = Vfair[np.asarray(sorted(nbs), dtype=np.int64)].mean(axis=0)
+                                            upd_fb.append((vp_fb, 0.65 * Vfair[vp_fb] + 0.35 * avg))
+                                    for vp_fb, pos_fb in upd_fb:
+                                        Vfair[vp_fb] = pos_fb
                         Vd = Vfair
                     defect_part_faces.append(this_part_faces)
                     defect_part_interiors.append((int(lab), set(int(x) for x in nv_ids) - fixed_vertices, set(int(x) for x in outline)))
@@ -2951,9 +3222,10 @@ def repair_mesh(
                         for pi, vid in enumerate(patch_ids):
                             if dists[pi] <= 0.25:
                                 inferred_d.add(int(vid))
-                # Step 8: rim-anchored per-part bulge clamp (never slams vertices below
-                # real rim ridges or across concave edges, and keeps smooth Step 7 chords).
+                # Step 8: rim-anchored per-part bulge and dip clamp (never slams vertices
+                # below real rim ridges or across concave edges, and keeps smooth Step 7 chords).
                 max_b = float(cfg["max_bulge_mm"])
+                max_dip = float(cfg["max_dip_mm"])
                 b_before = 0.0
                 b_after = 0.0
                 d_ip = 0.0
@@ -2971,11 +3243,15 @@ def repair_mesh(
                         # Only raise the ceiling for real positive rim ridges; never pull
                         # a worn-edge fillet ceiling below s_part because of negative chord depth.
                         base_h = max(0.0, H_bnd[vid])
+                        floor_h = min(0.0, H_bnd[vid]) - max_dip
                         excess = off - base_h
                         if excess > b_before:
                             b_before = excess
                         if excess > max_b + 1e-12:
                             Vd[vid] = Vd[vid] - (excess - max_b) * s_part["n"]
+                            part_adj = True
+                        elif off < floor_h - 1e-12:
+                            Vd[vid] = Vd[vid] + (floor_h - off) * s_part["n"]
                             part_adj = True
                     if part_adj:
                         _smooth_patch_offsets(
@@ -2994,8 +3270,23 @@ def repair_mesh(
                 _check_patch_envelope(Vd, loop, defect_new_vertices, span)
                 bulge_before, bulge_after, dip = float(b_before), float(b_after), float(d_ip)
 
-            # Duplicate-face & manifold guard for thin-fin trims before committing.
-            if kind == "thin-fin" and not _check_manifold_and_unique(Fd):
+            # Whole-defect patch quality check: reject severe fold explosions,
+            # stretched blowout edges, or extreme dips so C0 fallback or rollback runs.
+            rim_pts_q = Vd[np.asarray(loop, dtype=np.int64)]
+            rim_med_q = (
+                float(np.median(np.linalg.norm(np.roll(rim_pts_q, -1, axis=0) - rim_pts_q, axis=1)))
+                if len(rim_pts_q) >= 2 else 1.0
+            )
+            fold120_q, max_edge_q = _patch_fold_and_edge_stats(Vd, Fd, defect_new_faces, loop)
+            if (
+                fold120_q > 12
+                or max_edge_q > max(4.0, 5.0 * rim_med_q)
+                or float(dip) > 1.5
+            ):
+                raise RuntimeError("patch-degenerate")
+
+            # Universal duplicate-face & manifold guard before committing.
+            if was_clean_before and not _check_manifold_and_unique(Fd):
                 raise RuntimeError("non-manifold-patch-edge")
 
             # Commit this defect's mesh and metadata.
@@ -3056,6 +3347,9 @@ def repair_mesh(
                 "surrounding": sorted(int(v) for v in ring_all),
             })
             defect_id += 1
+            if is_multi_loop_group and g_last and active_group_idx == g_idx:
+                active_group_snap = None
+                active_group_idx = None
         except Exception as exc:
             reason = str(exc) or type(exc).__name__
             if reason.startswith("failed: "):
@@ -3069,17 +3363,36 @@ def repair_mesh(
                 and reason in FALLBACK_ELIGIBLE_REASONS
             )
             is_thin_fin_fb = (kind == "thin-fin")
-            if is_open_hole_fb or is_thin_fin_fb:
+            is_closed_patch_fb = (
+                bool(cfg.get("fallback_fill_closed_patches", False))
+                and kind == "closed-patch"
+                and reason in (FALLBACK_ELIGIBLE_REASONS | {"patch-degenerate"})
+            )
+            if is_open_hole_fb or is_thin_fin_fb or is_closed_patch_fb:
                 fb_res = _attempt_open_hole_fallback(
                     Vw, Fd_pre_fill, face_origin_pre_fill, inferred_set,
                     loop, span, n_orig,
                     surfaces=surfaces,
-                    prefer_c0=bool(is_open_hole_fb and len(surfaces) >= 2),
+                    prefer_c0=bool((is_open_hole_fb and len(surfaces) >= 2) or is_closed_patch_fb),
                 )
             if fb_res is not None:
                 V2, F2, fo_fb, inf_fb, new_v_fb, new_f_fb, used_cont = fb_res
-                if is_thin_fin_fb:
+                if is_thin_fin_fb or is_closed_patch_fb:
                     V2 = _smooth_thin_fin_fill(V2, F2, loop, new_v_fb, new_f_fb, n_orig, span)
+                if is_closed_patch_fb:
+                    rim_pts_fb = V2[np.asarray(loop, dtype=np.int64)]
+                    rim_med_fb = (
+                        float(np.median(np.linalg.norm(np.roll(rim_pts_fb, -1, axis=0) - rim_pts_fb, axis=1)))
+                        if len(rim_pts_fb) >= 2 else 1.0
+                    )
+                    fold120_fb, max_edge_fb = _patch_fold_and_edge_stats(V2, F2, new_f_fb, loop)
+                    if (
+                        (was_clean_before and not _check_manifold_and_unique(F2))
+                        or fold120_fb > 12
+                        or max_edge_fb > max(4.0, 5.0 * rim_med_fb)
+                    ):
+                        fb_res = None
+            if fb_res is not None:
                 area_added = 0.0
                 if new_f_fb:
                     fids = np.asarray(sorted(new_f_fb), dtype=np.int64)
@@ -3091,10 +3404,12 @@ def repair_mesh(
                 face_origin = fo_fb
                 inferred_set = inf_fb
                 fb_outcome = "repaired" if is_thin_fin_fb else "repaired-fallback"
-                fb_method = (
-                    ("thin-fin-trim-cgal-c%d" if is_thin_fin_fb else "cgal-liepa-fallback-c%d")
-                    % int(used_cont)
-                )
+                if is_thin_fin_fb:
+                    fb_method = "thin-fin-trim-cgal-c%d" % int(used_cont)
+                elif is_closed_patch_fb:
+                    fb_method = "closed-patch-cgal-c%d" % int(used_cont)
+                else:
+                    fb_method = "cgal-liepa-fallback-c%d" % int(used_cont)
                 rec = _base_defect_record(
                     defect_id, kind, center, loop, Vw, rim_count, fb_outcome,
                     failed=False, reason=reason, perimeter=perimeter, span=span,
@@ -3126,6 +3441,9 @@ def repair_mesh(
                     "surrounding": sorted(int(v) for v in ring_all),
                 })
                 defect_id += 1
+                if is_multi_loop_group and g_last and active_group_idx == g_idx:
+                    active_group_snap = None
+                    active_group_idx = None
             else:
                 # Known failure reasons; anything else becomes a failed defect too.
                 _finish_failed(reason, surfaces=surfaces, surface_kind=surface_kind)
