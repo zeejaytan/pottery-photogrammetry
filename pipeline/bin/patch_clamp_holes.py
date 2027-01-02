@@ -215,11 +215,12 @@ def main(argv=None):
     V_src = None
     F_src = None
     src_mag_mask = None
+    src_dark_mask = None
     V_src_mm = None
     if args.textured_obj is not None:
         try:
-            V_src, F_src, src_mag_mask = dd.extract_magenta_face_mask_from_textured_obj(
-                args.textured_obj, atlas_path=args.textured_atlas
+            V_src, F_src, src_mag_mask, src_dark_mask = dd.extract_magenta_face_mask_from_textured_obj(
+                args.textured_obj, atlas_path=args.textured_atlas, return_dark_rubber=True
             )
         except Exception as exc:
             print("ERROR: cannot read textured OBJ %s: %s" % (args.textured_obj, exc), file=sys.stderr)
@@ -242,6 +243,7 @@ def main(argv=None):
         existing_n_views = vattrs.get("n_views") if "n_views" in vattrs else None
         sidecar_mm = _sidecar_mm_per_unit(in_ply)
         mag_mask = None
+        dark_rub_mask = None
         use_magenta = (
             req_mode == "texture_magenta"
             or (req_mode == "auto" and src_mag_mask is not None)
@@ -252,6 +254,11 @@ def main(argv=None):
                 V * float(args.mm_per_unit), F,
                 V_src_mm, F_src, src_mag_mask,
             )
+            if src_dark_mask is not None:
+                dark_rub_mask = dd.map_magenta_faces_to_mesh(
+                    V * float(args.mm_per_unit), F,
+                    V_src_mm, F_src, src_dark_mask,
+                )
         elif req_mode == "geometry":
             vis = None
         else:
@@ -281,6 +288,7 @@ def main(argv=None):
                 visibility_result=vis,
                 input_path=str(in_ply),
                 magenta_face_mask=mag_mask,
+                dark_rubber_face_mask=dark_rub_mask,
             )
         except Exception as exc:
             print("ERROR: repair failed for %s: %s" % (in_ply.name, exc), file=sys.stderr)

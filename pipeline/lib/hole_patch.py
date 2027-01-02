@@ -1134,6 +1134,7 @@ DEFAULTS = {
     "magenta_skirt_min_height_mm": 0.12,
     "magenta_skirt_max_fold_deg": 35.0,
     "trim_thin_fins": False,
+    "trim_dark_rubber_protrusions": False,
     "thin_fin_min_edge_mm": 2.0,
     "thin_fin_edge_mult": 5.5,
     "thin_fin_grow_edge_mm": 1.8,
@@ -1689,6 +1690,7 @@ def repair_mesh(
     sidecar_mm_per_unit=None,
     input_path=None,
     magenta_face_mask=None,
+    dark_rubber_face_mask=None,
 ):
     """Run the whole patch algorithm on one mesh.  Returns a result dict."""
     V = np.asarray(V, dtype=np.float64).reshape((-1, 3))
@@ -1915,6 +1917,34 @@ def repair_mesh(
         )
     stub_face_mask = np.asarray(stub_res["face_mask"], dtype=bool)
     closed_face_mask = np.asarray(closed_res["face_mask"], dtype=bool)
+    dark_rub_mask_in = (
+        np.asarray(dark_rubber_face_mask, dtype=bool).reshape(-1)
+        if dark_rubber_face_mask is not None else None
+    )
+    if (
+        bool(cfg.get("trim_dark_rubber_protrusions", False))
+        and dark_rub_mask_in is not None
+        and len(dark_rub_mask_in) == len(F)
+        and bool(dark_rub_mask_in.any())
+    ):
+        dark_res = dd.detect_dark_rubber_protrusions(
+            Vmm, F, dark_rub_mask_in,
+            exclude_face_mask=(stub_face_mask | closed_face_mask),
+            vertex_normals=normals_in,
+            vertex_fold_deg=fold_in,
+            max_hole_perimeter_mm=float(cfg["max_hole_perimeter_mm"]),
+            large_span_mm=float(cfg["large_span_mm"]),
+        )
+        if dark_res["patches"]:
+            merged_patches = list(closed_res.get("patches", [])) + list(dark_res["patches"])
+            for _k, _rec in enumerate(merged_patches):
+                _rec["id"] = _k
+            closed_res = dict(closed_res)
+            closed_res["patches"] = merged_patches
+            closed_face_mask = closed_face_mask | np.asarray(dark_res["face_mask"], dtype=bool)
+            closed_res["face_mask"] = closed_face_mask
+        if dark_res["skipped"]:
+            record["skipped_dark_rubber"] = dark_res["skipped"]
     thin_fin_res = {
         "face_mask": np.zeros(len(F), dtype=bool),
         "vertices_mask": np.zeros(n_orig, dtype=bool),
@@ -3262,11 +3292,13 @@ def repair_mesh(
                         vid = int(vid)
                         if vid not in H_bnd or not (0 <= vid < len(Vd)):
                             continue
-                        rel = float(surface_offset(s_part, Vd[vid])) - max(0.0, H_bnd[vid])
-                        if rel > b_after:
-                            b_after = rel
-                        if -rel > d_ip:
-                            d_ip = -rel
+                        off_f = float(surface_offset(s_part, Vd[vid]))
+                        rel_b = off_f - max(0.0, H_bnd[vid])
+                        rel_d = min(0.0, H_bnd[vid]) - off_f
+                        if rel_b > b_after:
+                            b_after = rel_b
+                        if rel_d > d_ip:
+                            d_ip = rel_d
                 _check_patch_envelope(Vd, loop, defect_new_vertices, span)
                 bulge_before, bulge_after, dip = float(b_before), float(b_after), float(d_ip)
 
@@ -3386,11 +3418,50 @@ def repair_mesh(
                         if len(rim_pts_fb) >= 2 else 1.0
                     )
                     fold120_fb, max_edge_fb = _patch_fold_and_edge_stats(V2, F2, new_f_fb, loop)
-                    if (
+                    bad_fb = (
                         (was_clean_before and not _check_manifold_and_unique(F2))
                         or fold120_fb > 12
                         or max_edge_fb > max(4.0, 5.0 * rim_med_fb)
-                    ):
+                    )
+                    if not bad_fb and len(surfaces or []) >= 2:
+                        is_dark_rub_comp = any(
+                            removed_components[ci]["stats"].get("seed") == "dark_rubber_protrusion"
+                            for ci in comp_ids
+                            if 0 <= ci < len(removed_components)
+                        )
+                        has_dark_rub_core = False
+                        loop_rem_f = _loop_removed_faces(loop_before_trim)
+                        if (
+                            dark_rub_mask_in is not None
+                            and len(dark_rub_mask_in) == len(F)
+                            and loop_rem_f
+                        ):
+                            rem_arr = np.asarray(sorted(loop_rem_f), dtype=np.int64)
+                            n_dr = int(dark_rub_mask_in[rem_arr].sum())
+                            has_dark_rub_core = (
+                                n_dr >= 30
+                                or (len(rem_arr) > 0 and float(n_dr) / float(len(rem_arr)) >= 0.08)
+                            )
+                        if not (is_dark_rub_comp or has_dark_rub_core):
+                            new_int_arr = np.asarray(
+                                [int(v) for v in new_v_fb if int(v) >= n_orig and 0 <= int(v) < len(V2)],
+                                dtype=np.int64,
+                            )
+                            if len(new_int_arr):
+                                surf_offs = np.stack([
+                                    np.array([surface_offset(s, V2[vid]) for vid in new_int_arr], dtype=np.float64)
+                                    for s in surfaces
+                                ], axis=0)
+                                max_off = surf_offs.max(axis=0)
+                                nearest_idx = np.argmin(np.abs(surf_offs), axis=0)
+                                signed_d = surf_offs[nearest_idx, np.arange(len(new_int_arr))]
+                                if (
+                                    float(np.percentile(signed_d, 10)) < -1.2
+                                    or float(signed_d.min()) < -2.0
+                                    or float(np.percentile(max_off, 10)) < -1.2
+                                ):
+                                    bad_fb = True
+                    if bad_fb:
                         fb_res = None
             if fb_res is not None:
                 area_added = 0.0

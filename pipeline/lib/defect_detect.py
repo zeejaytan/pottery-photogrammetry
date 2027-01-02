@@ -1624,9 +1624,21 @@ def detect_closed_patches(
 
 
 def extract_magenta_face_mask_from_textured_obj(
-    obj_path, atlas_path=None, b_min=180, r_min=180, g_max=80
+    obj_path,
+    atlas_path=None,
+    b_min=180,
+    r_min=180,
+    g_max=80,
+    return_dark_rubber=False,
+    dark_luma_max=45.0,
+    dark_chroma_max=12.0,
 ):
-    """Extract the magenta (unseen) triangle mask from an OpenMVS textured OBJ."""
+    """Extract the magenta (unseen) triangle mask from an OpenMVS textured OBJ.
+
+    When return_dark_rubber=True, also returns a boolean face mask of near-neutral
+    jet-black pixels (luma < dark_luma_max and chroma < dark_chroma_max, excluding
+    magenta) as a 4th tuple element.
+    """
     V = []
     VT = []
     F = []
@@ -1682,12 +1694,13 @@ def extract_magenta_face_mask_from_textured_obj(
         raise RuntimeError("cannot read atlas image: %s" % atlas_path)
     H, W = img.shape[:2]
     mag = np.zeros(len(F_arr), dtype=bool)
+    dark_rub = np.zeros(len(F_arr), dtype=bool)
     if len(F_arr) == 0:
-        return V_arr, F_arr, mag
+        return (V_arr, F_arr, mag, dark_rub) if return_dark_rubber else (V_arr, F_arr, mag)
     FT_arr = np.asarray(FT, dtype=np.int64)
     valid = (FT_arr >= 0).all(axis=1) & (FT_arr < len(VT)).all(axis=1)
     if not np.any(valid):
-        return V_arr, F_arr, mag
+        return (V_arr, F_arr, mag, dark_rub) if return_dark_rubber else (V_arr, F_arr, mag)
     UV = np.asarray(VT, dtype=np.float64)
     tri_uv = UV[FT_arr[valid]]
     cu = tri_uv[:, :, 0].mean(axis=1)
@@ -1728,6 +1741,12 @@ def extract_magenta_face_mask_from_textured_obj(
             if np.any(strict_img[y0:y1, x0:x1]):
                 flags[idx] = True
     mag[np.nonzero(valid)[0]] = flags
+    if return_dark_rubber:
+        luma = 0.299 * R + 0.587 * G + 0.114 * B
+        chroma = np.maximum.reduce([R, G, B]) - np.minimum.reduce([R, G, B])
+        dark_flags = (luma < float(dark_luma_max)) & (chroma < float(dark_chroma_max)) & (~flags)
+        dark_rub[np.nonzero(valid)[0]] = dark_flags
+        return V_arr, F_arr, mag, dark_rub
     return V_arr, F_arr, mag
 
 
@@ -3012,4 +3031,246 @@ def detect_thin_fins(
     result["face_mask"] = final_mask
     result["vertices_mask"] = final_vmask
     result["fins"] = final_fins
+    return result
+
+
+# --------------------------------------------------------------------------------------
+# Protruding jet-black rubber nub detection (unmasked grazing-view clamp residue)
+# --------------------------------------------------------------------------------------
+
+
+def detect_dark_rubber_protrusions(
+    V,
+    F,
+    dark_face_mask,
+    *,
+    exclude_face_mask=None,
+    vertex_normals=None,
+    vertex_fold_deg=None,
+    min_faces=20,
+    min_vert_height_mm=0.8,
+    min_p90_height_mm=1.2,
+    min_max_fold_deg=40.0,
+    max_area_frac=0.05,
+    max_hole_perimeter_mm=150.0,
+    large_span_mm=8.0,
+    skirt_max_dist_mm=2.5,
+    skirt_min_height_mm=0.25,
+    r_min=2.5,
+    r_max=7.0,
+):
+    """Detect protruding jet-black rubber clamp nubs missed by magenta seeding.
+
+    Flat dark charred clay stays inside the clean-clay reference set (fold <= 25 deg),
+    so it measures ~0 mm height and is left untouched.
+    """
+    V = np.asarray(V, dtype=np.float64).reshape((-1, 3))
+    F = np.asarray(F, dtype=np.int64).reshape((-1, 3))
+    nv, nf = len(V), len(F)
+    result = {
+        "face_mask": np.zeros(nf, dtype=bool),
+        "vertices_mask": np.zeros(nv, dtype=bool),
+        "patches": [],
+        "skipped": [],
+        "mode": "dark_rubber_protrusion",
+    }
+    if nf == 0 or nv == 0:
+        return result
+    dark_in = np.asarray(dark_face_mask, dtype=bool).reshape(-1)
+    if len(dark_in) != nf:
+        raise ValueError("dark_face_mask length must equal len(F)")
+    if exclude_face_mask is not None:
+        excl = np.asarray(exclude_face_mask, dtype=bool).reshape(-1)
+        if len(excl) != nf:
+            raise ValueError("exclude_face_mask length must equal len(F)")
+    else:
+        excl = np.zeros(nf, dtype=bool)
+    mask = dark_in & (~excl)
+    if not bool(mask.any()):
+        return result
+
+    normals = (
+        np.asarray(vertex_normals, dtype=np.float64)
+        if vertex_normals is not None else compute_vertex_normals(V, F)
+    )
+    fold = (
+        compute_vertex_fold_deg(V, F)
+        if vertex_fold_deg is None else np.asarray(vertex_fold_deg, dtype=np.float64)
+    )
+    areas = face_areas(V, F)
+    total_area = float(areas.sum()) if len(areas) else 0.0
+    if total_area <= 0.0:
+        return result
+
+    # Keep flat dark charred clay in the clean reference so it measures ~0 mm height.
+    referenced = np.zeros(nv, dtype=bool)
+    referenced[np.unique(F.ravel())] = True
+    clean_idx = np.nonzero((fold <= 25.0) & referenced)[0]
+    if len(clean_idx) < 10:
+        return result
+    c_pts = V[clean_idx]
+    c_n = normals[clean_idx]
+    c_len = np.linalg.norm(c_n, axis=1, keepdims=True)
+    c_n = c_n / np.maximum(c_len, 1e-15)
+    clean_tree = cKDTree(c_pts)
+
+    n_unit = normals / np.maximum(np.linalg.norm(normals, axis=1, keepdims=True), 1e-15)
+    adj = vertex_adjacency_arrays(V, F)
+    edge_faces = face_edge_maps(F)
+
+    comps = connected_components_faces(mask, F)
+    comps.sort(key=len, reverse=True)
+    accepted = []
+    for cf in comps:
+        if len(cf) < int(min_faces):
+            result["skipped"].append({
+                "seed": "dark_rubber_protrusion",
+                "reason": "too-few-faces",
+                "n_faces": int(len(cf)),
+            })
+            continue
+        cf_arr = np.asarray(cf, dtype=np.int64)
+        if bool((result["face_mask"][cf_arr]).any()):
+            continue
+        seed_v_set = set(int(v) for v in F[cf_arr].ravel())
+        seed_arr = np.asarray(sorted(seed_v_set), dtype=np.int64)
+        pts_seed = V[seed_arr]
+        center_seed = pts_seed.mean(axis=0)
+        seed_n = normals[seed_arr].mean(axis=0)
+        sn_len = float(np.linalg.norm(seed_n))
+        if not np.isfinite(sn_len) or sn_len < 1e-9:
+            result["skipped"].append({
+                "seed": "dark_rubber_protrusion",
+                "reason": "bad-normal",
+                "n_faces": int(len(cf)),
+                "center_mm": [float(x) for x in center_seed],
+            })
+            continue
+        seed_n = seed_n / sn_len
+
+        h_seed = _local_clean_clay_heights(
+            V, seed_arr, seed_n, clean_tree, c_pts, c_n,
+            r_min=float(r_min), r_max=float(r_max),
+        )
+        if len(h_seed) < 2:
+            result["skipped"].append({
+                "seed": "dark_rubber_protrusion",
+                "reason": "no-clean-ref",
+                "n_faces": int(len(cf)),
+                "center_mm": [float(x) for x in center_seed],
+            })
+            continue
+        h_vals = np.asarray(list(h_seed.values()), dtype=np.float64)
+        n_tall = int((h_vals >= float(min_vert_height_mm)).sum())
+        h_p90 = float(np.percentile(h_vals, 90))
+        h_max = float(h_vals.max())
+        fmax = float(fold[seed_arr].max())
+        if n_tall < 2 or h_p90 < float(min_p90_height_mm) or fmax < float(min_max_fold_deg):
+            result["skipped"].append({
+                "seed": "dark_rubber_protrusion",
+                "reason": "flat-or-low",
+                "n_faces": int(len(cf)),
+                "n_tall": int(n_tall),
+                "h_p90_mm": float(h_p90),
+                "h_max_mm": float(h_max),
+                "max_fold_deg": float(fmax),
+                "center_mm": [float(x) for x in center_seed],
+            })
+            continue
+
+        # Grow skirt to the surrounding raised shoulder before 1-ring collar.
+        expanded_v = set(seed_v_set)
+        smax = float(skirt_max_dist_mm)
+        d_seed, _ = cKDTree(pts_seed).query(V, k=1)
+        cand_idx = np.nonzero(d_seed <= smax)[0]
+        h_local = _local_clean_clay_heights(
+            V, cand_idx, seed_n, clean_tree, c_pts, c_n,
+            r_min=float(r_min), r_max=float(r_max),
+        )
+        n_dot_seed = n_unit @ seed_n
+        q = deque(sorted(seed_v_set))
+        while q:
+            u = q.popleft()
+            for w in adj[u]:
+                w = int(w)
+                if w in expanded_v:
+                    continue
+                if (
+                    d_seed[w] <= smax
+                    and n_dot_seed[w] > -0.35
+                    and h_local.get(w, -999.0) >= float(skirt_min_height_mm)
+                ):
+                    expanded_v.add(w)
+                    q.append(w)
+        # 1-ring clean collar onto unaffected clay.
+        for v in list(expanded_v):
+            expanded_v.update(int(w) for w in adj[v])
+
+        face_idx = [
+            int(fi) for fi in _region_face_positions(F, expanded_v)
+            if not excl[int(fi)] and not result["face_mask"][int(fi)]
+        ]
+        if not face_idx:
+            continue
+        if len(face_idx) >= 20:
+            pmask = np.zeros(nf, dtype=bool)
+            pmask[np.asarray(face_idx, dtype=np.int64)] = True
+            pmask_clean = _cleanup_thin_fin_component(
+                pmask, F, edge_faces, max_island_faces=20, max_pinch_passes=3
+            )
+            pmask_clean &= (~excl) & (~result["face_mask"])
+            if bool(pmask_clean.any()):
+                face_idx = np.nonzero(pmask_clean)[0].tolist()
+                expanded_v = set(int(v) for v in F[pmask_clean].ravel())
+
+        area = float(areas[face_idx].sum())
+        area_frac = area / total_area if total_area > 0 else 1.0
+        if area_frac > float(max_area_frac):
+            result["skipped"].append({
+                "seed": "dark_rubber_protrusion",
+                "reason": "area-too-large",
+                "n_faces": int(len(face_idx)),
+                "area_frac": float(area_frac),
+                "center_mm": [float(x) for x in center_seed],
+            })
+            continue
+        perim = float(_region_boundary_perimeter(V, F, face_idx))
+        if perim > float(max_hole_perimeter_mm):
+            result["skipped"].append({
+                "seed": "dark_rubber_protrusion",
+                "reason": "perimeter-too-long",
+                "n_faces": int(len(face_idx)),
+                "perimeter_mm": float(perim),
+                "center_mm": [float(x) for x in center_seed],
+            })
+            continue
+
+        arr = np.asarray(sorted(expanded_v), dtype=np.int64)
+        center = V[arr].mean(axis=0)
+        ext = float(np.max(np.linalg.norm(V[arr] - center, axis=1))) if len(arr) else 0.0
+        rec = {
+            "id": len(accepted),
+            "seed": "dark_rubber_protrusion",
+            "vertices": expanded_v,
+            "face_indices": face_idx,
+            "n_vertices_removed": int(len(expanded_v)),
+            "n_faces_removed": int(len(face_idx)),
+            "removed_area_mm2": float(area),
+            "center_mm": [float(x) for x in center],
+            "worst_deviation_mm": float(h_max),
+            "protrusion_extent_mm": float(ext),
+            "large": bool(ext > float(large_span_mm)),
+            "area_frac": float(area_frac),
+            "h_p90_mm": float(h_p90),
+            "h_abs_max_mm": float(h_max),
+            "max_fold_deg": float(fmax),
+            "perimeter_mm": float(perim),
+        }
+        accepted.append(rec)
+        result["face_mask"][np.asarray(face_idx, dtype=np.int64)] = True
+        result["vertices_mask"][arr] = True
+
+    result["patches"] = accepted
+    for k, rec in enumerate(accepted):
+        rec["id"] = k
     return result

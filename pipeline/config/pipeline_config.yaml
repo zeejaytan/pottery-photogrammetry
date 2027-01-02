@@ -256,6 +256,10 @@ patch_clamp_holes:
   # fins from smooth unfolded sherd_10 side walls; >120 deg fold + double-sided
   # thin-ribbon criteria remove fins cleanly without touching smooth walls).
   trim_thin_fins: true
+  # Unmasked protruding jet-black rubber nub trimmer (conservator decision
+  # 2027-01-03: trims grazing-view black clamp prongs like D01 sherd_03 cliff
+  # and sherd_06 nub while leaving flat dark charred clay untouched).
+  trim_dark_rubber_protrusions: true
   min_observed_views: 3           # min unoccluded in-mask views within visibility_max_incidence_deg
   visibility_max_incidence_deg: 70.0
   visibility_out_of_mask_frac: 0.5
