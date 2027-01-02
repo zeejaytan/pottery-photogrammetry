@@ -3194,6 +3194,52 @@ class HolePatchTests(unittest.TestCase):
         self.assertTrue(res_off["failed"])
         self.assertTrue(res_off["record"]["defects"][0]["rolled_back"])
 
+    def test_local_clean_clay_heights_dense_mesh_not_truncated_by_k64(self):
+        # Dense ~0.33 mm grid matching OpenMVS sherd spacing (~180 clean vertices
+        # within 2.5 mm), with a sharp 1.8 mm tooth whose shoulder rises gradually
+        # out to r ~ 2.2 mm. Under k=64 truncation, the query stops around r ~ 1.5 mm
+        # on the tooth's own shoulder instead of sampling the full 2-7 mm clay wall.
+        from scipy.spatial import cKDTree
+
+        xs = np.arange(-8.0, 8.01, 0.33)
+        ys = np.arange(-8.0, 8.01, 0.33)
+        gx, gy = np.meshgrid(xs, ys)
+        r = np.hypot(gx, gy)
+        # Smooth tooth shoulder: 1.8 mm tall at center, dropping smoothly by r=2.4 mm.
+        z = 1.8 * np.exp(-0.5 * (r / 1.1) ** 2)
+        V = np.stack([gx.ravel(), gy.ravel(), z.ravel()], axis=1)
+        N = np.zeros_like(V)
+        N[:, 2] = 1.0
+
+        # Candidate seed = tip within 0.6 mm; clean clay = everything outside r >= 1.2 mm.
+        seed_arr = np.nonzero(np.hypot(V[:, 0], V[:, 1]) <= 0.6)[0]
+        clean_idx = np.nonzero(np.hypot(V[:, 0], V[:, 1]) >= 1.2)[0]
+        self.assertGreater(
+            int((np.hypot(V[clean_idx, 0], V[clean_idx, 1]) <= 2.4).sum()),
+            64,
+            "Fixture must exceed k=64 inside the 2.4 mm shoulder",
+        )
+        ct = cKDTree(V[clean_idx])
+        h_tooth = dd._local_clean_clay_heights(
+            V, seed_arr, np.array([0.0, 0.0, 1.0]), ct, V[clean_idx], N[clean_idx],
+            r_min=2.0, r_max=7.0,
+        )
+        self.assertGreater(len(h_tooth), 0)
+        self.assertGreaterEqual(
+            max(h_tooth.values()), 1.4,
+            f"Expected full 2-7mm clay ring height >= 1.4mm, got {max(h_tooth.values()):.3f}mm",
+        )
+
+        # Flat dense patch must still measure ~0 mm (<= 0.10 mm).
+        V_flat = V.copy()
+        V_flat[:, 2] = 0.0
+        ct_flat = cKDTree(V_flat[clean_idx])
+        h_flat = dd._local_clean_clay_heights(
+            V_flat, seed_arr, np.array([0.0, 0.0, 1.0]), ct_flat, V_flat[clean_idx], N[clean_idx],
+            r_min=2.0, r_max=7.0,
+        )
+        self.assertLessEqual(max(h_flat.values()), 0.10)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -2123,7 +2123,12 @@ def _local_clean_clay_heights(
     r_min=2.0,
     r_max=7.0,
 ):
-    """Per-vertex median signed height above nearby same-side low-fold clean clay."""
+    """Per-vertex median signed height above nearby same-side low-fold clean clay.
+
+    Uses a true radius ball query (not fixed k=64) so dense ~0.3-0.4 mm pottery
+    meshes actually sample the full [r_min, r_max] clay annulus instead of
+    truncating on the clamp protrusion's own shoulder.
+    """
     out = {}
     if clean_tree is None or len(clean_pts) < 8:
         return out
@@ -2131,19 +2136,17 @@ def _local_clean_clay_heights(
     if len(cand_arr) == 0:
         return out
     pts = V[cand_arr]
-    k_q = min(64, len(clean_pts))
-    ds, iis = clean_tree.query(pts, k=k_q, distance_upper_bound=float(r_max))
-    if iis.ndim == 1:
-        ds = ds[:, None]
-        iis = iis[:, None]
+    balls = clean_tree.query_ball_point(pts, r=float(r_max))
     sn = np.asarray(seed_normal, dtype=np.float64)
     for ri, v in enumerate(cand_arr):
-        d = ds[ri]
-        ii = iis[ri]
-        valid = np.isfinite(d) & (ii < len(clean_pts))
-        ok = valid & (d >= float(r_min))
+        ii = balls[ri]
+        if len(ii) < 8:
+            continue
+        ii = np.asarray(ii, dtype=np.int64)
+        d = np.linalg.norm(clean_pts[ii] - pts[ri], axis=1)
+        ok = d >= float(r_min)
         if int(ok.sum()) < 8:
-            ok = valid & (d >= 0.8)
+            ok = d >= 0.8
         if int(ok.sum()) < 8:
             continue
         nbi = ii[ok]
@@ -2151,7 +2154,7 @@ def _local_clean_clay_heights(
         if int(same.sum()) < 6:
             continue
         nbi = nbi[same]
-        dots = np.einsum("ij,ij->i", pts[ri] - clean_pts[nbi], clean_normals[nbi])
+        dots = np.einsum("ij,ij->i", pts[ri][None, :] - clean_pts[nbi], clean_normals[nbi])
         out[int(v)] = float(np.median(dots))
     return out
 
